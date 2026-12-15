@@ -20,6 +20,10 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
 
   // Радио по параметрам сети (частота, полоса, SF, CR, мощность — без своих пределов).
   // false — радиомодуль не запустился.
+  // ВЫЗЫВАТЬ ДО UsbLines::begin() и любого Serial.begin()/setTxBufferSize(): при сбое
+  // MeshCore (CustomSX1262::std_init) печатает в Serial «ERROR: radio init failed: N».
+  // В ядре 2.0.17 HWCDC::write возвращает 0, пока нет буфера передачи (его создают
+  // begin()/setTxBufferSize()), и текст не попадает в порт протокола.
   bool begin(const sm::NetCode& net);
   // false, если n > 165 или у MeshCore нет свободного пакета.
   bool send(const uint8_t* frame, size_t n) override;

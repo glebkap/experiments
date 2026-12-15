@@ -6,7 +6,6 @@ namespace sm {
 
 namespace {
 
-constexpr size_t kNetBin = 43;      // 32 + 4 + 2 + 1 + 1 + 1 + crc16
 constexpr size_t kSecretBin = 34;   // 32 + crc16
 constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -84,12 +83,6 @@ bool decodeString(const char* s, const char* prefix, uint8_t* out, size_t want) 
 void putLe16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
 uint16_t getLe16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
-bool fieldsValid(uint32_t freq_khz, uint16_t bw, uint8_t sf, uint8_t cr) {
-  if (freq_khz < 150000 || freq_khz > 960000) return false;
-  if (!(bw == 625 || bw == 1250 || bw == 2500 || bw == 5000)) return false;
-  return sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8;
-}
-
 // Пишет prefix + base32(bin) + NUL; 0, если не хватает места.
 size_t emit(const char* prefix, const uint8_t* bin, size_t n, char* out, size_t cap) {
   if (out == nullptr) return 0;
@@ -113,34 +106,50 @@ uint16_t crc16Ccitt(const uint8_t* data, size_t n) {
   return crc;
 }
 
+bool netFieldsValid(const NetCode& c) {
+  if (c.freq_khz < 150000 || c.freq_khz > 960000) return false;
+  uint16_t bw = c.bw_hz100;
+  if (!(bw == 625 || bw == 1250 || bw == 2500 || bw == 5000)) return false;
+  return c.sf >= 5 && c.sf <= 12 && c.cr >= 5 && c.cr <= 8;
+}
+
+bool encodeNetBin(const NetCode& c, uint8_t out[kNetCodeBinLen]) {
+  if (out == nullptr || !netFieldsValid(c)) return false;
+  memcpy(out, c.base_pub, 32);
+  for (int i = 0; i < 4; i++) out[32 + i] = (uint8_t)(c.freq_khz >> (8 * i));
+  putLe16(out + 36, c.bw_hz100);
+  out[38] = c.sf;
+  out[39] = c.cr;
+  out[40] = (uint8_t)c.tx_dbm;
+  putLe16(out + 41, crc16Ccitt(out, 41));
+  return true;
+}
+
+bool decodeNetBin(const uint8_t* b, size_t len, NetCode* out) {
+  if (b == nullptr || out == nullptr || len != kNetCodeBinLen) return false;
+  if (crc16Ccitt(b, 41) != getLe16(b + 41)) return false;
+  NetCode r;
+  memcpy(r.base_pub, b, 32);
+  r.freq_khz = (uint32_t)b[32] | ((uint32_t)b[33] << 8) | ((uint32_t)b[34] << 16) | ((uint32_t)b[35] << 24);
+  r.bw_hz100 = getLe16(b + 36);
+  r.sf = b[38];
+  r.cr = b[39];
+  r.tx_dbm = (int8_t)b[40];
+  if (!netFieldsValid(r)) return false;
+  *out = r;
+  return true;
+}
+
 size_t formatNetCode(const NetCode& c, char* out, size_t cap) {
-  if (!fieldsValid(c.freq_khz, c.bw_hz100, c.sf, c.cr)) return 0;
-  uint8_t b[kNetBin];
-  memcpy(b, c.base_pub, 32);
-  for (int i = 0; i < 4; i++) b[32 + i] = (uint8_t)(c.freq_khz >> (8 * i));
-  putLe16(b + 36, c.bw_hz100);
-  b[38] = c.sf;
-  b[39] = c.cr;
-  b[40] = (uint8_t)c.tx_dbm;
-  putLe16(b + 41, crc16Ccitt(b, 41));
+  uint8_t b[kNetCodeBinLen];
+  if (!encodeNetBin(c, b)) return 0;
   return emit("SMN1-", b, sizeof b, out, cap);
 }
 
 bool parseNetCode(const char* s, NetCode* out) {
   if (out == nullptr) return false;
-  uint8_t b[kNetBin];
-  if (!decodeString(s, "SMN1-", b, sizeof b)) return false;
-  if (crc16Ccitt(b, 41) != getLe16(b + 41)) return false;
-  uint32_t freq = (uint32_t)b[32] | ((uint32_t)b[33] << 8) | ((uint32_t)b[34] << 16) | ((uint32_t)b[35] << 24);
-  uint16_t bw = getLe16(b + 36);
-  if (!fieldsValid(freq, bw, b[38], b[39])) return false;
-  memcpy(out->base_pub, b, 32);
-  out->freq_khz = freq;
-  out->bw_hz100 = bw;
-  out->sf = b[38];
-  out->cr = b[39];
-  out->tx_dbm = (int8_t)b[40];
-  return true;
+  uint8_t b[kNetCodeBinLen];
+  return decodeString(s, "SMN1-", b, sizeof b) && decodeNetBin(b, sizeof b, out);
 }
 
 size_t formatSecret(const uint8_t priv[32], char* out, size_t cap) {

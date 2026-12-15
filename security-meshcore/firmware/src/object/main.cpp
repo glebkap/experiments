@@ -31,7 +31,7 @@ constexpr char kKeyCfg[] = "cfg";      // ObjectCfg, версия kCfgVersion
 constexpr uint8_t kCfgVersion = 1;
 constexpr size_t kInputRec = 12;
 constexpr size_t kCfgLen = 1 + 9 + kInputRec * sm::INPUT_COUNT;
-constexpr size_t kNetLen = 43;
+constexpr size_t kNetLen = sm::kNetCodeBinLen;   // запись net — двоичное тело кода сети
 
 EspRng rng;
 FsKv kv;
@@ -110,36 +110,10 @@ bool decodeCfg(const uint8_t* b, size_t n, sm::ObjectCfg* c) {
   return true;
 }
 
-// Раскладка кода сети (netcode.cpp): base_pub 32 | freq u32 | bw u16 | sf | cr | tx | crc16.
-void encodeNet(const sm::NetCode& n, uint8_t b[kNetLen]) {
-  memcpy(b, n.base_pub, 32);
-  for (int i = 0; i < 4; i++) b[32 + i] = (uint8_t)(n.freq_khz >> (8 * i));
-  put16(b + 36, n.bw_hz100);
-  b[38] = n.sf;
-  b[39] = n.cr;
-  b[40] = (uint8_t)n.tx_dbm;
-  put16(b + 41, sm::crc16Ccitt(b, 41));
-}
-
-bool decodeNet(const uint8_t* b, size_t len, sm::NetCode* n) {
-  if (len != kNetLen || sm::crc16Ccitt(b, 41) != get16(b + 41)) return false;
-  sm::NetCode r;
-  memcpy(r.base_pub, b, 32);
-  r.freq_khz = (uint32_t)b[32] | ((uint32_t)b[33] << 8) | ((uint32_t)b[34] << 16) | ((uint32_t)b[35] << 24);
-  r.bw_hz100 = get16(b + 36);
-  r.sf = b[38];
-  r.cr = b[39];
-  r.tx_dbm = (int8_t)b[40];
-  char s[sm::kNetCodeStrLen + 1];
-  if (sm::formatNetCode(r, s, sizeof s) == 0) return false;   // поля вне границ
-  *n = r;
-  return true;
-}
-
 bool loadSettings(sm::ObjectCfg* c, sm::NetCode* n) {
   uint8_t b[kCfgLen > kNetLen ? kCfgLen : kNetLen];
   size_t len = 0;
-  if (!kv.get(kKeyNet, b, sizeof b, &len) || !decodeNet(b, len, n)) return false;
+  if (!kv.get(kKeyNet, b, sizeof b, &len) || !sm::decodeNetBin(b, len, n)) return false;
   return kv.get(kKeyCfg, b, sizeof b, &len) && decodeCfg(b, len, c);
 }
 
@@ -170,7 +144,7 @@ class Handlers final : public sm::CfgHandlers {
 
   bool saveObject(const sm::ObjectCfg& c, const sm::NetCode& n) override {
     uint8_t nb[kNetLen], cb[kCfgLen], old[kNetLen];
-    encodeNet(n, nb);
+    if (!sm::encodeNetBin(n, nb)) return false;
     encodeCfg(c, cb);
     size_t old_len = 0;
     bool had = kv.get(kKeyNet, old, sizeof old, &old_len);
@@ -279,7 +253,6 @@ UiView view(uint32_t now) {
 
 void setup() {
   rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
-  usb.begin();
   board.begin();
   bool fs_ok = kv.begin();
 
@@ -294,14 +267,19 @@ void setup() {
   uint32_t now = millis();
   io.battery(now);
   ui.begin(configured ? cfg.screen_s : kDefaultScreenS, now);
-  if (!configured) return;
 
+  // ПОРЯДОК: радио — до usb.begin(). При сбое запуска MeshCore печатает в Serial
+  // «ERROR: radio init failed», а до usb.begin() HWCDC::write ничего не отправляет
+  // (нет буфера передачи) — в порт идёт только протокол. См. mesh_transport.h.
   static MeshTransport transport;
   sm::Radio* r = &no_radio;
-  if (transport.begin(net)) {
+  if (configured && transport.begin(net)) {
     radio = &transport;
     r = &transport;
   }
+  usb.begin();
+  if (!configured) return;
+
   static sm::ObjectCore object(cfg, kp, net.base_pub, *r, rng, kv);
   crypto_wipe(&kp, sizeof kp);
   core = &object;

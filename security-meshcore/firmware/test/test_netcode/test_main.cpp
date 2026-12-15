@@ -334,6 +334,81 @@ void test_output_untouched_on_failure() {
   TEST_ASSERT_EQUAL_MEMORY(qb, q, 32);
 }
 
+// Двоичная запись кода сети (то же тело, что у SMN1-…, хранится во flash прибора).
+void test_bin_roundtrip_matches_string_body() {
+  NetCode c = sample(), r;
+  uint8_t b[kNetCodeBinLen];
+  TEST_ASSERT_EQUAL_UINT(43, kNetCodeBinLen);
+  TEST_ASSERT_TRUE(encodeNetBin(c, b));
+  TEST_ASSERT_TRUE(decodeNetBin(b, sizeof b, &r));
+  TEST_ASSERT_EQUAL_MEMORY(c.base_pub, r.base_pub, 32);
+  TEST_ASSERT_EQUAL_UINT32(c.freq_khz, r.freq_khz);
+  TEST_ASSERT_EQUAL_UINT16(c.bw_hz100, r.bw_hz100);
+  TEST_ASSERT_EQUAL_UINT8(c.sf, r.sf);
+  TEST_ASSERT_EQUAL_UINT8(c.cr, r.cr);
+  TEST_ASSERT_EQUAL_INT8(c.tx_dbm, r.tx_dbm);
+  // Тело строки — base32 этих же байт.
+  char want[128], got[128];
+  memcpy(want, "SMN1-", 5);
+  b32(b, sizeof b, want + 5);
+  TEST_ASSERT_TRUE(formatNetCode(c, got, sizeof got) > 0);
+  TEST_ASSERT_EQUAL_STRING(want, got);
+  // Раскладка: freq LE32 с 32, bw LE16 с 36, sf, cr, tx, CRC LE16 с 41.
+  TEST_ASSERT_EQUAL_HEX8(868950 & 0xFF, b[32]);
+  TEST_ASSERT_EQUAL_HEX8(1250 & 0xFF, b[36]);
+  TEST_ASSERT_EQUAL_UINT8(9, b[38]);
+  TEST_ASSERT_EQUAL_UINT8(5, b[39]);
+  TEST_ASSERT_EQUAL_UINT8(14, b[40]);
+  uint16_t crc = crc16Ccitt(b, 41);
+  TEST_ASSERT_EQUAL_HEX8(crc & 0xFF, b[41]);
+  TEST_ASSERT_EQUAL_HEX8(crc >> 8, b[42]);
+}
+
+void test_bin_wrong_length_rejected() {
+  NetCode c = sample(), r;
+  uint8_t b[kNetCodeBinLen + 1];
+  TEST_ASSERT_TRUE(encodeNetBin(c, b));
+  memset(&r, 0xAA, sizeof r);
+  NetCode before = r;
+  TEST_ASSERT_FALSE(decodeNetBin(b, kNetCodeBinLen - 1, &r));
+  TEST_ASSERT_FALSE(decodeNetBin(b, kNetCodeBinLen + 1, &r));
+  TEST_ASSERT_FALSE(decodeNetBin(b, 0, &r));
+  TEST_ASSERT_FALSE(decodeNetBin(nullptr, kNetCodeBinLen, &r));
+  TEST_ASSERT_FALSE(decodeNetBin(b, kNetCodeBinLen, nullptr));
+  TEST_ASSERT_EQUAL_MEMORY(&before, &r, sizeof r);
+}
+
+void test_bin_corrupted_crc_rejected() {
+  NetCode c = sample(), r;
+  uint8_t b[kNetCodeBinLen];
+  TEST_ASSERT_TRUE(encodeNetBin(c, b));
+  b[42] ^= 0x01;
+  TEST_ASSERT_FALSE(decodeNetBin(b, sizeof b, &r));
+  b[42] ^= 0x01;
+  b[5] ^= 0x80;   // испорчены данные, CRC прежняя
+  TEST_ASSERT_FALSE(decodeNetBin(b, sizeof b, &r));
+}
+
+void test_bin_field_out_of_range_rejected() {
+  NetCode c = sample(), r;
+  uint8_t b[kNetCodeBinLen];
+  TEST_ASSERT_TRUE(encodeNetBin(c, b));
+  b[38] = 13;   // sf вне 5..12, CRC пересчитана
+  uint16_t crc = crc16Ccitt(b, 41);
+  b[41] = (uint8_t)crc;
+  b[42] = (uint8_t)(crc >> 8);
+  TEST_ASSERT_FALSE(decodeNetBin(b, sizeof b, &r));
+  // Кодирование тоже отказывает и не пишет out.
+  c.bw_hz100 = 1000;
+  TEST_ASSERT_FALSE(netFieldsValid(c));
+  uint8_t o[kNetCodeBinLen], ob[kNetCodeBinLen];
+  memset(o, 0x5A, sizeof o);
+  memcpy(ob, o, sizeof o);
+  TEST_ASSERT_FALSE(encodeNetBin(c, o));
+  TEST_ASSERT_EQUAL_MEMORY(ob, o, sizeof o);
+  TEST_ASSERT_TRUE(netFieldsValid(sample()));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -353,5 +428,9 @@ int main() {
   RUN_TEST(test_parse_secret_null);
   RUN_TEST(test_whitespace_inside_body_rejected);
   RUN_TEST(test_output_untouched_on_failure);
+  RUN_TEST(test_bin_roundtrip_matches_string_body);
+  RUN_TEST(test_bin_wrong_length_rejected);
+  RUN_TEST(test_bin_corrupted_crc_rejected);
+  RUN_TEST(test_bin_field_out_of_range_rejected);
   return UNITY_END();
 }

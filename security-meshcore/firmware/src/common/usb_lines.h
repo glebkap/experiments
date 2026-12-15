@@ -5,6 +5,7 @@
 
 class UsbLines {
  public:
+  // После MeshTransport::begin() (см. mesh_transport.h): до этого Serial молчит.
   void begin();
 
   // Собирает байты в line[0..cap) до '\n' (стоящий перед ним '\r' отбрасывается).
