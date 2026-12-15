@@ -16,6 +16,12 @@ constexpr uint16_t kCodeBattLow = 302;
 constexpr uint16_t kCodeRestart = 305;
 constexpr uint16_t kCodeButton = 601;
 constexpr uint16_t kCodeTest = 602;
+
+// Событие, которое отчёт может нести (поля в пределах decodeReport).
+bool encodable(const Event& e) {
+  uint8_t b[REPORT_MAX_BYTES];
+  return encodeReport(1, 0, &e, 1, b) != 0;
+}
 }  // namespace
 
 bool validObjectCfg(const ObjectCfg& c) {
@@ -36,6 +42,8 @@ void ObjectCore::begin(uint32_t now_ms) {
   begun_ = true;
   test_from_ = now_ms;
   emit(QUAL_EVENT, kCodeRestart, 0, 0);
+  // Очередь, восстановленная из flash, уходит и при отказе записи E305.
+  if (q_.size() > 0 && !pending_) arm(now_ms, 0);
   service(now_ms);
 }
 
@@ -71,6 +79,7 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
   uint32_t evno = 0;
   switch (sess_.onFrame(f, n, &evno)) {
     case ObjectSession::Rx::HandshakeDone:
+      dropBadHead();
       if (q_.size() > 0) {
         sendData(now_ms);   // ответная передача, не попытка
         armNext(now_ms);
@@ -83,6 +92,7 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
       unanswered_ = 0;
       ever_acked_ = true;
       last_ack_ms_ = now_ms;
+      dropBadHead();
       if (q_.size() > 0) {
         sendData(now_ms);
         armNext(now_ms);    // unanswered == 0 — быстрый интервал
@@ -123,8 +133,11 @@ ObjectStatus ObjectCore::status() const {
 
 Loop ObjectCore::inputState(uint8_t idx) const { return in_.state(idx); }
 
-// Событие в очередь; при отказе записи оно теряется.
+// Событие в очередь; негодное или не записанное теряется.
 void ObjectCore::emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
+  Event e;
+  e.evno = 1; e.qual = qual; e.code = code; e.part = part; e.zone = zone;
+  if (!encodable(e)) return;
   if (q_.push(qual, code, part, zone) == 0) return;
   if (!pending_) {
     arm(now_, 0);
@@ -155,6 +168,7 @@ void ObjectCore::service(uint32_t now) {
 }
 
 void ObjectCore::attempt(uint32_t now) {
+  dropBadHead();
   if (q_.size() == 0) {
     pending_ = false;
     return;
@@ -175,12 +189,26 @@ void ObjectCore::sendHs1(uint32_t now) {
 void ObjectCore::sendData(uint32_t now) {
   Event ev[REPORT_MAX_EVENTS];
   size_t count = q_.peek(ev, REPORT_MAX_EVENTS);
-  if (count == 0) return;
+  size_t ok = 0;   // самый длинный годный префикс
+  while (ok < count && encodable(ev[ok])) ok++;
+  if (ok == 0) return;
   uint8_t pt[REPORT_MAX_BYTES];
-  size_t len = encodeReport(cfg_.object, batt_mv_, ev, count, pt);
+  size_t len = encodeReport(cfg_.object, batt_mv_, ev, ok, pt);
   if (len == 0) return;
   uint8_t f[kMaxFrame];
   transmit(f, sess_.sealData(pt, len, f), now);
+}
+
+// Голову очереди, которую нельзя передать (напр. испорченный блоб flash), удаляем:
+// иначе она навсегда заблокирует остальные. Негодное событие в середине удалится,
+// когда подтвердят годные перед ним.
+void ObjectCore::dropBadHead() {
+  Event e;
+  while (q_.peek(&e, 1) == 1 && !encodable(e)) {
+    size_t before = q_.size();
+    q_.ackUpTo(e.evno);
+    if (q_.size() >= before) break;   // на всякий случай: без прогресса не крутимся
+  }
 }
 
 // Неудачный send считается передачей: повторит расписание.

@@ -50,6 +50,7 @@ struct Rig {
   BaseSessions base;
   FakeRadio radio;
   MemKv kv;
+  bool seeded;                     // kv заполнен до создания прибора
   ObjectCore core;
   uint32_t now;
   bool answers = true;
@@ -57,10 +58,12 @@ struct Rig {
   std::vector<uint32_t> times;     // момент отправки каждого кадра
   std::vector<Report> reports;
 
-  explicit Rig(const ObjectCfg& cfg = defaultCfg(), uint32_t start = 1000)
+  explicit Rig(const ObjectCfg& cfg = defaultCfg(), uint32_t start = 1000,
+               const std::vector<uint8_t>& evq = std::vector<uint8_t>())
       : base_kp(makeKeys(key_rng)),
         dev_kp(makeKeys(dev_rng)),
         base(base_kp, base_rng),
+        seeded(!evq.empty() && kv.put("evq", evq.data(), evq.size())),
         core(cfg, dev_kp, base_kp.pub, radio, dev_rng, kv),
         now(start) {}
 
@@ -363,6 +366,92 @@ void test_timers_survive_millis_wraparound() {
   TEST_ASSERT_EQUAL(0, r.core.status().queued);
 }
 
+// Блоб очереди в формате EventQueue: версия 1 | последний evno u32 | count u8 | события.
+static void put16(std::vector<uint8_t>& b, uint16_t v) {
+  b.push_back(v & 0xFF);
+  b.push_back(v >> 8);
+}
+static void put32(std::vector<uint8_t>& b, uint32_t v) {
+  put16(b, v & 0xFFFF);
+  put16(b, v >> 16);
+}
+static std::vector<uint8_t> evqBlob(const Event* ev, size_t n) {
+  std::vector<uint8_t> b;
+  b.push_back(1);
+  put32(b, ev[n - 1].evno);
+  b.push_back((uint8_t)n);
+  for (size_t i = 0; i < n; i++) {
+    put32(b, ev[i].evno);
+    b.push_back(ev[i].qual);
+    put16(b, ev[i].code);
+    b.push_back(ev[i].part);
+    put16(b, ev[i].zone);
+  }
+  return b;
+}
+
+void test_poison_event_does_not_block_queue() {
+  // Испорченные события во главе и в середине восстановленной очереди.
+  const Event ev[4] = {{1, QUAL_EVENT, 50, 0, 0},     // код < 100
+                       {2, QUAL_EVENT, 130, 1, 5},
+                       {3, QUAL_EVENT, 130, 1, 1000}, // зона > 999
+                       {4, QUAL_EVENT, 120, 2, 7}};
+  Rig r(defaultCfg(), 1000, evqBlob(ev, 4));
+  TEST_ASSERT_EQUAL(4, r.core.status().queued);
+  r.begin();
+  TEST_ASSERT_EQUAL(2, r.reports.size());
+  TEST_ASSERT_EQUAL(1, r.reports[0].count);
+  TEST_ASSERT_EQUAL_UINT32(2, r.reports[0].ev[0].evno);
+  TEST_ASSERT_EQUAL(2, r.reports[1].count);
+  TEST_ASSERT_EQUAL_UINT32(4, r.reports[1].ev[0].evno);
+  expectEvent(r.reports[1].ev[1], QUAL_EVENT, 305);
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+
+  // Очередь только из негодного события: оно удаляется, эфир затихает.
+  const Event bad[1] = {{1, QUAL_EVENT, 130, 100, 0}};  // раздел > 99
+  ObjectCfg c = defaultCfg();
+  Rig q(c, 1000, evqBlob(bad, 1));
+  q.kv.fail_puts = true;  // E305 не записывается
+  q.begin();
+  q.run(60000);
+  TEST_ASSERT_EQUAL(0, q.core.status().queued);
+  TEST_ASSERT_EQUAL(0, q.radio.sent.size());
+
+  // Негодное событие от входа (непроверенная зона 1000) не ставится в очередь.
+  c.in[0].purpose = Purpose::Panic;
+  c.in[0].contact = Contact::NO;
+  c.in[0].zone = 1000;
+  c.in[0].debounce_ms = 50;
+  c.in[1] = c.in[0];
+  c.in[1].zone = 5;
+  Rig s(c);
+  s.begin();
+  for (uint16_t mv : {3300, 0}) {
+    for (int i = 0; i < 5; i++) {
+      s.core.onSample(0, mv, s.now);
+      s.core.onSample(1, mv, s.now);
+      s.pump();
+      s.run(100);
+    }
+  }
+  TEST_ASSERT_EQUAL(1, s.countCode(120));
+  TEST_ASSERT_EQUAL(5, s.reports.back().ev[0].zone);
+  TEST_ASSERT_EQUAL(0, s.core.status().queued);
+}
+
+void test_restored_queue_sent_when_boot_push_fails() {
+  const Event ev[1] = {{7, QUAL_EVENT, 130, 1, 5}};
+  Rig r(defaultCfg(), 1000, evqBlob(ev, 1));
+  r.kv.fail_puts = true;
+  r.begin();
+  TEST_ASSERT_EQUAL(1, r.reports.size());
+  TEST_ASSERT_EQUAL(1, r.reports[0].count);
+  TEST_ASSERT_EQUAL_UINT32(7, r.reports[0].ev[0].evno);
+  TEST_ASSERT_EQUAL(130, r.reports[0].ev[0].code);
+  TEST_ASSERT_EQUAL(0, r.countCode(305));  // E305 потерян при отказе записи
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+}
+
 void test_invalid_cfg_rejected() {
   ObjectCfg c = defaultCfg();
   TEST_ASSERT_TRUE(validObjectCfg(c));
@@ -404,6 +493,8 @@ int main(int, char**) {
   RUN_TEST(test_battery_low_and_restore);
   RUN_TEST(test_report_carries_at_most_8_events);
   RUN_TEST(test_timers_survive_millis_wraparound);
+  RUN_TEST(test_poison_event_does_not_block_queue);
+  RUN_TEST(test_restored_queue_sent_when_boot_push_fails);
   RUN_TEST(test_invalid_cfg_rejected);
   return UNITY_END();
 }
