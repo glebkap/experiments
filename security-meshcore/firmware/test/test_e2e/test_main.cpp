@@ -1,0 +1,480 @@
+// Сквозная модель «прибор — эфир — базовый — ЦО»: доставка при потерях, повторах,
+// перестановках, перезапусках и чужих кадрах. Ожидаемое берётся из того, что приборы
+// реально поставили в очередь; каждый тест — на трёх затравках.
+#include <unity.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "../support/fakes.h"
+#include "../support/sim.h"
+#include "events.h"
+#include "frames.h"
+#include "object_core.h"
+#include "surgard.h"
+
+using namespace sm;
+
+void setUp() {}
+void tearDown() {}
+
+static const uint64_t kSeeds[3] = {11, 2026, 777};
+static char g_ctx[512];   // затравка и подробности для сообщений об ошибке
+
+#define CHECK(cond) TEST_ASSERT_TRUE_MESSAGE((cond), g_ctx)
+#define CHECK_EQ(exp, act) TEST_ASSERT_EQUAL_MESSAGE((exp), (act), g_ctx)
+
+static constexpr uint32_t kMin = 60000;
+
+// Семь тревожных входов (Panic, NC), зоны 1–7, восстановления не передаются.
+static ObjectCfg cfgFor(uint16_t object) {
+  ObjectCfg c;
+  memset(&c, 0, sizeof(c));
+  c.object = object;
+  c.test_period_min = 15;
+  c.fast_retries = 4;
+  c.batt_low_mv = 0;
+  c.screen_s = 0;
+  for (size_t i = 0; i < INPUT_COUNT; i++) {
+    InputCfg& in = c.in[i];
+    in.purpose = Purpose::Panic;
+    in.contact = Contact::NC;
+    in.zone = (uint16_t)(i + 1);
+    in.part = 1;
+    in.debounce_ms = 100;
+    in.report_restore = false;
+    in.min_interval_s = 0;
+    in.custom_code = 0;
+  }
+  return c;
+}
+
+// План тревог: момент, прибор, вход. Импульс тревоги длится 1 с.
+struct Alarm {
+  uint32_t at;
+  size_t dev;
+  uint8_t idx;
+};
+
+struct Stimulus {
+  std::vector<Alarm> plan;
+  size_t next = 0;
+  std::vector<Alarm> releases;
+  size_t applied = 0;
+
+  // count тревог в [from, to): по одной в равных интервалах со случайным сдвигом.
+  void add(FakeRng& rng, size_t count, size_t ndev, uint32_t from, uint32_t to) {
+    uint32_t slot = (to - from) / (uint32_t)count;
+    for (size_t k = 0; k < count; k++) {
+      uint32_t off = (uint32_t)(rng.next() % (slot - 3000)) / 100 * 100;
+      Alarm a;
+      a.at = from + slot * (uint32_t)k + off;
+      a.dev = (size_t)(rng.next() % ndev);
+      a.idx = (uint8_t)(rng.next() % INPUT_COUNT);
+      plan.push_back(a);
+    }
+  }
+
+  void apply(World& w) {
+    while (next < plan.size() && (int32_t)(w.now - plan[next].at) >= 0) {
+      Alarm a = plan[next++];
+      SimDevice& d = *w.devs[a.dev];
+      d.mv[a.idx] = World::alarmMv(d.cfg.in[a.idx]);
+      a.at = w.now + 1000;
+      releases.push_back(a);
+      applied++;
+    }
+    for (size_t i = 0; i < releases.size();) {
+      if ((int32_t)(w.now - releases[i].at) >= 0) {
+        SimDevice& d = *w.devs[releases[i].dev];
+        d.mv[releases[i].idx] = World::normalMv(d.cfg.in[releases[i].idx]);
+        releases.erase(releases.begin() + (long)i);
+      } else {
+        i++;
+      }
+    }
+  }
+};
+
+static std::string lineFor(const World& w, uint16_t object, const Event& e) {
+  uint8_t b[SG_LINE_LEN];
+  TEST_ASSERT_EQUAL_MESSAGE(SG_LINE_LEN, formatCid(w.bcfg.rr, w.bcfg.line, object, e, b), g_ctx);
+  return std::string((const char*)b, SG_LINE_LEN);
+}
+
+static uint16_t lineObject(const std::string& s) { return (uint16_t)atoi(s.substr(7, 4).c_str()); }
+
+static std::string shown(const std::string& s) { return s.substr(0, s.size() - 1); }  // без 0x14
+
+static size_t countCode(const SimDevice& d, uint16_t code) {
+  size_t k = 0;
+  for (const Event& e : d.emitted)
+    if (e.code == code) k++;
+  return k;
+}
+
+// Ожидаемые строки по объектам: события приборов в порядке появления приборов.
+static std::map<uint16_t, std::vector<std::string>> expectedLines(const World& w) {
+  std::map<uint16_t, std::vector<std::string>> m;
+  for (const auto& d : w.devs)
+    for (const Event& e : d->emitted) m[d->cfg.object].push_back(lineFor(w, d->cfg.object, e));
+  return m;
+}
+
+// Строки ЦО по объектам совпадают с ожидаемыми один в один (ни повторов, ни пропусков,
+// порядок по каждому объекту сохранён).
+static void checkCentre(const World& w, const std::map<uint16_t, std::vector<std::string>>& exp) {
+  std::map<uint16_t, std::vector<std::string>> got;
+  for (const std::string& s : w.host.events()) got[lineObject(s)].push_back(s);
+  for (const auto& kv : got) CHECK(exp.count(kv.first) == 1);
+  size_t base_len = strlen(g_ctx);
+  for (const auto& kv : exp) {
+    const std::vector<std::string>& e = kv.second;
+    const std::vector<std::string>& g = got[kv.first];
+    size_t n = e.size() < g.size() ? e.size() : g.size();
+    size_t i = 0;
+    while (i < n && e[i] == g[i]) i++;
+    if (i < n || e.size() != g.size()) {
+      snprintf(g_ctx + base_len, sizeof(g_ctx) - base_len,
+               " object=%u expected=%u got=%u first diff at %u: exp '%s' got '%s'",
+               (unsigned)kv.first, (unsigned)e.size(), (unsigned)g.size(), (unsigned)i,
+               i < e.size() ? shown(e[i]).c_str() : "-", i < g.size() ? shown(g[i]).c_str() : "-");
+      TEST_FAIL_MESSAGE(g_ctx);
+    }
+  }
+}
+
+// Учёт приборов: журнал полон, E305 — по одному на запуск, E602 — по периоду теста.
+static void checkDevices(const World& w) {
+  for (const auto& d : w.devs) {
+    CHECK_EQ(0, (int)d->gaps);
+    CHECK_EQ(d->begins, (int)countCode(*d, 305));
+    CHECK_EQ((int)d->expectedTests(w.now), (int)countCode(*d, 602));
+  }
+}
+
+static size_t alarmsEmitted(const World& w) {
+  size_t k = 0;
+  for (const auto& d : w.devs) k += countCode(*d, 120);
+  return k;
+}
+
+static void setCtx(const char* name, uint64_t seed) {
+  snprintf(g_ctx, sizeof(g_ctx), "%s seed=%llu", name, (unsigned long long)seed);
+}
+
+// Два прибора, 20 тревог за час, затем ожидание тишины; доставка ровно один раз.
+static void runHour(World& w, Stimulus& st, uint64_t seed) {
+  FakeRng prng(seed * 31 + 5);
+  st.add(prng, 20, 2, 1 * kMin, 60 * kMin);
+  w.on_step = [&]() { st.apply(w); };
+  w.run(60 * kMin);
+  CHECK(w.settle(30 * kMin));
+  CHECK_EQ(20, (int)st.applied);
+  CHECK_EQ(20, (int)alarmsEmitted(w));
+}
+
+static void test_exactly_once_with_30pct_loss_both_ways() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.loss = w.down.loss = 0.3;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    Stimulus st;
+    runHour(w, st, seed);
+    CHECK(w.up.n_lost > 0 && w.down.n_lost > 0);
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+static void test_duplicated_and_reordered_frames() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.dup = w.down.dup = 0.3;
+    w.up.delay = w.down.delay = 0.3;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    Stimulus st;
+    runHour(w, st, seed);
+    CHECK(w.up.n_dup > 0 && w.down.n_dup > 0);
+    CHECK(w.up.n_delayed > 0 && w.down.n_delayed > 0);
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+// Базовый перезапускается сразу после того, как onFrame сохранил событие и вернулся;
+// ACK этого кадра пропадает, следующего tick старый экземпляр не получает. Очередь в ЦО
+// до кадра пуста — окно «строка записана, 0x06 ещё нет» исключено.
+static void test_base_restart_between_store_and_ack() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.loss = w.down.loss = 0.1;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    bool fired = false;
+    w.after_base_frame = [&](size_t qb, size_t mark) {
+      if (fired || w.now < 10 * kMin || qb != 0 || w.base->queued() == 0) return;
+      fired = true;
+      w.down.q.resize(mark);   // ACK (и его повтор, если был) не уходит
+      w.restartBase();
+    };
+    Stimulus st;
+    runHour(w, st, seed);
+    CHECK(fired);
+    CHECK_EQ(1, w.base_restarts);
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+// Прибор отправил тревогу, базовый её сохранил, ACK не дошёл — прибор перезапускается.
+static void test_object_restart_mid_delivery() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    Stimulus st;
+    FakeRng prng(seed * 31 + 5);
+    st.add(prng, 10, 2, 15 * kMin, 55 * kMin);
+    w.on_step = [&]() { st.apply(w); };
+    w.run(10 * kMin);
+    CHECK(w.quiet());
+
+    SimDevice& d = *w.devs[0];
+    w.down.loss = 1.0;
+    size_t before = w.base->queued() + w.host.events().size();
+    d.mv[0] = World::alarmMv(d.cfg.in[0]);
+    w.run(1000);
+    d.mv[0] = World::normalMv(d.cfg.in[0]);
+    w.run(1000);
+    CHECK(d.core->status().queued > 0);                              // не подтверждено
+    CHECK(w.base->queued() + w.host.events().size() > before);       // но сохранено базовым
+    w.restartDevice(0);
+    w.down.loss = 0;
+
+    w.run(50 * kMin);
+    CHECK(w.settle(30 * kMin));
+    CHECK_EQ(2, d.begins);
+    CHECK_EQ(11, (int)alarmsEmitted(w));
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+static void test_host_offline_two_hours() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.loss = w.down.loss = 0.1;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    Stimulus st;
+    FakeRng prng(seed * 31 + 5);
+    st.add(prng, 20, 2, 1 * kMin, 150 * kMin);
+    w.on_step = [&]() { st.apply(w); };
+    w.run(10 * kMin);
+    w.host.setOnline(false);
+    uint32_t off_at = w.now;
+    size_t lines = w.host.lines.size();
+    w.run(120 * kMin);
+    CHECK_EQ(lines, w.host.lines.size());   // ЦО молчал и ничего не получил
+    CHECK(w.base->queued() > 20);           // базовый копил
+    for (const auto& d : w.devs) CHECK(d->core->status().last_ack_ms > off_at);  // и подтверждал
+    w.host.setOnline(true);
+    w.run(30 * kMin);
+    CHECK(w.settle(30 * kMin));
+    CHECK_EQ(20, (int)alarmsEmitted(w));
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+// Запасной базовый (пустое хранилище, тот же ключ) ставится, когда всё доставлено:
+// приборы без перенастройки продолжают, E531 нет.
+static void test_spare_base_takes_over() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.loss = w.down.loss = 0.1;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    Stimulus st;
+    FakeRng prng(seed * 31 + 5);
+    st.add(prng, 10, 2, 1 * kMin, 25 * kMin);
+    w.on_step = [&]() { st.apply(w); };
+    w.run(25 * kMin);
+    CHECK(w.settle(30 * kMin));
+    w.replaceBaseWithSpare();
+    st.add(prng, 10, 2, w.now + 1 * kMin, w.now + 30 * kMin);
+    w.run(31 * kMin);
+    CHECK(w.settle(30 * kMin));
+    CHECK_EQ(20, (int)alarmsEmitted(w));
+    for (const std::string& s : w.host.events()) CHECK(s.find("E531") == std::string::npos);
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+// Прибор заменён другим (новый ключ, тот же номер объекта): перед его событиями — одно E531.
+static void test_replacement_device_emits_531() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.loss = w.down.loss = 0.1;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    Stimulus st;
+    FakeRng prng(seed * 31 + 5);
+    st.add(prng, 5, 1, 1 * kMin, 20 * kMin);
+    w.on_step = [&]() { st.apply(w); };
+    w.run(20 * kMin);
+    CHECK(w.settle(30 * kMin));
+    w.removeDevice(0);
+    w.addDevice(cfgFor(1001), seed * 100 + 9);
+    // Тревоги — только на новом приборе (индекс 1).
+    FakeRng prng2(seed * 31 + 6);
+    Stimulus st2;
+    st2.add(prng2, 5, 1, w.now + 1 * kMin, w.now + 20 * kMin);
+    for (Alarm& a : st2.plan) a.dev = 1;
+    w.on_step = [&]() { st2.apply(w); };
+    w.run(21 * kMin);
+    CHECK(w.settle(30 * kMin));
+    CHECK_EQ(10, (int)alarmsEmitted(w));
+
+    std::map<uint16_t, std::vector<std::string>> exp;
+    std::vector<std::string>& v = exp[1001];
+    for (const Event& e : w.devs[0]->emitted) v.push_back(lineFor(w, 1001, e));
+    Event e531;
+    e531.evno = 0;
+    e531.qual = QUAL_EVENT;
+    e531.code = 531;
+    e531.part = 0;
+    e531.zone = 0;
+    v.push_back(lineFor(w, 1001, e531));
+    for (const Event& e : w.devs[1]->emitted) v.push_back(lineFor(w, 1001, e));
+    checkDevices(w);
+    checkCentre(w, exp);
+  }
+}
+
+static void test_wrong_base_key_gets_nothing() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    FakeRng other(seed * 31 + 99);
+    KeyPair wrong = keysFromRng(other);
+    SimDevice& d = w.addDevice(cfgFor(1001), seed * 100 + 1, wrong.pub);
+    Stimulus st;
+    FakeRng prng(seed * 31 + 5);
+    st.add(prng, 5, 1, 1 * kMin, 30 * kMin);
+    w.on_step = [&]() { st.apply(w); };
+    w.run(31 * kMin);
+    CHECK(w.up.n_sent > 0);
+    CHECK_EQ(0, (int)w.host.events().size());
+    CHECK_EQ(0, (int)w.base->queued());
+    ObjectStatus s = d.core->status();
+    CHECK(!s.link_ready);
+    CHECK(!s.ever_acked);
+    CHECK_EQ(5, (int)alarmsEmitted(w));
+    CHECK_EQ((int)d.emitted.size(), (int)s.queued);   // все события остались в очереди
+    checkDevices(w);
+  }
+}
+
+// Все кадры приборов первого часа повторно поданы перезапущенному базовому.
+static void test_recorded_traffic_replayed_after_base_restart() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.loss = w.down.loss = 0.1;
+    w.up.record = true;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    Stimulus st;
+    runHour(w, st, seed);
+    w.up.record = false;
+    CHECK(w.up.offered.size() > 20);
+    w.restartBase();
+    size_t lines = w.host.events().size();
+    for (const std::vector<uint8_t>& f : w.up.offered) w.up.inject(f);
+    w.step();
+    CHECK_EQ(0, (int)w.base->queued());                  // повтор ничего не сохранил
+    CHECK_EQ((int)lines, (int)w.host.events().size());   // и ничего не выдал
+    w.run(5 * kMin);
+    CHECK(w.settle(30 * kMin));
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+// 5 000 случайных кадров (длина 0…165) в обе стороны за час, поверх условий первого теста.
+static void test_random_frames_injected() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.up.loss = w.down.loss = 0.3;
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    w.addDevice(cfgFor(1002), seed * 100 + 2);
+    Stimulus st;
+    FakeRng prng(seed * 31 + 5);
+    st.add(prng, 20, 2, 1 * kMin, 60 * kMin);
+    FakeRng junk(seed ^ 0x5EED5EEDull);
+    const uint32_t steps = 60 * kMin / World::kStepMs;
+    const uint32_t total = 5000;
+    uint32_t step_no = 0, injected = 0;
+    static const uint8_t kTypes[5] = {kHs1, kHs2, kData, kAck, kNoSess};
+    w.on_step = [&]() {
+      st.apply(w);
+      step_no++;
+      // Равномерно: к шагу k подано total·k/steps кадров.
+      while (injected < total && (uint64_t)injected * steps < (uint64_t)total * step_no) {
+        size_t n = (size_t)(junk.next() % (kMaxFrame + 1));
+        std::vector<uint8_t> f(n);
+        if (n > 0) junk.fill(f.data(), n);
+        // Половина — с известным типом и N по длине кадра: такие DATA доходят до поиска
+        // сеанса (базовый отвечает NOSESS) и проверки метки.
+        if (n >= 2 && (junk.next() & 1)) {
+          f[0] = kTypes[junk.next() % 5];
+          f[1] = (uint8_t)(n - 2);
+        }
+        if (junk.next() & 1)
+          w.up.inject(f);
+        else
+          w.down.inject(f);
+        injected++;
+      }
+    };
+    w.run(60 * kMin);
+    CHECK_EQ((int)total, (int)injected);
+    w.on_step = [&]() { st.apply(w); };
+    CHECK(w.settle(30 * kMin));
+    CHECK_EQ(20, (int)alarmsEmitted(w));
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_exactly_once_with_30pct_loss_both_ways);
+  RUN_TEST(test_duplicated_and_reordered_frames);
+  RUN_TEST(test_base_restart_between_store_and_ack);
+  RUN_TEST(test_object_restart_mid_delivery);
+  RUN_TEST(test_host_offline_two_hours);
+  RUN_TEST(test_spare_base_takes_over);
+  RUN_TEST(test_replacement_device_emits_531);
+  RUN_TEST(test_wrong_base_key_gets_nothing);
+  RUN_TEST(test_recorded_traffic_replayed_after_base_restart);
+  RUN_TEST(test_random_frames_injected);
+  return UNITY_END();
+}
