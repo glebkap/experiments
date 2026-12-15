@@ -1,0 +1,104 @@
+// Сеансы поверх Noise IK: прибор (инициатор) и базовый (ответчик).
+// Правила — docs/protocol.md. Все буферы out — не меньше kMaxFrame байт.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#include "frames.h"
+#include "noise_ik.h"
+#include "ports.h"
+
+namespace sm {
+
+// Сторона объектового прибора: одно знакомство «в полёте» и один рабочий сеанс.
+class ObjectSession {
+ public:
+  ObjectSession(const KeyPair& dev, const uint8_t base_pub[32], Rng& rng);
+  ~ObjectSession();
+  ObjectSession(const ObjectSession&) = delete;
+  ObjectSession& operator=(const ObjectSession&) = delete;
+
+  // Кадр HS1; прежний сеанс сохраняется до HS2. Заменяет незавершённое знакомство.
+  // 0, если base_pub — точка малого порядка.
+  size_t startHandshake(uint8_t* out);
+
+  enum class Rx { Ignored, HandshakeDone, Ack, NoSession };
+  // *acked_evno пишется только при Rx::Ack. NoSession — NOSESS с sid рабочего
+  // сеанса; сеанс не сбрасывается, новое знакомство начинает вызывающий.
+  Rx onFrame(const uint8_t* f, size_t n, uint32_t* acked_evno);
+
+  bool ready() const { return ready_; }
+  // Кадр DATA (pt не пересекается с out); 0, если !ready, n > 139 или ctr исчерпан.
+  size_t sealData(const uint8_t* pt, size_t n, uint8_t* out);
+  bool exhausted() const { return ctr_ == 0xFFFFFFFFu; }   // это значение не отправляется
+  void debugSetCtr(uint32_t v) { ctr_ = v; }                // только для тестов
+
+ private:
+  KeyPair dev_;
+  uint8_t base_pub_[32];
+  Rng& rng_;
+  // Знакомство в полёте.
+  NoiseIK hs_;
+  bool hs_active_;
+  uint8_t hs_id_[4];
+  // Рабочий сеанс.
+  bool ready_;
+  uint8_t sid_[4];
+  Ciphers keys_;
+  uint32_t ctr_;        // следующий ctr для DATA
+  uint32_t last_actr_;  // последний принятый actr
+};
+
+// Что пришло базовому в DATA. sid — 4 байта sid как u32 LE.
+struct RxData {
+  uint8_t dev_pub[32];
+  uint32_t sid;
+  bool first;     // первый верный DATA сеанса: он стал рабочим
+  size_t pt_len;
+};
+
+// Сторона базового: таблица сеансов фиксированного размера (без кучи).
+class BaseSessions {
+ public:
+  static constexpr size_t kMaxSessions = 64;
+
+  // capacity приводится к 1…64.
+  BaseSessions(const KeyPair& base, Rng& rng, size_t capacity = kMaxSessions);
+  ~BaseSessions();
+  BaseSessions(const BaseSessions&) = delete;
+  BaseSessions& operator=(const BaseSessions&) = delete;
+
+  enum class Rx { Ignored, Reply, Data };
+  // Reply: в out готовый кадр HS2 или NOSESS, длина в *out_len.
+  // Data: в pt (не меньше kMaxPlain байт) открытый текст, в d — чей он.
+  Rx onFrame(const uint8_t* f, size_t n, uint8_t* out, size_t* out_len, uint8_t* pt, RxData* d);
+  // Кадр ACK для рабочего сеанса sid; 0, если сеанса нет или actr исчерпан.
+  size_t sealAck(uint32_t sid, uint32_t evno, uint8_t* out);
+
+ private:
+  struct Slot {
+    bool used;
+    bool live;           // false — ожидает первого верного DATA
+    uint8_t sid[4];
+    uint8_t dev_pub[32];
+    Ciphers keys;
+    uint32_t last_ctr;   // последний принятый ctr
+    uint32_t actr;       // следующий actr
+    uint64_t stamp;      // момент последнего использования
+  };
+
+  Rx onHs1(const Frame& fr, uint8_t* out, size_t* out_len);
+  Rx onData(const uint8_t* f, const Frame& fr, uint8_t* out, size_t* out_len, uint8_t* pt,
+            RxData* d);
+  int find(const uint8_t sid[4]) const;
+  size_t pickSlot();   // свободный или вытесненный
+  void freeSlot(size_t i);
+
+  KeyPair base_;
+  Rng& rng_;
+  size_t cap_;
+  uint64_t clock_;
+  Slot slots_[kMaxSessions];
+};
+
+}  // namespace sm
