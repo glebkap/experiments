@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,8 @@ struct Stimulus {
   size_t next = 0;
   std::vector<Alarm> releases;
   size_t applied = 0;
+  // Зоны поданных тревог по объектам; вход idx — зона idx + 1 (cfgFor), не из cfg прибора.
+  std::map<uint16_t, std::multiset<uint16_t>> zones;
 
   // count тревог в [from, to): по одной в равных интервалах со случайным сдвигом.
   void add(FakeRng& rng, size_t count, size_t ndev, uint32_t from, uint32_t to) {
@@ -85,6 +88,7 @@ struct Stimulus {
       Alarm a = plan[next++];
       SimDevice& d = *w.devs[a.dev];
       d.mv[a.idx] = World::alarmMv(d.cfg.in[a.idx]);
+      zones[d.cfg.object].insert((uint16_t)(a.idx + 1));
       a.at = w.now + 1000;
       releases.push_back(a);
       applied++;
@@ -108,6 +112,9 @@ static std::string lineFor(const World& w, uint16_t object, const Event& e) {
 }
 
 static uint16_t lineObject(const std::string& s) { return (uint16_t)atoi(s.substr(7, 4).c_str()); }
+
+static uint16_t lineCode(const std::string& s) { return (uint16_t)atoi(s.substr(12, 3).c_str()); }
+static uint16_t lineZone(const std::string& s) { return (uint16_t)atoi(s.substr(17, 3).c_str()); }
 
 static std::string shown(const std::string& s) { return s.substr(0, s.size() - 1); }  // без 0x14
 
@@ -158,6 +165,29 @@ static void checkDevices(const World& w) {
   }
 }
 
+// Тревоги (E120) у ЦО по объектам совпадают с поданными стимулами как мультимножества зон.
+static void checkAlarmZones(const World& w, const std::vector<const Stimulus*>& sts) {
+  std::map<uint16_t, std::multiset<uint16_t>> exp, got;
+  for (const Stimulus* st : sts)
+    for (const auto& kv : st->zones) exp[kv.first].insert(kv.second.begin(), kv.second.end());
+  for (const std::string& s : w.host.events())
+    if (s[11] == 'E' && lineCode(s) == 120) got[lineObject(s)].insert(lineZone(s));
+  if (exp != got) {
+    size_t base_len = strlen(g_ctx);
+    std::string d;
+    for (const auto& kv : exp) {
+      d += " exp " + std::to_string(kv.first) + ":";
+      for (uint16_t z : kv.second) d += std::to_string(z) + ",";
+    }
+    for (const auto& kv : got) {
+      d += " got " + std::to_string(kv.first) + ":";
+      for (uint16_t z : kv.second) d += std::to_string(z) + ",";
+    }
+    snprintf(g_ctx + base_len, sizeof(g_ctx) - base_len, " alarm zones differ:%s", d.c_str());
+    TEST_FAIL_MESSAGE(g_ctx);
+  }
+}
+
 static size_t alarmsEmitted(const World& w) {
   size_t k = 0;
   for (const auto& d : w.devs) k += countCode(*d, 120);
@@ -191,6 +221,7 @@ static void test_exactly_once_with_30pct_loss_both_ways() {
     CHECK(w.up.n_lost > 0 && w.down.n_lost > 0);
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 
@@ -204,10 +235,12 @@ static void test_duplicated_and_reordered_frames() {
     w.addDevice(cfgFor(1002), seed * 100 + 2);
     Stimulus st;
     runHour(w, st, seed);
+    w.run(30000);   // запоздалые копии (до 20 с) успевают дойти до проверки
     CHECK(w.up.n_dup > 0 && w.down.n_dup > 0);
     CHECK(w.up.n_delayed > 0 && w.down.n_delayed > 0);
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 
@@ -234,6 +267,7 @@ static void test_base_restart_between_store_and_ack() {
     CHECK_EQ(1, w.base_restarts);
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 
@@ -255,6 +289,7 @@ static void test_object_restart_mid_delivery() {
     w.down.loss = 1.0;
     size_t before = w.base->queued() + w.host.events().size();
     d.mv[0] = World::alarmMv(d.cfg.in[0]);
+    st.zones[d.cfg.object].insert(1);
     w.run(1000);
     d.mv[0] = World::normalMv(d.cfg.in[0]);
     w.run(1000);
@@ -269,6 +304,7 @@ static void test_object_restart_mid_delivery() {
     CHECK_EQ(11, (int)alarmsEmitted(w));
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 
@@ -297,6 +333,7 @@ static void test_host_offline_two_hours() {
     CHECK_EQ(20, (int)alarmsEmitted(w));
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 
@@ -320,9 +357,10 @@ static void test_spare_base_takes_over() {
     w.run(31 * kMin);
     CHECK(w.settle(30 * kMin));
     CHECK_EQ(20, (int)alarmsEmitted(w));
-    for (const std::string& s : w.host.events()) CHECK(s.find("E531") == std::string::npos);
+    for (const std::string& s : w.host.events()) CHECK(lineCode(s) != 531);
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 
@@ -364,6 +402,7 @@ static void test_replacement_device_emits_531() {
     for (const Event& e : w.devs[1]->emitted) v.push_back(lineFor(w, 1001, e));
     checkDevices(w);
     checkCentre(w, exp);
+    checkAlarmZones(w, {&st, &st2});
   }
 }
 
@@ -406,14 +445,17 @@ static void test_recorded_traffic_replayed_after_base_restart() {
     CHECK(w.up.offered.size() > 20);
     w.restartBase();
     size_t lines = w.host.events().size();
+    size_t nosess = w.down.n_type[kNoSess];
     for (const std::vector<uint8_t>& f : w.up.offered) w.up.inject(f);
     w.step();
+    CHECK(w.down.n_type[kNoSess] > nosess);              // старые DATA: сеанса нет
     CHECK_EQ(0, (int)w.base->queued());                  // повтор ничего не сохранил
     CHECK_EQ((int)lines, (int)w.host.events().size());   // и ничего не выдал
     w.run(5 * kMin);
     CHECK(w.settle(30 * kMin));
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 
@@ -431,36 +473,57 @@ static void test_random_frames_injected() {
     FakeRng junk(seed ^ 0x5EED5EEDull);
     const uint32_t steps = 60 * kMin / World::kStepMs;
     const uint32_t total = 5000;
-    uint32_t step_no = 0, injected = 0;
+    uint32_t step_no = 0, injected = 0, up_data = 0, up_hs1 = 0;
     static const uint8_t kTypes[5] = {kHs1, kHs2, kData, kAck, kNoSess};
     w.on_step = [&]() {
       st.apply(w);
       step_no++;
       // Равномерно: к шагу k подано total·k/steps кадров.
       while (injected < total && (uint64_t)injected * steps < (uint64_t)total * step_no) {
+        // Половина — кадры, проходящие parseFrame: известный тип, точная длина тела,
+        // случайное тело. Остальные — произвольной длины 0…165.
+        bool shaped = junk.next() & 1;
+        uint8_t type = kTypes[junk.next() % 5];
         size_t n = (size_t)(junk.next() % (kMaxFrame + 1));
+        if (shaped) {
+          size_t body = type == kHs1 ? kHs1Body
+                        : type == kHs2 ? kHs2Body
+                        : type == kAck ? kAckBody
+                        : type == kNoSess ? kNoSessBody
+                        : kDataBodyMin + (size_t)(junk.next() % (kDataBodyMax - kDataBodyMin + 1));
+          n = kHdrLen + body;
+        }
         std::vector<uint8_t> f(n);
         if (n > 0) junk.fill(f.data(), n);
-        // Половина — с известным типом и N по длине кадра: такие DATA доходят до поиска
-        // сеанса (базовый отвечает NOSESS) и проверки метки.
-        if (n >= 2 && (junk.next() & 1)) {
-          f[0] = kTypes[junk.next() % 5];
-          f[1] = (uint8_t)(n - 2);
+        if (shaped) {
+          f[0] = type;
+          f[1] = (uint8_t)(n - kHdrLen);
         }
-        if (junk.next() & 1)
+        if (junk.next() & 1) {
           w.up.inject(f);
-        else
+          if (shaped && type == kData) up_data++;
+          if (shaped && type == kHs1) up_hs1++;
+        } else {
           w.down.inject(f);
+        }
         injected++;
       }
     };
     w.run(60 * kMin);
     CHECK_EQ((int)total, (int)injected);
+    CHECK(up_hs1 > 0);
+    CHECK(up_data > 0);
+    // Каждый DATA-кадр мусора дошёл до поиска сеанса: базовый ответил NOSESS
+    // (настоящие приборы NOSESS здесь не получают — базовый не перезапускался).
+    CHECK(w.down.n_type[kNoSess] >= up_data);
+    // HS1-мусор не породил HS2: ответов HS2 не больше, чем HS1 от самих приборов.
+    CHECK(w.down.n_type[kHs2] <= w.up.n_type[kHs1]);
     w.on_step = [&]() { st.apply(w); };
     CHECK(w.settle(30 * kMin));
     CHECK_EQ(20, (int)alarmsEmitted(w));
     checkDevices(w);
     checkCentre(w, expectedLines(w));
+    checkAlarmZones(w, {&st});
   }
 }
 

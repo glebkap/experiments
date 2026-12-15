@@ -42,6 +42,7 @@ struct LossyLink : Radio {
   std::vector<std::vector<uint8_t>> offered;  // все кадры send() при record
   std::vector<Pending> q;
   size_t n_sent = 0, n_lost = 0, n_dup = 0, n_delayed = 0;
+  size_t n_type[256] = {};  // кадры send() по байту типа (до решения о потере)
 
   LossyLink(uint64_t seed, const uint32_t& clock) : rng(seed), now(clock) {}
 
@@ -49,6 +50,7 @@ struct LossyLink : Radio {
     std::vector<uint8_t> v(f, f + n);
     if (record) offered.push_back(v);
     n_sent++;
+    if (n > 0) n_type[f[0]]++;
     if (uniform01(rng) < loss) {
       n_lost++;
       return true;
