@@ -2,6 +2,7 @@
 #include <unity.h>
 
 #include <string.h>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,12 +28,24 @@ static KeyPair makeKeys(FakeRng& rng) {
   return kp;
 }
 
-// Хранилище, которое может отказывать в записи только ключей d<…>.
+// Хранилище, которое может отказывать в записи только ключей d<…> и считает вызовы del.
 struct SelKv : MemKv {
   bool fail_d = false;
+  size_t dels = 0;
   bool put(const char* key, const uint8_t* buf, size_t len) override {
     if (fail_d && key[0] == 'd') return false;
     return MemKv::put(key, buf, len);
+  }
+  bool del(const char* key) override {
+    dels++;
+    return MemKv::del(key);
+  }
+  // Ключи очереди q<…> (без qh).
+  size_t queueKeys() const {
+    size_t n = 0;
+    for (const auto& kv : data)
+      if (kv.first[0] == 'q' && kv.first != "qh") n++;
+    return n;
   }
 };
 
@@ -290,7 +303,74 @@ static void test_queue_survives_restart() {
   TEST_ASSERT_EQUAL(1, c.size());
   TEST_ASSERT_TRUE(c[0] == line(1234, ev(1)));
   TEST_ASSERT_EQUAL(0, r.core->queued());
-  TEST_ASSERT_TRUE(r.kv.data.count("q0") == 0);
+  TEST_ASSERT_EQUAL(0, r.kv.dels);   // ячейка q0 остаётся; годность задаёт только qh
+}
+
+// --- очередь — кольцо ячеек q<n % ёмкость>, без удаления ключей ---
+
+static const uint16_t kSelfObj = 77;
+
+static Event zoneEv(uint16_t z) { return ev(z, 130, z); }
+
+static std::vector<std::string> zoneLines(uint16_t from, uint16_t to) {
+  std::vector<std::string> v;
+  for (uint16_t z = from; z <= to; z++) v.push_back(line(kSelfObj, zoneEv(z)));
+  return v;
+}
+
+// (а)+(б) Длинная смесь постановок и подтверждений, больше 3 кругов кольца ёмкостью 4:
+// всё выдано по порядку и по одному разу; ключей q<…> не больше 4; del не вызывается.
+static void test_ring_many_laps_in_order_exactly_once() {
+  Rig r(512, 4);
+  uint16_t next = 1;
+  const uint16_t total = 40;
+  for (uint32_t step = 0; next <= total; step++) {
+    size_t want = step % 4 + 1;
+    for (size_t k = 0; k < want && next <= total && r.core->queued() < 4; k++) r.core->injectForSelftest(kSelfObj, zoneEv(next++));
+    r.run((uint32_t)(step % 3 + 1) * 100);
+    TEST_ASSERT_TRUE(r.kv.queueKeys() <= 4);
+  }
+  r.run(20000);
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(total, c.size());
+  TEST_ASSERT_TRUE(c == zoneLines(1, total));
+  TEST_ASSERT_TRUE(r.kv.queueKeys() <= 4);
+  TEST_ASSERT_EQUAL(0, r.kv.dels);
+}
+
+// (в) Полная очередь отвергает следующее событие и не трогает ячейку головы.
+static void test_ring_full_refuses_and_keeps_head_slot() {
+  Rig r(512, 4);
+  for (uint16_t z = 1; z <= 4; z++) r.core->injectForSelftest(kSelfObj, zoneEv(z));
+  for (int i = 0; i < 100 && r.core->queued() == 4; i++) r.run(100);   // голова (1) подтверждена
+  TEST_ASSERT_EQUAL(3, r.core->queued());
+  r.core->injectForSelftest(kSelfObj, zoneEv(5));                                  // в ячейку 0
+  TEST_ASSERT_EQUAL(4, r.core->queued());
+  std::map<std::string, std::vector<uint8_t>> before = r.kv.data;
+  r.core->injectForSelftest(kSelfObj, zoneEv(6));   // полна: ячейка 1 (голова, зона 2) не трогается
+  TEST_ASSERT_EQUAL(4, r.core->queued());
+  TEST_ASSERT_TRUE(before == r.kv.data);
+  r.run(10000);
+  TEST_ASSERT_TRUE(r.cid() == zoneLines(1, 5));
+  TEST_ASSERT_EQUAL(0, r.kv.dels);
+}
+
+// (г) Новый BaseCore на том же хранилище посреди круга, очередь через точку перехода кольца.
+static void test_ring_restart_across_wrap() {
+  Rig r(512, 4);
+  for (uint16_t z = 1; z <= 3; z++) r.core->injectForSelftest(kSelfObj, zoneEv(z));
+  r.run(10000);
+  TEST_ASSERT_EQUAL(0, r.core->queued());   // head = tail = 3
+  for (uint16_t z = 4; z <= 6; z++) r.core->injectForSelftest(kSelfObj, zoneEv(z));   // ячейки 3, 0, 1
+  TEST_ASSERT_EQUAL(3, r.core->queued());
+  r.boot(512, 4);
+  TEST_ASSERT_EQUAL(3, r.core->queued());
+  r.core->injectForSelftest(kSelfObj, zoneEv(7));   // ячейка 2
+  r.run(10000);
+  TEST_ASSERT_TRUE(r.cid() == zoneLines(1, 7));
+  TEST_ASSERT_EQUAL(0, r.kv.dels);
+  TEST_ASSERT_TRUE(r.kv.queueKeys() <= 4);
 }
 
 static void test_second_device_same_object_emits_531_once() {
@@ -386,5 +466,8 @@ int main(int, char**) {
   RUN_TEST(test_first_device_emits_no_531);
   RUN_TEST(test_table_eviction_lru);
   RUN_TEST(test_bad_report_plaintext_ignored);
+  RUN_TEST(test_ring_many_laps_in_order_exactly_once);
+  RUN_TEST(test_ring_full_refuses_and_keeps_head_slot);
+  RUN_TEST(test_ring_restart_across_wrap);
   return UNITY_END();
 }

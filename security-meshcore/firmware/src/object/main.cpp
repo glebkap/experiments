@@ -12,7 +12,7 @@
 #include <target.h>
 
 #include "../common/esp_rng.h"
-#include "../common/fs_kv.h"
+#include "../common/nvs_kv.h"
 #include "../common/mesh_transport.h"
 #include "../common/usb_lines.h"
 #include "board_inputs.h"
@@ -34,7 +34,7 @@ constexpr size_t kCfgLen = 1 + 9 + kInputRec * sm::INPUT_COUNT;
 constexpr size_t kNetLen = sm::kNetCodeBinLen;   // запись net — двоичное тело кода сети
 
 EspRng rng;
-FsKv kv;
+NvsKv kv;
 UsbLines usb;
 BoardInputs io;
 Ui ui;

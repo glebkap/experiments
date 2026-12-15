@@ -16,7 +16,7 @@
 #include <target.h>
 
 #include "../common/esp_rng.h"
-#include "../common/fs_kv.h"
+#include "../common/nvs_kv.h"
 #include "../common/mesh_transport.h"
 #include "../common/usb_lines.h"
 
@@ -47,7 +47,7 @@ constexpr uint16_t kSelftestMaxZone = 999;
 #endif
 
 EspRng rng;
-FsKv kv;
+NvsKv kv;
 UsbLines usb;
 
 char line[sm::kCfgMaxLine + 16];

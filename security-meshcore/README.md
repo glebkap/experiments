@@ -22,13 +22,15 @@ tools/smcfg.py            создание сети, настройка приб
 tools/sc_sim.py           имитатор ЦО: приём строк Sur-Gard, ответы 0x06/0x15
 tools/remote.sh           запуск команды на хосте стенда (см. ниже)
 tools/tests/              pytest для инструментов
-firmware/platformio.ini   окружения native, object, base, base_selftest
+firmware/platformio.ini   окружения native, object, base, base_selftest, kvbench
+firmware/partitions_sm.csv таблица разделов: smkv (NVS, 512 КБ) вместо spiffs
 firmware/lib/proto/       логика без Arduino: кадры, сеансы, события, Sur-Gard,
                           объектовый и базовый приборы, USB-протокол (тесты на ПК)
 firmware/lib/monocypher/  Monocypher 4.0.2
-firmware/src/common/      радио MeshCore, хранилище LittleFS, ГСЧ, строки USB
+firmware/src/common/      радио MeshCore, хранилище NVS, ГСЧ, строки USB
 firmware/src/object/      прошивка объектового прибора
 firmware/src/base/        прошивка базового прибора
+firmware/src/kvbench/     измеритель хранилища на плате (не прибор)
 firmware/test/            модульные тесты (Unity), по набору на модуль
 ```
 
@@ -46,6 +48,17 @@ python -m pytest ../tools/tests -q    # тесты инструментов
 `base_selftest` — базовый прибор с самопроверкой: через 10 с после запуска и
 далее раз в 10 с он сам ставит в очередь событие объекта 123 (E130, раздел 1,
 зона 1, 2, 3 …), чтобы проверить выдачу в ЦО без второй платы.
+
+Хранилище приборов — NVS ESP-IDF в своём разделе `smkv` (`partitions_sm.csv`,
+`src/common/nvs_kv.*`); очередь базового — кольцо из 1000 ячеек без удаления
+ключей. `kvbench` — отдельная прошивка, которая меряет хранилище на плате при
+полной таблице и очереди и печатает результаты строками JSON; она стирает
+хранилище, после неё прибор прошивают и настраивают заново. Запуск и
+результаты — в [docs/stand.md](docs/stand.md), раздел «Хранилище»:
+
+```
+pio run -e kvbench -t upload --upload-port /dev/ttyACM0
+```
 
 ## Прошивка и настройка
 
@@ -103,3 +116,5 @@ tools/remote.sh python ../tools/sc_sim.py /dev/ttyACM0 --duration 70 --json
 - Веб-страницы настройки (этап 2).
 - Сна и работы от батареи (этап 3).
 - Шифрования flash (этап 3): ключи приборов и сети лежат во flash открыто.
+- Шифрования NVS: раздел `smkv` с закрытыми ключами не зашифрован (вместе с
+  шифрованием flash — этап 3).

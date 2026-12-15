@@ -52,8 +52,8 @@ void BaseCore::load() {
   size_t len = 0;
   if (kv_.get("qh", b, sizeof(b), &len) && len == kHeadRec) {
     uint32_t h = getU32(b), t = getU32(b + 4);
-    // Непомерная длина — испорченная запись: очередь считается пустой.
-    if ((uint32_t)(t - h) <= kMaxQueue) {
+    // Длина больше ёмкости кольца — испорченная запись: очередь считается пустой.
+    if ((uint32_t)(t - h) <= queue_cap_) {
       head_ = h;
       tail_ = t;
     }
@@ -192,6 +192,14 @@ bool BaseCore::saveHead(uint32_t head, uint32_t tail) {
   return kv_.put("qh", b, sizeof(b));
 }
 
+// Очередь — кольцо ячеек: событие с номером n (head/tail — сквозные 32-битные счётчики из qh)
+// лежит в ключе q<n % queue_cap_>, ключи перезаписываются на месте и никогда не удаляются
+// (удаление ключа в NVS стоит ~234 мс). Годность ячейки определяет только qh: ячейка из
+// [head, tail) всегда записана раньше, чем tail её перешагнул, а всё вне этого интервала —
+// устаревшее по определению. Пока очередь не полна, ячейки за хвостом не совпадают ни с одной
+// ячейкой из [head, tail). (Счётчики не переполняются на практике: 2^32 событий.)
+uint32_t BaseCore::slot(uint32_t n) const { return n % (uint32_t)queue_cap_; }
+
 bool BaseCore::enqueue(uint16_t object, const Event* ev, size_t n) {
   size_t used = queued();
   if (used > queue_cap_ || n > queue_cap_ - used) return false;
@@ -205,7 +213,7 @@ bool BaseCore::enqueue(uint16_t object, const Event* ev, size_t n) {
     b[9] = ev[i].part;
     put16(b + 10, ev[i].zone);
     char key[kKeyLen];
-    makeKey(key, 'q', tail_ + (uint32_t)i);
+    makeKey(key, 'q', slot(tail_ + (uint32_t)i));
     if (!kv_.put(key, b, sizeof(b))) return false;
   }
   if (!saveHead(head_, tail_ + (uint32_t)n)) return false;
@@ -217,19 +225,15 @@ void BaseCore::injectForSelftest(uint16_t object, const Event& e) { enqueue(obje
 
 void BaseCore::tick(uint32_t now_ms) {
   if (link_.tick(now_ms) && queued() > 0) {
-    // Подтверждено или отброшено: удалить голову; при отказе записи qh событие уйдёт снова.
-    if (saveHead(head_ + 1, tail_)) {
-      char key[kKeyLen];
-      makeKey(key, 'q', head_);
-      head_++;
-      kv_.del(key);
-    }
+    // Подтверждено или отброшено: голова сдвигается записью qh; ячейка остаётся и будет
+    // перезаписана. При отказе записи qh событие уйдёт снова.
+    if (saveHead(head_ + 1, tail_)) head_++;
   }
   while (link_.idle() && queued() > 0) {
     uint8_t b[kEvRec];
     size_t len = 0;
     char key[kKeyLen];
-    makeKey(key, 'q', head_);
+    makeKey(key, 'q', slot(head_));
     if (kv_.get(key, b, sizeof(b), &len) && len == kEvRec) {
       Event e;
       e.evno = getU32(b + 2);
@@ -243,7 +247,6 @@ void BaseCore::tick(uint32_t now_ms) {
     // Голова отсутствует или испорчена — пропустить, чтобы очередь не встала.
     head_++;
     saveHead(head_, tail_);
-    kv_.del(key);
   }
 }
 
