@@ -8,6 +8,7 @@
 #include <base_core.h>
 #include <cfgproto.h>
 #include <hal/usb_serial_jtag_ll.h>
+#include <host_gate.h>
 #include <monocypher.h>
 #include <netcode.h>
 #include <noise_ik.h>
@@ -36,7 +37,7 @@ constexpr size_t kNetLen = sm::kNetCodeBinLen;
 constexpr uint32_t kRadioRetryMs = 30000;
 // Serial.write/flush (ответы USB-протокола) ждут не дольше: захват блокировки HWCDC и
 // ожидание места в буфере, если хост не читает (по умолчанию в ядре — 100 мс).
-// Строки Sur-Gard идут мимо Serial.write (HostPort) и не ждут вовсе.
+// Строки Sur-Gard идут мимо Serial.write (UsjFifo/HostGate) и не ждут вовсе.
 constexpr uint32_t kTxTimeoutMs = 10;
 
 #if SM_SELFTEST
@@ -132,47 +133,39 @@ void serveUsb() {
 
 // --- порт ЦО ---
 
-// ByteStream для SurgardLink поверх USB-Serial/JTAG. Приём — Serial (HWCDC), передача —
-// мимо HWCDC, прямо в FIFO конечной точки IN (64 байта, строка — 21):
-// - HWCDC::write в ядре 2.0.17 при connected == false кладёт данные в кольцевой буфер уже
-//   после того, как разрешил прерывание IN_EMPTY; обработчик видит пустой буфер и
-//   выключается, и строка лежит до следующей записи (на плате: пары одинаковых строк
-//   с опозданием на 2 с);
-// - пока хост не забирает данные (порт закрыт), HWCDC копит их и при переполнении
-//   отбрасывает старые байты с разрывом строки — после открытия хост получил бы пачку
-//   устаревших строк.
-// Здесь строка уходит в FIFO, только когда он свободен (хост забрал прежний пакет); иначе
-// она ждёт, и более новая строка заменяет ожидающую. После открытия порта хост получает не
-// больше одной старой строки (застрявшей в FIFO), затем самую новую — ту, ответа на которую
-// ждёт SurgardLink. Запись никогда не ждёт. В Serial в этом режиме ничего не пишется,
-// поэтому обработчик HWCDC в FIFO не пишет.
-class HostPort final : public sm::ByteStream {
+// Аппаратная сторона порта ЦО для sm::HostGate (логика ожидания строк — в lib/proto/host_gate):
+// приём — Serial (HWCDC), передача — мимо HWCDC, прямо в FIFO конечной точки IN USB-Serial/JTAG
+// (64 байта, строка — 21). HWCDC::write в ядре 2.0.17 при connected == false разрешает
+// прерывание IN_EMPTY раньше, чем кладёт данные в кольцевой буфер, и строка лежит до следующей
+// записи (на плате: пары одинаковых строк с опозданием на 2 с); при закрытом порте он копит
+// строки и режет их при переполнении. В Serial в этом режиме ничего не пишется, поэтому
+// обработчик HWCDC в FIFO не пишет.
+class UsjFifo final : public sm::HostFifo {
  public:
-  size_t write(const uint8_t* p, size_t n) override {
-    if (p == nullptr || n == 0 || n > sizeof held_) return 0;
-    memcpy(held_, p, n);
-    held_len_ = n;
-    pump();
-    return n;
-  }
+  // Хост забрал прежний пакет: FIFO пуст и принимает данные.
+  bool free() override { return usb_serial_jtag_ll_txfifo_writable() != 0; }
 
-  int read() override { return Serial.read(); }   // −1, если пусто
-
-  // Отдаёт ожидающую строку, как только FIFO свободен.
-  void pump() {
-    if (held_len_ == 0 || !usb_serial_jtag_ll_txfifo_writable()) return;
-    usb_serial_jtag_ll_write_txfifo(held_, held_len_);
+  // При free() FIFO пуст, и 21 байт помещается целиком. Если всё же уложилась только часть
+  // (FIFO занят чужими байтами), начало строки уже не забрать: оно отправляется как есть,
+  // а put возвращает false — строка остаётся ждать и при следующем free() уходит целиком.
+  // ЦО увидит одну негодную строку (обрывок, слитый со следующей копией) и не ответит;
+  // SurgardLink повторит строку через 2 с. Обрывка, за которым ничего не следует, не бывает.
+  bool put(const uint8_t* p, size_t n) override {
+    if (!free()) return false;
+    uint32_t w = usb_serial_jtag_ll_write_txfifo(p, (uint32_t)n);
     usb_serial_jtag_ll_txfifo_flush();
-    held_len_ = 0;
+    return w == n;
   }
+
+  int rx() override { return Serial.read(); }   // −1, если пусто
 
  private:
   static_assert(sm::SG_LINE_LEN <= 64, "строка Sur-Gard — один пакет USB");
-  uint8_t held_[sm::SG_LINE_LEN];
-  size_t held_len_ = 0;
+  static_assert(sm::SG_LINE_LEN <= sm::HostGate::kMaxLine, "строка Sur-Gard помещается в HostGate");
 };
 
-HostPort host;
+UsjFifo usj_fifo;
+sm::HostGate host(usj_fifo);
 MeshTransport* radio = nullptr;
 sm::BaseCore* core = nullptr;
 bool provisioned_mode = false;
