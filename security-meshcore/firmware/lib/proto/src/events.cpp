@@ -1,0 +1,148 @@
+#include "events.h"
+
+#include <string.h>
+
+namespace sm {
+
+namespace {
+
+const char kKey[] = "evq";
+const uint8_t kVersion = 1;
+const uint32_t kLastEvno = 0xFFFFFFFEu;
+
+void put16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
+void put32(uint8_t* p, uint32_t v) { put16(p, v & 0xFFFF); put16(p + 2, v >> 16); }
+uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+uint32_t get32(const uint8_t* p) { return get16(p) | ((uint32_t)get16(p + 2) << 16); }
+
+bool fieldsOk(const Event& e) {
+  return e.evno != 0 && (e.qual == QUAL_EVENT || e.qual == QUAL_RESTORE) && e.code >= 100 &&
+         e.code <= 999 && e.part <= 99 && e.zone <= 999;
+}
+
+void putEvent(uint8_t* p, const Event& e) {
+  put32(p, e.evno);
+  p[4] = e.qual;
+  put16(p + 5, e.code);
+  p[7] = e.part;
+  put16(p + 8, e.zone);
+}
+
+Event getEvent(const uint8_t* p) {
+  Event e;
+  e.evno = get32(p);
+  e.qual = p[4];
+  e.code = get16(p + 5);
+  e.part = p[7];
+  e.zone = get16(p + 8);
+  return e;
+}
+
+}  // namespace
+
+size_t encodeReport(uint16_t object, uint16_t batt_mv, const Event* ev, size_t count, uint8_t* out) {
+  if (count > REPORT_MAX_EVENTS || object < 1 || object > 9999) return 0;
+  for (size_t i = 0; i < count; i++)
+    if (!fieldsOk(ev[i])) return 0;
+  put16(out, object);
+  put16(out + 2, batt_mv);
+  out[4] = (uint8_t)count;
+  for (size_t i = 0; i < count; i++) putEvent(out + 5 + 10 * i, ev[i]);
+  return 5 + 10 * count;
+}
+
+bool decodeReport(const uint8_t* in, size_t n, uint16_t* object, uint16_t* batt_mv, Event* ev,
+                  size_t* count) {
+  if (n < 5) return false;
+  size_t c = in[4];
+  if (c > REPORT_MAX_EVENTS || n != 5 + 10 * c) return false;
+  uint16_t obj = get16(in);
+  if (obj < 1 || obj > 9999) return false;
+  Event tmp[REPORT_MAX_EVENTS];
+  for (size_t i = 0; i < c; i++) {
+    tmp[i] = getEvent(in + 5 + 10 * i);
+    if (!fieldsOk(tmp[i])) return false;
+  }
+  *object = obj;
+  *batt_mv = get16(in + 2);
+  for (size_t i = 0; i < c; i++) ev[i] = tmp[i];
+  *count = c;
+  return true;
+}
+
+EventQueue::EventQueue(KvStore& kv, size_t capacity)
+    : kv_(kv), cap_(capacity < 1 ? 1 : (capacity > kMaxQueue ? kMaxQueue : capacity)) {
+  load();
+}
+
+// Блоб: версия u8 | последний evno u32 | count u8 | count × событие (10 байт).
+size_t EventQueue::serialize(uint8_t* b, const Event* ev, size_t n, uint32_t last) const {
+  b[0] = kVersion;
+  put32(b + 1, last);
+  b[5] = (uint8_t)n;
+  for (size_t i = 0; i < n; i++) putEvent(b + 6 + 10 * i, ev[i]);
+  return 6 + 10 * n;
+}
+
+bool EventQueue::load() {
+  uint8_t b[kBlobMax];
+  size_t len = 0;
+  if (!kv_.get(kKey, b, sizeof b, &len)) return false;
+  if (len < 6 || b[0] != kVersion) return false;
+  size_t n = b[5];
+  if (n > kMaxQueue || len != 6 + 10 * n) return false;
+  uint32_t last = get32(b + 1);
+  Event tmp[kMaxQueue];
+  for (size_t i = 0; i < n; i++) {
+    tmp[i] = getEvent(b + 6 + 10 * i);
+    if (tmp[i].evno > last) return false;
+    if (i > 0 && tmp[i].evno <= tmp[i - 1].evno) return false;
+  }
+  size_t skip = n > cap_ ? n - cap_ : 0;  // оставляем самые новые
+  count_ = n - skip;
+  for (size_t i = 0; i < count_; i++) q_[i] = tmp[skip + i];
+  last_ = last;
+  return true;
+}
+
+uint32_t EventQueue::push(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
+  if (last_ >= kLastEvno) return 0;
+  Event e;
+  e.evno = last_ + 1; e.qual = qual; e.code = code; e.part = part; e.zone = zone;
+
+  // Новое состояние собирается в буфере, RAM меняется только после успешной записи.
+  Event tmp[kMaxQueue];
+  size_t n = 0;
+  size_t skip = count_ >= cap_ ? count_ - cap_ + 1 : 0;
+  for (size_t i = skip; i < count_; i++) tmp[n++] = q_[i];
+  tmp[n++] = e;
+
+  uint8_t b[kBlobMax];
+  size_t len = serialize(b, tmp, n, e.evno);
+  if (!kv_.put(kKey, b, len)) return 0;
+  for (size_t i = 0; i < n; i++) q_[i] = tmp[i];
+  count_ = n;
+  last_ = e.evno;
+  return e.evno;
+}
+
+size_t EventQueue::peek(Event* out, size_t max) const {
+  size_t n = count_ < max ? count_ : max;
+  for (size_t i = 0; i < n; i++) out[i] = q_[i];
+  return n;
+}
+
+void EventQueue::ackUpTo(uint32_t evno) {
+  if (evno > last_) return;  // не может быть настоящим подтверждением
+  size_t k = 0;
+  while (k < count_ && q_[k].evno <= evno) k++;
+  if (k == 0) return;
+  for (size_t i = k; i < count_; i++) q_[i - k] = q_[i];
+  count_ -= k;
+  // Отказ записи не откатывает RAM: после рестарта события уйдут повторно, получатель отсеет по evno.
+  uint8_t b[kBlobMax];
+  size_t len = serialize(b, q_, count_, last_);
+  kv_.put(kKey, b, len);
+}
+
+}  // namespace sm
