@@ -171,10 +171,35 @@ void test_unformattable_event_dropped() {
   SurgardLink l(s, 1, 1);
   settle(l, s);
   l.send(10000, mk());
-  TEST_ASSERT_TRUE(l.idle());
+  TEST_ASSERT_FALSE(l.idle());
   TEST_ASSERT_EQUAL(0, s.out.size());
   TEST_ASSERT_TRUE(l.tick(2100));
+  TEST_ASSERT_TRUE(l.idle());
   TEST_ASSERT_FALSE(l.tick(2200));
+}
+
+void test_stale_ack_before_send_not_taken() {
+  MemStream s;
+  SurgardLink l(s, 1, 1);
+  settle(l, s);
+  s.feed("\x06");
+  l.send(123, mk());
+  TEST_ASSERT_FALSE(l.tick(2100));
+  TEST_ASSERT_FALSE(l.idle());
+  TEST_ASSERT_EQUAL(1, count(s.out, LINE));
+}
+
+void test_rejected_send_blocks_until_tick() {
+  MemStream s;
+  SurgardLink l(s, 1, 1);
+  settle(l, s);
+  l.send(10000, mk());
+  l.send(123, mk());  // игнорируется
+  TEST_ASSERT_EQUAL(0, s.out.size());
+  TEST_ASSERT_TRUE(l.tick(2100));
+  TEST_ASSERT_TRUE(l.idle());
+  l.send(123, mk());
+  TEST_ASSERT_EQUAL(1, count(s.out, LINE));
 }
 
 void test_clock_wrap() {
@@ -203,6 +228,8 @@ int main() {
   RUN_TEST(test_hb_reply_not_taken_as_event_ack);
   RUN_TEST(test_junk_bytes_ignored);
   RUN_TEST(test_unformattable_event_dropped);
+  RUN_TEST(test_stale_ack_before_send_not_taken);
+  RUN_TEST(test_rejected_send_blocks_until_tick);
   RUN_TEST(test_clock_wrap);
   return UNITY_END();
 }

@@ -61,11 +61,12 @@ void SurgardLink::writeLine(const uint8_t* line, uint32_t now) {
 }
 
 void SurgardLink::send(uint16_t object, const Event& e) {
-  if (state_ != IDLE) return;
+  if (!idle()) return;
   if (formatCid(rr_, line_, object, e, pending_) == 0) {
     rejected_ = true;
     return;
   }
+  while (host_.read() >= 0) {}  // устаревшие байты не относятся к новому событию
   host_.write(pending_, SG_LINE_LEN);
   state_ = EVENT;
   fresh_ = true;
