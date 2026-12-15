@@ -1,0 +1,45 @@
+// Входы платы: шлейфы, батарея, кнопка.
+//   входы 1–4 — GPIO 4, 6, 15, 16, напряжение analogReadMilliVolts; для NO/NC — внутренняя
+//              подтяжка к 3,3 В;
+//   входы 5–7 — GPIO 33, 47, 48, INPUT_PULLUP, значение 0 или 3300 мВ;
+//   батарея   — HeltecV4Board MeshCore;
+//   кнопка    — GPIO0 (BOOT), к земле.
+#pragma once
+
+#include <inputs.h>
+#include <stdint.h>
+
+class BoardInputs {
+ public:
+  static constexpr uint32_t kSampleMs = 20;
+  static constexpr uint32_t kBatteryMs = 60000;
+
+  // contact[i] — вид контакта входа i; задаёт подтяжку входов 1–4.
+  void begin(const sm::Contact contact[sm::INPUT_COUNT]);
+
+  // true раз в kSampleMs: прочитаны все входы, mv() обновлены.
+  bool sample(uint32_t now_ms);
+  uint16_t mv(uint8_t idx) const { return idx < sm::INPUT_COUNT ? mv_[idx] : 0; }
+
+  // true при первом вызове и затем раз в kBatteryMs: battMv() обновлено.
+  bool battery(uint32_t now_ms);
+  uint16_t battMv() const { return batt_mv_; }
+
+  // true при отпускании кнопки после короткого (< 1 с) нажатия.
+  bool buttonShort(uint32_t now_ms);
+
+ private:
+  bool pull_[sm::INPUT_COUNT] = {};
+  uint16_t mv_[sm::INPUT_COUNT] = {};
+  bool sampled_ = false;
+  uint32_t sample_ms_ = 0;
+
+  bool batt_read_ = false;
+  uint32_t batt_ms_ = 0;
+  uint16_t batt_mv_ = 0;
+
+  bool btn_raw_ = false;      // нажата (по последнему чтению)
+  bool btn_stable_ = false;   // нажата (после антидребезга)
+  uint32_t btn_change_ = 0;
+  uint32_t btn_down_ = 0;
+};

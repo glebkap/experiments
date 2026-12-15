@@ -1,0 +1,25 @@
+// Строки USB-протокола настройки поверх Serial (USB CDC).
+#pragma once
+
+#include <stddef.h>
+
+class UsbLines {
+ public:
+  void begin();
+
+  // Собирает байты в line[0..cap) до '\n' (стоящий перед ним '\r' отбрасывается).
+  // true — строка готова, *n — её длина без перевода строки. Строка длиннее cap дочитывается
+  // до конца и отдаётся с *n > max(cap, 2048): содержимое line тогда не годно, handleLine
+  // ответит too_long по одной длине. Между вызовами передавать тот же буфер.
+  // В начале следующего вызова буфер стирается (crypto_wipe): строка может нести секрет.
+  bool poll(char* line, size_t cap, size_t* n);
+
+  // Строка ответа и '\n'.
+  void reply(const char* s);
+
+ private:
+  size_t len_ = 0;
+  bool over_ = false;
+  char* done_ = nullptr;   // буфер отданной строки, ещё не стёртый
+  size_t done_cap_ = 0;
+};

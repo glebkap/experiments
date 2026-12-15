@@ -1,0 +1,40 @@
+// Радиоканал поверх MeshCore: наши кадры — полезная нагрузка GRP_DATA канала сети.
+//
+// Канал: секрет — первые 16 байт BLAKE2b-512("SM1 channel" ‖ base_pub), байт-хэш канала —
+// первый байт SHA-256 секрета (как у группового канала MeshCore). Шифрование канала MeshCore
+// только носитель, защиту даёт наш слой. Пакеты не ретранслируются; объявлений (advert),
+// контактов и текстов нет. MeshCore дополняет данные нулями до блока AES (16 байт), поэтому
+// получатель видит кадр с хвостом нулей — разбор кадра его игнорирует.
+// Создавать после запуска глобальных конструкторов (в setup()), один экземпляр.
+#pragma once
+
+#include <Mesh.h>
+#include <netcode.h>
+#include <ports.h>
+#include <stddef.h>
+#include <stdint.h>
+
+class MeshTransport : public sm::Radio, private mesh::Mesh {
+ public:
+  MeshTransport();
+
+  // Радио по параметрам сети (частота, полоса, SF, CR, мощность — без своих пределов).
+  // false — радиомодуль не запустился.
+  bool begin(const sm::NetCode& net);
+  // false, если n > 165 или у MeshCore нет свободного пакета.
+  bool send(const uint8_t* frame, size_t n) override;
+  void loop();
+  void onFrame(void (*cb)(const uint8_t* f, size_t n, void* ctx), void* ctx);
+  int16_t lastRssi() const;   // дБм, последнего принятого кадра канала
+
+ private:
+  bool allowPacketForward(const mesh::Packet* packet) override;
+  int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) override;
+  void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel,
+                       uint8_t* data, size_t len) override;
+
+  mesh::GroupChannel ch_;
+  void (*cb_)(const uint8_t*, size_t, void*) = nullptr;
+  void* ctx_ = nullptr;
+  int16_t rssi_ = 0;
+};

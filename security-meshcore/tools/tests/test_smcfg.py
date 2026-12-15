@@ -150,6 +150,14 @@ def test_set_object_with_config_file(device, tmp_path):
     assert d.requests == [{"cmd": "set", "net": net, "cfg": cfg}]
 
 
+def test_info_sends_info_and_prints_reply(device, capsys):
+    reply = {"ok": True, "fw": "object", "ver": "0.1.0", "provisioned": False}
+    d = device(reply)
+    assert smcfg.main(["info", d.port]) == 0
+    assert d.requests == [{"cmd": "info"}]
+    assert json.loads(capsys.readouterr().out) == reply
+
+
 def test_error_reply_exits_nonzero_and_prints_err(device, capsys):
     d = device({"ok": False, "err": "bad_cfg:object"})
     rc = smcfg.main(["get", d.port])

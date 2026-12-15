@@ -2,6 +2,7 @@
 """Создание сети и настройка приборов по USB (протокол — docs/protocol.md, «Настройка по USB»).
 
   smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14
+  smcfg.py info PORT
   smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1
   smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json]
   smcfg.py get PORT
@@ -164,9 +165,11 @@ def _open(port):
     s.timeout = 0.1
     s.write_timeout = REPLY_TIMEOUT_S
     try:
-        # DTR/RTS не поднимаем до open(), чтобы не перезапустить плату
-        s.dtr = False
-        s.rts = False
+        # DTR и RTS остаются поднятыми, как их поднимает драйвер при открытии: у ESP32-S3
+        # (USB-Serial/JTAG) состояние RTS=1, DTR=0 сбрасывает плату, а сброс DTR раньше
+        # RTS проходит через него. При закрытии драйвер опускает обе линии разом.
+        s.dtr = True
+        s.rts = True
     except (serial.SerialException, OSError, ValueError):
         pass
     s.open()
@@ -298,6 +301,10 @@ def main(argv=None):
     s.add_argument("--cr", type=int, default=5)
     s.add_argument("--tx", type=int, default=14, help="мощность, дБм")
     s.set_defaults(fn=cmd_newnet)
+
+    s = sub.add_parser("info", help="вид прошивки, версия, настроен ли прибор")
+    s.add_argument("port")
+    s.set_defaults(fn=lambda a: _run(a.port, {"cmd": "info"}))
 
     s = sub.add_parser("provision-base", help="настроить базовый прибор (однократно)")
     s.add_argument("port")
