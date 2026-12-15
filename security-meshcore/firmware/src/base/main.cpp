@@ -1,11 +1,261 @@
-// Прошивка базового приёмника: пока только заставка в USB-порт раз в секунду.
+// Базовый приёмник (Heltec WiFi LoRa 32 V4).
+// Не настроен — только USB-протокол настройки (info, provision); радио не запускается.
+// Настроен — радио MeshCore и BaseCore; USB-порт с первого байта принадлежит SurgardLink:
+// никакого JSON и текста, только строки Sur-Gard наружу и 0x06/0x15 внутрь.
+// Вернуть прибор в «не настроен» можно только esptool erase_flash и новой прошивкой.
+// Экран выключен (Vext не включается), Wi-Fi и BLE не используются.
 #include <Arduino.h>
+#include <base_core.h>
+#include <cfgproto.h>
+#include <hal/usb_serial_jtag_ll.h>
+#include <monocypher.h>
+#include <netcode.h>
+#include <noise_ik.h>
+#include <string.h>
+#include <target.h>
+
+#include "../common/esp_rng.h"
+#include "../common/fs_kv.h"
+#include "../common/mesh_transport.h"
+#include "../common/usb_lines.h"
+
+namespace {
+
+constexpr char kVer[] = "0.1.0";
+
+// Ключи хранилища (d<n>, q<n>, qh — у BaseCore).
+constexpr char kKeyBase[] = "basekey";   // 32 байта закрытого ключа сети (пишется последним)
+constexpr char kKeyNet[] = "net";        // код сети в двоичном виде (43 байта, как SMN1-…)
+constexpr char kKeyCfg[] = "bcfg";       // version u8 | rr u8 | line u8
+
+constexpr uint8_t kCfgVersion = 1;
+constexpr size_t kCfgLen = 3;
+constexpr size_t kNetLen = sm::kNetCodeBinLen;
+
+// Радио не запустилось: в порт ничего не пишется, через 30 с перезапуск.
+constexpr uint32_t kRadioRetryMs = 30000;
+// Serial.write/flush (ответы USB-протокола) ждут не дольше: захват блокировки HWCDC и
+// ожидание места в буфере, если хост не читает (по умолчанию в ядре — 100 мс).
+// Строки Sur-Gard идут мимо Serial.write (HostPort) и не ждут вовсе.
+constexpr uint32_t kTxTimeoutMs = 10;
+
+#if SM_SELFTEST
+constexpr uint32_t kSelftestMs = 10000;
+constexpr uint16_t kSelftestObject = 123;
+constexpr uint16_t kSelftestMaxZone = 999;
+#endif
+
+EspRng rng;
+FsKv kv;
+UsbLines usb;
+
+char line[sm::kCfgMaxLine + 16];
+char out[256];
+bool restart_pending = false;
+
+// --- записи хранилища ---
+
+bool loadNet(sm::NetCode* n) {
+  uint8_t b[kNetLen];
+  size_t len = 0;
+  return kv.get(kKeyNet, b, sizeof b, &len) && sm::decodeNetBin(b, len, n);
+}
+
+bool loadCfg(sm::BaseCfg* c) {
+  uint8_t b[kCfgLen];
+  size_t len = 0;
+  if (!kv.get(kKeyCfg, b, sizeof b, &len) || len != kCfgLen || b[0] != kCfgVersion) return false;
+  if (b[1] > 99 || b[2] > 9) return false;
+  c->rr = b[1];
+  c->line = b[2];
+  return true;
+}
+
+// Настроен: все три записи читаются и годны, открытый ключ из basekey равен net.base_pub.
+bool loadSettings(sm::BaseCfg* c, sm::NetCode* n, sm::KeyPair* kp) {
+  if (!loadNet(n) || !loadCfg(c)) return false;
+  uint8_t priv[32];
+  size_t len = 0;
+  bool ok = kv.get(kKeyBase, priv, sizeof priv, &len) && len == sizeof priv;
+  if (ok) {
+    sm::keypairFromPriv(priv, kp);
+    ok = memcmp(kp->pub, n->base_pub, sizeof kp->pub) == 0;
+    if (!ok) crypto_wipe(kp, sizeof *kp);
+  }
+  crypto_wipe(priv, sizeof priv);
+  return ok;
+}
+
+// --- USB-протокол (только без настроек) ---
+
+class Handlers final : public sm::CfgHandlers {
+ public:
+  bool loadObject(sm::ObjectCfg*, sm::NetCode*) override { return false; }
+  bool saveObject(const sm::ObjectCfg&, const sm::NetCode&) override { return false; }
+  bool devicePub(uint8_t*) override { return false; }
+  bool ensureDeviceKey() override { return false; }
+  void fillState(JsonObject) override {}
+  bool eraseAll() override { return false; }
+
+  bool provisioned() override {
+    sm::BaseCfg c;
+    sm::NetCode n;
+    sm::KeyPair kp;
+    bool ok = loadSettings(&c, &n, &kp);
+    crypto_wipe(&kp, sizeof kp);
+    return ok;
+  }
+
+  // net, затем bcfg, затем basekey: без годного basekey прибор считается ненастроенным.
+  bool provisionBase(const uint8_t priv[32], const sm::NetCode& n, uint8_t rr, uint8_t ln) override {
+    uint8_t nb[kNetLen];
+    if (!sm::encodeNetBin(n, nb) || !kv.put(kKeyNet, nb, sizeof nb)) return false;
+    const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln};
+    if (!kv.put(kKeyCfg, cb, sizeof cb) || !kv.put(kKeyBase, priv, 32)) return false;
+    restart_pending = true;
+    return true;
+  }
+} handlers;
+
+void serveUsb() {
+  size_t n = 0;
+  if (!usb.poll(line, sizeof line, &n)) return;
+  size_t k = sm::handleLine(line, n, true, kVer, handlers, out, sizeof out);
+  crypto_wipe(line, sizeof line);   // строка provision несёт секрет сети
+  if (k > 0) usb.reply(out);        // 0 — ответ не уместился: запрос остаётся без ответа
+  if (restart_pending) {
+    Serial.flush();
+    delay(100);   // последний пакет USB уходит к хосту
+    ESP.restart();
+  }
+}
+
+// --- порт ЦО ---
+
+// ByteStream для SurgardLink поверх USB-Serial/JTAG. Приём — Serial (HWCDC), передача —
+// мимо HWCDC, прямо в FIFO конечной точки IN (64 байта, строка — 21):
+// - HWCDC::write в ядре 2.0.17 при connected == false кладёт данные в кольцевой буфер уже
+//   после того, как разрешил прерывание IN_EMPTY; обработчик видит пустой буфер и
+//   выключается, и строка лежит до следующей записи (на плате: пары одинаковых строк
+//   с опозданием на 2 с);
+// - пока хост не забирает данные (порт закрыт), HWCDC копит их и при переполнении
+//   отбрасывает старые байты с разрывом строки — после открытия хост получил бы пачку
+//   устаревших строк.
+// Здесь строка уходит в FIFO, только когда он свободен (хост забрал прежний пакет); иначе
+// она ждёт, и более новая строка заменяет ожидающую. После открытия порта хост получает не
+// больше одной старой строки (застрявшей в FIFO), затем самую новую — ту, ответа на которую
+// ждёт SurgardLink. Запись никогда не ждёт. В Serial в этом режиме ничего не пишется,
+// поэтому обработчик HWCDC в FIFO не пишет.
+class HostPort final : public sm::ByteStream {
+ public:
+  size_t write(const uint8_t* p, size_t n) override {
+    if (p == nullptr || n == 0 || n > sizeof held_) return 0;
+    memcpy(held_, p, n);
+    held_len_ = n;
+    pump();
+    return n;
+  }
+
+  int read() override { return Serial.read(); }   // −1, если пусто
+
+  // Отдаёт ожидающую строку, как только FIFO свободен.
+  void pump() {
+    if (held_len_ == 0 || !usb_serial_jtag_ll_txfifo_writable()) return;
+    usb_serial_jtag_ll_write_txfifo(held_, held_len_);
+    usb_serial_jtag_ll_txfifo_flush();
+    held_len_ = 0;
+  }
+
+ private:
+  static_assert(sm::SG_LINE_LEN <= 64, "строка Sur-Gard — один пакет USB");
+  uint8_t held_[sm::SG_LINE_LEN];
+  size_t held_len_ = 0;
+};
+
+HostPort host;
+MeshTransport* radio = nullptr;
+sm::BaseCore* core = nullptr;
+bool provisioned_mode = false;
+uint32_t started_ms = 0;
+
+#if SM_SELFTEST
+uint32_t selftest_last_ms = 0;
+uint16_t selftest_zone = 0;
+
+// Через 10 с после запуска и далее раз в 10 с: E130, раздел 1, зона 1, 2 … 999, 1 …
+void selftest(uint32_t now) {
+  if ((uint32_t)(now - selftest_last_ms) < kSelftestMs) return;
+  selftest_last_ms += kSelftestMs;
+  selftest_zone = selftest_zone >= kSelftestMaxZone ? 1 : (uint16_t)(selftest_zone + 1);
+  sm::Event e;
+  e.evno = selftest_zone;
+  e.qual = sm::QUAL_EVENT;
+  e.code = 130;
+  e.part = 1;
+  e.zone = selftest_zone;
+  core->injectForSelftest(kSelftestObject, e);
+}
+#endif
+
+void onRadioFrame(const uint8_t* f, size_t n, void*) {
+  if (core != nullptr) core->onFrame(f, n, millis());
+}
+
+}  // namespace
 
 void setup() {
-  Serial.begin(115200);
+  rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
+  board.begin();
+  // board.begin() включает Vext (на этой плате — низким уровнем, см. docs/stand.md);
+  // экран базовому не нужен.
+  digitalWrite(PIN_VEXT_EN, HIGH);
+  bool fs_ok = kv.begin();
+
+  sm::BaseCfg cfg;
+  sm::NetCode net;
+  sm::KeyPair kp;
+  provisioned_mode = fs_ok && loadSettings(&cfg, &net, &kp);
+
+  // ПОРЯДОК: радио — до Serial.begin(). При сбое запуска MeshCore печатает в Serial
+  // «ERROR: radio init failed», а до Serial.begin() HWCDC::write ничего не отправляет.
+  // См. mesh_transport.h.
+  static MeshTransport transport;
+  if (provisioned_mode && transport.begin(net)) radio = &transport;
+  started_ms = millis();
+  if (provisioned_mode && radio == nullptr) {
+    // Базовый, который не слышит приборы, не должен выглядеть живым для ЦО: ни строки
+    // в порт (без контроля связи ЦО сообщит о потере приёмника), перезапуск через 30 с.
+    crypto_wipe(&kp, sizeof kp);
+    return;
+  }
+
+  usb.begin();
+  Serial.setTxTimeoutMs(kTxTimeoutMs);
+  if (!provisioned_mode) return;
+
+  static sm::BaseCore base(cfg, kp, *radio, rng, kv, host);
+  crypto_wipe(&kp, sizeof kp);
+  core = &base;
+  radio->onFrame(onRadioFrame, nullptr);
+#if SM_SELFTEST
+  selftest_last_ms = millis();
+#endif
 }
 
 void loop() {
-  Serial.println("SM base 0.1.0");
-  delay(1000);
+  if (!provisioned_mode) {
+    serveUsb();
+    return;
+  }
+  if (radio == nullptr) {
+    if ((uint32_t)(millis() - started_ms) >= kRadioRetryMs) ESP.restart();
+    return;
+  }
+  radio->loop();
+  uint32_t now = millis();
+  core->tick(now);
+#if SM_SELFTEST
+  selftest(now);
+#endif
+  host.pump();
 }
