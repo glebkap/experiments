@@ -1,0 +1,214 @@
+// Логика объектового прибора (правила расписания — object_core.h).
+#include "object_core.h"
+
+#include "frames.h"
+
+namespace sm {
+
+namespace {
+constexpr uint32_t kFastMs = 8000;
+constexpr uint32_t kFastJitterMs = 2000;
+constexpr uint32_t kSlowMs = 60000;
+constexpr uint32_t kSlowJitterMs = 10000;
+constexpr uint32_t kNoSessGapMs = 60000;   // NOSESS запускает знакомство не чаще
+constexpr uint32_t kBattHystMv = 200;
+constexpr uint16_t kCodeBattLow = 302;
+constexpr uint16_t kCodeRestart = 305;
+constexpr uint16_t kCodeButton = 601;
+constexpr uint16_t kCodeTest = 602;
+}  // namespace
+
+bool validObjectCfg(const ObjectCfg& c) {
+  if (c.object < 1 || c.object > 9999) return false;
+  if (c.test_period_min < 1 || c.test_period_min > 1440) return false;
+  if (c.fast_retries < 1 || c.fast_retries > 8) return false;
+  for (size_t i = 0; i < INPUT_COUNT; i++)
+    if (!validInputCfg((uint8_t)i, c.in[i])) return false;
+  return true;
+}
+
+ObjectCore::ObjectCore(const ObjectCfg& cfg, const KeyPair& dev, const uint8_t base_pub[32],
+                       Radio& radio, Rng& rng, KvStore& kv)
+    : cfg_(cfg), radio_(radio), rng_(rng), sess_(dev, base_pub, rng), q_(kv), in_(cfg.in, *this) {}
+
+void ObjectCore::begin(uint32_t now_ms) {
+  now_ = now_ms;
+  begun_ = true;
+  test_from_ = now_ms;
+  emit(QUAL_EVENT, kCodeRestart, 0, 0);
+  service(now_ms);
+}
+
+void ObjectCore::onSample(uint8_t idx, uint16_t mv, uint32_t now_ms) {
+  now_ = now_ms;
+  in_.sample(idx, mv, now_ms);
+  service(now_ms);
+}
+
+void ObjectCore::onBattery(uint16_t mv, uint32_t now_ms) {
+  now_ = now_ms;
+  batt_mv_ = mv;
+  if (cfg_.batt_low_mv != 0) {
+    if (!batt_low_ && mv < cfg_.batt_low_mv) {
+      batt_low_ = true;
+      emit(QUAL_EVENT, kCodeBattLow, 0, 0);
+    } else if (batt_low_ && (uint32_t)mv > (uint32_t)cfg_.batt_low_mv + kBattHystMv) {
+      batt_low_ = false;
+      emit(QUAL_RESTORE, kCodeBattLow, 0, 0);
+    }
+  }
+  service(now_ms);
+}
+
+void ObjectCore::onButton(uint32_t now_ms) {
+  now_ = now_ms;
+  emit(QUAL_EVENT, kCodeButton, 0, 0);
+  service(now_ms);
+}
+
+void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
+  now_ = now_ms;
+  uint32_t evno = 0;
+  switch (sess_.onFrame(f, n, &evno)) {
+    case ObjectSession::Rx::HandshakeDone:
+      if (q_.size() > 0) {
+        sendData(now_ms);   // ответная передача, не попытка
+        armNext(now_ms);
+      } else {
+        pending_ = false;
+      }
+      break;
+    case ObjectSession::Rx::Ack:
+      q_.ackUpTo(evno);
+      unanswered_ = 0;
+      ever_acked_ = true;
+      last_ack_ms_ = now_ms;
+      if (q_.size() > 0) {
+        sendData(now_ms);
+        armNext(now_ms);    // unanswered == 0 — быстрый интервал
+      } else {
+        pending_ = false;
+      }
+      break;
+    case ObjectSession::Rx::NoSession:
+      if (!have_nosess_ || now_ms - last_nosess_ms_ >= kNoSessGapMs) {
+        have_nosess_ = true;
+        last_nosess_ms_ = now_ms;
+        sendHs1(now_ms);
+        if (q_.size() > 0)
+          armNext(now_ms);
+        else
+          pending_ = false;
+      }
+      break;
+    case ObjectSession::Rx::Ignored:
+      break;
+  }
+  service(now_ms);
+}
+
+void ObjectCore::tick(uint32_t now_ms) {
+  now_ = now_ms;
+  service(now_ms);
+}
+
+ObjectStatus ObjectCore::status() const {
+  ObjectStatus s;
+  s.link_ready = sess_.ready() && unanswered_ < cfg_.fast_retries;
+  s.last_ack_ms = last_ack_ms_;
+  s.ever_acked = ever_acked_;
+  s.queued = q_.size();
+  return s;
+}
+
+Loop ObjectCore::inputState(uint8_t idx) const { return in_.state(idx); }
+
+// Событие в очередь; при отказе записи оно теряется.
+void ObjectCore::emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
+  if (q_.push(qual, code, part, zone) == 0) return;
+  if (!pending_) {
+    arm(now_, 0);
+    return;
+  }
+  if (unanswered_ <= cfg_.fast_retries) return;   // быстрый режим: событие уйдёт с ближайшей попыткой
+  // Редкий режим: «сейчас, но не раньше kFastMs после прошлой передачи».
+  uint32_t wait = 0;
+  if (have_tx_) {
+    uint32_t since = now_ - last_tx_ms_;
+    if (since < kFastMs) wait = kFastMs - since;
+  }
+  uint32_t el = now_ - arm_ms_;
+  uint32_t left = el >= wait_ms_ ? 0 : wait_ms_ - el;
+  if (wait < left) arm(now_, wait);
+}
+
+void ObjectCore::service(uint32_t now) {
+  uint32_t period = (uint32_t)cfg_.test_period_min * 60000u;
+  if (begun_ && period != 0) {
+    uint32_t el = now - test_from_;
+    if (el >= period) {
+      test_from_ += period * (el / period);   // пропущенные периоды не копятся
+      emit(QUAL_EVENT, kCodeTest, 0, 0);
+    }
+  }
+  if (pending_ && now - arm_ms_ >= wait_ms_) attempt(now);
+}
+
+void ObjectCore::attempt(uint32_t now) {
+  if (q_.size() == 0) {
+    pending_ = false;
+    return;
+  }
+  if (!sess_.ready() || sess_.exhausted() || unanswered_ >= cfg_.fast_retries)
+    sendHs1(now);
+  else
+    sendData(now);
+  if (unanswered_ < 0xFF) unanswered_++;
+  armNext(now);
+}
+
+void ObjectCore::sendHs1(uint32_t now) {
+  uint8_t f[kMaxFrame];
+  transmit(f, sess_.startHandshake(f), now);
+}
+
+void ObjectCore::sendData(uint32_t now) {
+  Event ev[REPORT_MAX_EVENTS];
+  size_t count = q_.peek(ev, REPORT_MAX_EVENTS);
+  if (count == 0) return;
+  uint8_t pt[REPORT_MAX_BYTES];
+  size_t len = encodeReport(cfg_.object, batt_mv_, ev, count, pt);
+  if (len == 0) return;
+  uint8_t f[kMaxFrame];
+  transmit(f, sess_.sealData(pt, len, f), now);
+}
+
+// Неудачный send считается передачей: повторит расписание.
+void ObjectCore::transmit(const uint8_t* f, size_t n, uint32_t now) {
+  if (n == 0) return;
+  radio_.send(f, n);
+  have_tx_ = true;
+  last_tx_ms_ = now;
+}
+
+void ObjectCore::arm(uint32_t now, uint32_t wait) {
+  pending_ = true;
+  arm_ms_ = now;
+  wait_ms_ = wait;
+}
+
+void ObjectCore::armNext(uint32_t now) {
+  if (unanswered_ <= cfg_.fast_retries)
+    arm(now, kFastMs + jitter(kFastJitterMs));
+  else
+    arm(now, kSlowMs + jitter(kSlowJitterMs));
+}
+
+uint32_t ObjectCore::jitter(uint32_t span) {
+  uint8_t b[4];
+  rng_.fill(b, sizeof(b));
+  uint32_t r = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+  return r % (span + 1);
+}
+
+}  // namespace sm

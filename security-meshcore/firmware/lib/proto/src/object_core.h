@@ -1,0 +1,102 @@
+// Логика объектового прибора: входы, очередь событий, сеанс и расписание передач.
+//
+// Расписание. Попытка — плановая передача, ждущая ответа (HS1 или DATA); unanswered —
+// число попыток после последнего ACK. Быстрый интервал 8 с + 0…2 с, редкий 60 с + 0…10 с.
+// - Очередь пуста — передач нет, попытка не запланирована.
+// - Попытка: HS1, если сеанса нет, он exhausted() или unanswered >= fast_retries,
+//   иначе DATA с 8 самыми старыми событиями; затем ++unanswered. Следующая — через
+//   быстрый интервал при unanswered <= fast_retries, иначе через редкий.
+// - HS2: при непустой очереди сразу DATA (не попытка); следующая попытка — от «сейчас».
+// - ACK: события до evno удаляются, unanswered = 0; если что-то осталось — сразу DATA
+//   и следующая попытка через быстрый интервал.
+// - Новое событие при пустой очереди отправляется в том же вызове. В редком режиме
+//   оно приближает попытку к «сейчас, но не раньше 8 с после прошлой передачи».
+// - NOSESS: сразу HS1, но не чаще раза в 60 с; unanswered не меняется.
+// Время — только беззнаковые разности uint32_t (переполнение millis() безопасно).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "events.h"
+#include "inputs.h"
+#include "ports.h"
+#include "session.h"
+
+namespace sm {
+
+struct ObjectCfg {
+  uint16_t object;
+  uint16_t test_period_min;
+  uint8_t fast_retries;
+  uint16_t batt_low_mv;  // 0 — проверка батареи выключена
+  uint16_t screen_s;     // 0 — всегда включён, 0xFFFF — выключен, иначе гаснет через N секунд
+  InputCfg in[INPUT_COUNT];
+};
+
+// object 1–9999, test_period_min 1–1440, fast_retries 1–8, входы по validInputCfg.
+bool validObjectCfg(const ObjectCfg& c);
+
+struct ObjectStatus {
+  bool link_ready;       // рабочий сеанс есть и unanswered < fast_retries
+  uint32_t last_ack_ms;
+  bool ever_acked;
+  size_t queued;
+};
+
+class ObjectCore : private EventSink {
+ public:
+  // Копирует cfg и ключи (cfg уже проверен); хранит ссылки на radio, rng, kv.
+  ObjectCore(const ObjectCfg& cfg, const KeyPair& dev, const uint8_t base_pub[32], Radio& radio,
+             Rng& rng, KvStore& kv);
+  ObjectCore(const ObjectCore&) = delete;
+  ObjectCore& operator=(const ObjectCore&) = delete;
+
+  void begin(uint32_t now_ms);                       // событие E305, раздел 0, зона 0
+  void onSample(uint8_t idx, uint16_t mv, uint32_t now_ms);
+  void onBattery(uint16_t mv, uint32_t now_ms);      // E302 при падении ниже порога, R302 при возврате выше порог+200 мВ
+  void onButton(uint32_t now_ms);                    // E601
+  void onFrame(const uint8_t* f, size_t n, uint32_t now_ms);
+  void tick(uint32_t now_ms);
+  ObjectStatus status() const;
+  Loop inputState(uint8_t idx) const;
+
+ private:
+  void emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) override;
+  void service(uint32_t now);      // тест-таймер и наступившая попытка
+  void attempt(uint32_t now);
+  void sendHs1(uint32_t now);
+  void sendData(uint32_t now);
+  void transmit(const uint8_t* f, size_t n, uint32_t now);
+  void arm(uint32_t now, uint32_t wait);
+  void armNext(uint32_t now);      // по правилу быстрого/редкого интервала
+  uint32_t jitter(uint32_t span);  // равномерно 0…span
+
+  ObjectCfg cfg_;
+  Radio& radio_;
+  Rng& rng_;
+  ObjectSession sess_;
+  EventQueue q_;
+  Inputs in_;
+
+  uint32_t now_ = 0;          // время текущего вызова (для emit)
+  bool begun_ = false;
+  uint32_t test_from_ = 0;    // начало текущего периода теста
+
+  bool pending_ = false;      // попытка запланирована
+  uint32_t arm_ms_ = 0;       // попытка наступает при now - arm_ms_ >= wait_ms_
+  uint32_t wait_ms_ = 0;
+  uint8_t unanswered_ = 0;
+
+  bool have_tx_ = false;
+  uint32_t last_tx_ms_ = 0;
+  bool have_nosess_ = false;
+  uint32_t last_nosess_ms_ = 0;
+  bool ever_acked_ = false;
+  uint32_t last_ack_ms_ = 0;
+
+  uint16_t batt_mv_ = 0;
+  bool batt_low_ = false;
+};
+
+}  // namespace sm

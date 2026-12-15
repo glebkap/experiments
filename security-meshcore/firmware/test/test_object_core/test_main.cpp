@@ -1,0 +1,409 @@
+// Логика объектового прибора: расписание передач, события, таймеры.
+#include <unity.h>
+
+#include <string.h>
+#include <vector>
+
+#include "../support/fakes.h"
+#include "events.h"
+#include "frames.h"
+#include "noise_ik.h"
+#include "object_core.h"
+#include "session.h"
+
+using namespace sm;
+
+void setUp() {}
+void tearDown() {}
+
+static KeyPair makeKeys(FakeRng& rng) {
+  uint8_t priv[32];
+  rng.fill(priv, 32);
+  KeyPair kp;
+  keypairFromPriv(priv, &kp);
+  return kp;
+}
+
+static ObjectCfg defaultCfg() {
+  ObjectCfg c;
+  memset(&c, 0, sizeof(c));
+  c.object = 1234;
+  c.test_period_min = 30;
+  c.fast_retries = 4;
+  c.batt_low_mv = 3300;
+  c.screen_s = 0;
+  for (size_t i = 0; i < INPUT_COUNT; i++) c.in[i].purpose = Purpose::Off;
+  return c;
+}
+
+// Отчёт, принятый базовым.
+struct Report {
+  uint16_t batt_mv;
+  size_t count;
+  Event ev[REPORT_MAX_EVENTS];
+};
+
+// Стенд: прибор, базовый (BaseSessions) и часы. Базовый отвечает, пока answers.
+struct Rig {
+  FakeRng key_rng{100}, base_rng{200}, dev_rng{300};
+  KeyPair base_kp, dev_kp;
+  BaseSessions base;
+  FakeRadio radio;
+  MemKv kv;
+  ObjectCore core;
+  uint32_t now;
+  bool answers = true;
+  size_t seen = 0;                 // кадры радио, уже обработанные стендом
+  std::vector<uint32_t> times;     // момент отправки каждого кадра
+  std::vector<Report> reports;
+
+  explicit Rig(const ObjectCfg& cfg = defaultCfg(), uint32_t start = 1000)
+      : base_kp(makeKeys(key_rng)),
+        dev_kp(makeKeys(dev_rng)),
+        base(base_kp, base_rng),
+        core(cfg, dev_kp, base_kp.pub, radio, dev_rng, kv),
+        now(start) {}
+
+  // Новые кадры прибора: отметить время, при answers передать базовому и вернуть ответ.
+  void pump() {
+    while (seen < radio.sent.size()) {
+      std::vector<uint8_t> f = radio.sent[seen++];
+      times.push_back(now);
+      if (!answers) continue;
+      uint8_t out[kMaxFrame], pt[kMaxPlain];
+      size_t out_len = 0;
+      RxData d;
+      BaseSessions::Rx rx = base.onFrame(f.data(), f.size(), out, &out_len, pt, &d);
+      if (rx == BaseSessions::Rx::Reply) {
+        core.onFrame(out, out_len, now);
+      } else if (rx == BaseSessions::Rx::Data) {
+        Report r;
+        uint16_t object = 0;
+        TEST_ASSERT_TRUE(decodeReport(pt, d.pt_len, &object, &r.batt_mv, r.ev, &r.count));
+        TEST_ASSERT_EQUAL(1234, object);
+        TEST_ASSERT_TRUE(r.count > 0);
+        reports.push_back(r);
+        size_t n = base.sealAck(d.sid, r.ev[r.count - 1].evno, out);
+        TEST_ASSERT_TRUE(n > 0);
+        core.onFrame(out, n, now);
+      }
+    }
+  }
+
+  // Пропустить ещё не обработанные кадры (базовый их «не слышал»).
+  void drop() {
+    while (seen < radio.sent.size()) {
+      seen++;
+      times.push_back(now);
+    }
+  }
+
+  void begin() { core.begin(now); pump(); }
+  void button() { core.onButton(now); pump(); }
+  void battery(uint16_t mv) { core.onBattery(mv, now); pump(); }
+
+  // Время идёт шагами по 100 мс, на каждом шаге tick.
+  void run(uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 100) {
+      now += 100;
+      core.tick(now);
+      pump();
+    }
+  }
+
+  uint8_t type(size_t i) const { return radio.sent[i][0]; }
+
+  size_t countCode(uint16_t code) const {
+    size_t k = 0;
+    for (const Report& r : reports)
+      for (size_t i = 0; i < r.count; i++)
+        if (r.ev[i].code == code) k++;
+    return k;
+  }
+};
+
+static void expectEvent(const Event& e, uint8_t qual, uint16_t code) {
+  TEST_ASSERT_EQUAL(qual, e.qual);
+  TEST_ASSERT_EQUAL(code, e.code);
+  TEST_ASSERT_EQUAL(0, e.part);
+  TEST_ASSERT_EQUAL(0, e.zone);
+}
+
+// Рабочий сеанс с одним подтверждением, затем базовый замолкает и приходит новое событие:
+// 4 DATA с быстрыми интервалами, затем HS1. Возвращает индекс первого кадра после события.
+static size_t reachRehandshake(Rig& r) {
+  r.begin();
+  TEST_ASSERT_TRUE(r.core.status().ever_acked);
+  r.answers = false;
+  size_t first = r.radio.sent.size();
+  r.button();
+  r.run(41000);
+  return first;
+}
+
+void test_restart_event_delivered_after_handshake() {
+  Rig r;
+  r.answers = false;
+  r.begin();
+  TEST_ASSERT_EQUAL(1, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kHs1, r.type(0));
+  // HS1 доходит до базового: HS2, затем сразу DATA с E305.
+  r.answers = true;
+  r.seen = 0;
+  r.times.clear();
+  r.pump();
+  TEST_ASSERT_EQUAL(2, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kData, r.type(1));
+  TEST_ASSERT_EQUAL(1, r.reports.size());
+  TEST_ASSERT_EQUAL(1, r.reports[0].count);
+  expectEvent(r.reports[0].ev[0], QUAL_EVENT, 305);
+  TEST_ASSERT_EQUAL(0, r.reports[0].batt_mv);  // показаний батареи ещё не было
+}
+
+void test_ack_empties_queue() {
+  Rig r;
+  r.answers = false;
+  r.begin();
+  TEST_ASSERT_EQUAL(1, r.core.status().queued);
+  TEST_ASSERT_FALSE(r.core.status().ever_acked);
+  TEST_ASSERT_FALSE(r.core.status().link_ready);
+  r.answers = true;
+  r.seen = 0;
+  r.times.clear();
+  r.pump();
+  ObjectStatus s = r.core.status();
+  TEST_ASSERT_EQUAL(0, s.queued);
+  TEST_ASSERT_TRUE(s.ever_acked);
+  TEST_ASSERT_TRUE(s.link_ready);
+  TEST_ASSERT_EQUAL_UINT32(r.now, s.last_ack_ms);
+  // Очередь пуста — эфир молчит.
+  size_t n = r.radio.sent.size();
+  r.run(5 * 60000);
+  TEST_ASSERT_EQUAL(n, r.radio.sent.size());
+}
+
+void test_fast_retries_then_rehandshake() {
+  Rig r;
+  size_t first = reachRehandshake(r);
+  TEST_ASSERT_EQUAL(first + 5, r.radio.sent.size());
+  for (size_t i = first; i < first + 4; i++) TEST_ASSERT_EQUAL_HEX8(kData, r.type(i));
+  TEST_ASSERT_EQUAL_HEX8(kHs1, r.type(first + 4));
+  // Быстрые интервалы 8–10 с (плюс шаг часов 100 мс).
+  for (size_t i = first + 1; i < first + 5; i++) {
+    uint32_t gap = r.times[i] - r.times[i - 1];
+    TEST_ASSERT_TRUE(gap >= 8000 && gap <= 10100);
+  }
+  TEST_ASSERT_FALSE(r.core.status().link_ready);
+  TEST_ASSERT_EQUAL(1, r.core.status().queued);
+}
+
+void test_slow_retries_continue() {
+  Rig r;
+  reachRehandshake(r);
+  size_t from = r.radio.sent.size() - 1;  // последний HS1 быстрой серии
+  r.run(5 * 60000);
+  size_t n = r.radio.sent.size() - from - 1;
+  TEST_ASSERT_TRUE(n >= 4);
+  for (size_t i = from + 1; i < r.radio.sent.size(); i++) {
+    TEST_ASSERT_EQUAL_HEX8(kHs1, r.type(i));
+    uint32_t gap = r.times[i] - r.times[i - 1];
+    TEST_ASSERT_TRUE(gap >= 60000 && gap <= 70100);
+  }
+  // Передачи не прекратились: последняя — не раньше 70 с до конца.
+  TEST_ASSERT_TRUE(r.now - r.times.back() <= 70100);
+}
+
+void test_new_event_pulls_slow_retry_forward() {
+  Rig r;
+  reachRehandshake(r);
+  // Дождаться первого редкого HS1.
+  size_t last = r.radio.sent.size();
+  for (int i = 0; i < 800 && r.radio.sent.size() == last; i++) r.run(100);
+  TEST_ASSERT_EQUAL(last + 1, r.radio.sent.size());
+  uint32_t t0 = r.times[last];
+  TEST_ASSERT_EQUAL_UINT32(r.now, t0);
+  r.run(1000);
+  r.button();
+  TEST_ASSERT_EQUAL(last + 1, r.radio.sent.size());  // не раньше 8 с после прошлой передачи
+  r.run(8000);
+  TEST_ASSERT_EQUAL(last + 2, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kHs1, r.type(last + 1));
+  uint32_t gap = r.times[last + 1] - t0;
+  TEST_ASSERT_TRUE(gap >= 8000 && gap <= 8100);
+  // Счётчик попыток не сброшен: дальше снова редкий интервал.
+  r.run(58000);  // t0 + 67 с: до редкого повтора (t0 + 8 с + 60…70 с) рано
+  TEST_ASSERT_EQUAL(last + 2, r.radio.sent.size());
+  r.run(12000);
+  TEST_ASSERT_EQUAL(last + 3, r.radio.sent.size());
+}
+
+void test_nosess_triggers_handshake_rate_limited() {
+  Rig r;
+  r.begin();
+  TEST_ASSERT_EQUAL_HEX8(kData, r.type(r.radio.sent.size() - 1));
+  // sid рабочего сеанса — из последнего DATA.
+  uint8_t sid[4];
+  memcpy(sid, r.radio.sent.back().data() + 2, 4);
+  uint8_t ns[kMaxFrame];
+  size_t nl = buildNoSess(sid, ns);
+  r.answers = false;
+  size_t n = r.radio.sent.size();
+  r.core.onFrame(ns, nl, r.now);
+  r.core.onFrame(ns, nl, r.now);
+  r.pump();
+  TEST_ASSERT_EQUAL(n + 1, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kHs1, r.type(n));
+  r.run(59900);
+  r.core.onFrame(ns, nl, r.now);
+  r.pump();
+  TEST_ASSERT_EQUAL(n + 1, r.radio.sent.size());
+  r.run(100);
+  r.core.onFrame(ns, nl, r.now);
+  r.pump();
+  TEST_ASSERT_EQUAL(n + 2, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kHs1, r.type(n + 1));
+}
+
+void test_periodic_test_event() {
+  Rig r;
+  r.begin();
+  r.run(30 * 60000 - 100);
+  TEST_ASSERT_EQUAL(0, r.countCode(602));
+  r.run(100);
+  TEST_ASSERT_EQUAL(1, r.countCode(602));
+  const Report& rep = r.reports.back();
+  TEST_ASSERT_EQUAL(1, rep.count);
+  expectEvent(rep.ev[0], QUAL_EVENT, 602);
+  r.run(30 * 60000);
+  TEST_ASSERT_EQUAL(2, r.countCode(602));
+}
+
+void test_button_emits_601() {
+  Rig r;
+  r.begin();
+  r.button();
+  TEST_ASSERT_EQUAL(2, r.reports.size());
+  TEST_ASSERT_EQUAL(1, r.reports[1].count);
+  expectEvent(r.reports[1].ev[0], QUAL_EVENT, 601);
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+}
+
+void test_battery_low_and_restore() {
+  Rig r;
+  r.begin();
+  r.battery(3500);
+  r.battery(3200);
+  TEST_ASSERT_EQUAL(2, r.reports.size());
+  expectEvent(r.reports[1].ev[0], QUAL_EVENT, 302);
+  TEST_ASSERT_EQUAL(3200, r.reports[1].batt_mv);
+  r.battery(3100);
+  r.battery(3500);  // порог + 200 — ещё не восстановление
+  TEST_ASSERT_EQUAL(2, r.reports.size());
+  r.battery(3501);
+  TEST_ASSERT_EQUAL(3, r.reports.size());
+  expectEvent(r.reports[2].ev[0], QUAL_RESTORE, 302);
+  TEST_ASSERT_EQUAL(3501, r.reports[2].batt_mv);
+  r.battery(3200);  // снова низкое — снова E302
+  TEST_ASSERT_EQUAL(4, r.reports.size());
+  expectEvent(r.reports[3].ev[0], QUAL_EVENT, 302);
+
+  // batt_low_mv == 0 — проверка выключена.
+  ObjectCfg c = defaultCfg();
+  c.batt_low_mv = 0;
+  Rig q(c);
+  q.begin();
+  q.battery(100);
+  q.battery(5000);
+  TEST_ASSERT_EQUAL(1, q.reports.size());
+}
+
+void test_report_carries_at_most_8_events() {
+  Rig r;
+  r.answers = false;
+  r.begin();
+  for (int i = 0; i < 9; i++) r.button();
+  TEST_ASSERT_EQUAL(10, r.core.status().queued);
+  TEST_ASSERT_EQUAL(1, r.radio.sent.size());  // только HS1
+  r.answers = true;
+  r.seen = 0;
+  r.times.clear();
+  r.pump();
+  TEST_ASSERT_EQUAL(2, r.reports.size());
+  TEST_ASSERT_EQUAL(8, r.reports[0].count);
+  TEST_ASSERT_EQUAL(2, r.reports[1].count);
+  expectEvent(r.reports[0].ev[0], QUAL_EVENT, 305);
+  for (size_t i = 1; i < 8; i++) expectEvent(r.reports[0].ev[i], QUAL_EVENT, 601);
+  TEST_ASSERT_TRUE(r.reports[1].ev[0].evno > r.reports[0].ev[7].evno);
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+}
+
+void test_timers_survive_millis_wraparound() {
+  Rig r(defaultCfg(), 0xFFFF0000u);
+  r.answers = false;
+  r.begin();
+  // 10 мин без ответа поверх переполнения: быстрые, затем редкие повторы.
+  r.run(10 * 60000);
+  TEST_ASSERT_TRUE(r.now < 0xFFFF0000u);  // часы перешли через 0
+  size_t n = r.radio.sent.size();
+  TEST_ASSERT_TRUE(n >= 5 + 7);
+  for (size_t i = 1; i < n; i++) {
+    TEST_ASSERT_EQUAL_HEX8(kHs1, r.type(i));
+    uint32_t gap = r.times[i] - r.times[i - 1];
+    if (i <= 4)
+      TEST_ASSERT_TRUE(gap >= 8000 && gap <= 10100);
+    else
+      TEST_ASSERT_TRUE(gap >= 60000 && gap <= 70100);
+  }
+  TEST_ASSERT_TRUE(r.now - r.times.back() <= 70100);
+  // Базовый снова слышит: всё накопленное доставляется, тесты идут каждые 30 мин от begin.
+  r.answers = true;
+  r.run(110 * 60000);
+  TEST_ASSERT_EQUAL(1, r.countCode(305));
+  TEST_ASSERT_EQUAL(4, r.countCode(602));
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+}
+
+void test_invalid_cfg_rejected() {
+  ObjectCfg c = defaultCfg();
+  TEST_ASSERT_TRUE(validObjectCfg(c));
+  c.object = 0;
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.object = 10000;
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.object = 9999;
+  TEST_ASSERT_TRUE(validObjectCfg(c));
+  c.test_period_min = 0;
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.test_period_min = 1441;
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.test_period_min = 1440;
+  c.fast_retries = 0;
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.fast_retries = 9;
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.fast_retries = 8;
+  TEST_ASSERT_TRUE(validObjectCfg(c));
+  c.in[2].purpose = Purpose::Burglary;  // zone 0 недопустима
+  c.in[2].contact = Contact::NC;
+  c.in[2].debounce_ms = 300;
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.in[2].zone = 3;
+  TEST_ASSERT_TRUE(validObjectCfg(c));
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_restart_event_delivered_after_handshake);
+  RUN_TEST(test_ack_empties_queue);
+  RUN_TEST(test_fast_retries_then_rehandshake);
+  RUN_TEST(test_slow_retries_continue);
+  RUN_TEST(test_new_event_pulls_slow_retry_forward);
+  RUN_TEST(test_nosess_triggers_handshake_rate_limited);
+  RUN_TEST(test_periodic_test_event);
+  RUN_TEST(test_button_emits_601);
+  RUN_TEST(test_battery_low_and_restore);
+  RUN_TEST(test_report_carries_at_most_8_events);
+  RUN_TEST(test_timers_survive_millis_wraparound);
+  RUN_TEST(test_invalid_cfg_rejected);
+  return UNITY_END();
+}
