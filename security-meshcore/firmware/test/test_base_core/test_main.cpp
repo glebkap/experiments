@@ -1,0 +1,390 @@
+// Логика базового прибора: приём отчётов, таблица приборов, очередь выдачи в ЦО.
+#include <unity.h>
+
+#include <string.h>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../support/fakes.h"
+#include "base_core.h"
+#include "events.h"
+#include "frames.h"
+#include "noise_ik.h"
+#include "session.h"
+#include "surgard.h"
+
+using namespace sm;
+
+void setUp() {}
+void tearDown() {}
+
+static KeyPair makeKeys(FakeRng& rng) {
+  uint8_t priv[32];
+  rng.fill(priv, 32);
+  KeyPair kp;
+  keypairFromPriv(priv, &kp);
+  return kp;
+}
+
+// Хранилище, которое может отказывать в записи только ключей d<…>.
+struct SelKv : MemKv {
+  bool fail_d = false;
+  bool put(const char* key, const uint8_t* buf, size_t len) override {
+    if (fail_d && key[0] == 'd') return false;
+    return MemKv::put(key, buf, len);
+  }
+};
+
+static Event ev(uint32_t evno, uint16_t code = 130, uint16_t zone = 1) {
+  Event e;
+  e.evno = evno;
+  e.qual = QUAL_EVENT;
+  e.code = code;
+  e.part = 1;
+  e.zone = zone;
+  return e;
+}
+
+// Объектовый прибор: ключи и сеанс.
+struct Device {
+  FakeRng rng;
+  KeyPair kp;
+  ObjectSession s;
+  uint16_t object;
+  Device(uint64_t seed, const uint8_t base_pub[32], uint16_t obj)
+      : rng(seed), kp(makeKeys(rng)), s(kp, base_pub, rng), object(obj) {}
+};
+
+// Стенд: базовый, радио, хранилище, ЦО (MemStream) и часы.
+struct Rig {
+  FakeRng key_rng{100}, base_rng{200};
+  KeyPair base_kp;
+  FakeRadio radio;
+  SelKv kv;
+  MemStream host;
+  std::unique_ptr<BaseCore> core;
+  uint32_t now = 1000;
+
+  Rig(size_t tcap = 512, size_t qcap = 1000) : base_kp(makeKeys(key_rng)) { boot(tcap, qcap); }
+
+  // Новый BaseCore на том же хранилище (перезапуск).
+  void boot(size_t tcap = 512, size_t qcap = 1000) {
+    core.reset();
+    BaseCfg cfg{12, 3};
+    core.reset(new BaseCore(cfg, base_kp, radio, base_rng, kv, host, tcap, qcap));
+  }
+
+  void handshake(Device& d) {
+    uint8_t f[kMaxFrame];
+    size_t n = d.s.startHandshake(f);
+    TEST_ASSERT_TRUE(n > 0);
+    size_t before = radio.sent.size();
+    core->onFrame(f, n, now);
+    TEST_ASSERT_EQUAL(before + 1, radio.sent.size());
+    std::vector<uint8_t> r = radio.sent.back();
+    uint32_t dummy = 0;
+    TEST_ASSERT_TRUE(d.s.onFrame(r.data(), r.size(), &dummy) == ObjectSession::Rx::HandshakeDone);
+  }
+
+  // Отправить готовый открытый текст; true и *acked, если пришёл ACK.
+  bool sendPlain(Device& d, const uint8_t* pt, size_t n, uint32_t* acked) {
+    uint8_t f[kMaxFrame];
+    size_t fn = d.s.sealData(pt, n, f);
+    TEST_ASSERT_TRUE(fn > 0);
+    size_t before = radio.sent.size();
+    core->onFrame(f, fn, now);
+    if (radio.sent.size() == before) return false;
+    TEST_ASSERT_EQUAL(before + 1, radio.sent.size());
+    std::vector<uint8_t> r = radio.sent.back();
+    return d.s.onFrame(r.data(), r.size(), acked) == ObjectSession::Rx::Ack;
+  }
+
+  bool report(Device& d, const std::vector<Event>& evs, uint32_t* acked) {
+    uint8_t pt[REPORT_MAX_BYTES];
+    size_t n = encodeReport(d.object, 4000, evs.data(), evs.size(), pt);
+    TEST_ASSERT_TRUE(n > 0);
+    return sendPlain(d, pt, n, acked);
+  }
+
+  // Время идёт шагами по 100 мс; при answer ЦО подтверждает всё (0x06 перед каждым tick).
+  void run(uint32_t ms, bool answer = true) {
+    for (uint32_t t = 0; t < ms; t += 100) {
+      now += 100;
+      if (answer) host.feed("\x06");
+      core->tick(now);
+    }
+  }
+
+  // Строки событий (начинаются с '5'), выданные в ЦО.
+  std::vector<std::string> cid() const {
+    std::vector<std::string> v;
+    for (size_t i = 0; i + SG_LINE_LEN <= host.out.size(); i += SG_LINE_LEN)
+      if (host.out[i] == '5') v.push_back(host.out.substr(i, SG_LINE_LEN));
+    return v;
+  }
+};
+
+static std::string line(uint16_t object, const Event& e) {
+  uint8_t b[SG_LINE_LEN];
+  TEST_ASSERT_EQUAL(SG_LINE_LEN, formatCid(12, 3, object, e, b));
+  return std::string((const char*)b, SG_LINE_LEN);
+}
+
+static Event e531() {
+  Event e = ev(0, 531, 0);
+  e.part = 0;
+  return e;
+}
+
+static void test_report_goes_to_host_once() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(1, acked);
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+  r.run(10000);
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(1, c.size());
+  TEST_ASSERT_TRUE(c[0] == line(1234, ev(1)));
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+}
+
+static void test_duplicate_report_acked_but_not_forwarded() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  r.run(5000);
+  acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(1, acked);
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  r.run(5000);
+  TEST_ASSERT_EQUAL(1, r.cid().size());
+}
+
+static void test_ack_carries_last_evno() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(3), ev(4), ev(5)}, &acked));
+  TEST_ASSERT_EQUAL(5, acked);
+  TEST_ASSERT_TRUE(r.report(a, {ev(4), ev(5)}, &acked));
+  TEST_ASSERT_EQUAL(5, acked);
+  TEST_ASSERT_EQUAL(3, r.core->queued());
+  TEST_ASSERT_TRUE(r.report(a, {ev(5), ev(7)}, &acked));
+  TEST_ASSERT_EQUAL(7, acked);
+  TEST_ASSERT_EQUAL(4, r.core->queued());
+}
+
+static void test_store_failure_means_no_ack_and_redelivery() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  r.kv.fail_puts = true;
+  uint32_t acked = 0;
+  size_t before = r.radio.sent.size();
+  TEST_ASSERT_FALSE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(before, r.radio.sent.size());
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  r.run(5000);
+  TEST_ASSERT_EQUAL(0, r.cid().size());
+  r.kv.fail_puts = false;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(1, acked);
+  r.run(5000);
+  TEST_ASSERT_EQUAL(1, r.cid().size());
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+}
+
+// Отказ записи d после фиксации очереди: ACK нет, повтор не ставится дважды, ACK после перезаписи.
+static void test_table_write_failure_acked_after_rewrite() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  r.kv.fail_d = true;
+  uint32_t acked = 0;
+  TEST_ASSERT_FALSE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+  TEST_ASSERT_FALSE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+  r.kv.fail_d = false;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(1, acked);
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+  r.run(5000);
+  TEST_ASSERT_EQUAL(1, r.cid().size());
+}
+
+// Подряд идущие повторы одной строки (ЦО молчит) — одна выдача.
+static std::vector<std::string> distinct(const std::vector<std::string>& v) {
+  std::vector<std::string> o;
+  for (const std::string& s : v)
+    if (o.empty() || o.back() != s) o.push_back(s);
+  return o;
+}
+
+static void test_queue_full_stops_acks_then_drains_in_order() {
+  Rig r(512, 4);
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint32_t acked = 0;
+  for (uint32_t i = 1; i <= 4; i++) {
+    TEST_ASSERT_TRUE(r.report(a, {ev(i, 130, (uint16_t)i)}, &acked));
+    TEST_ASSERT_EQUAL(i, acked);
+    r.run(3000, false);
+  }
+  TEST_ASSERT_EQUAL(4, r.core->queued());
+  TEST_ASSERT_FALSE(r.report(a, {ev(5, 130, 5)}, &acked));
+  TEST_ASSERT_EQUAL(4, acked);
+  r.run(10000, false);
+  TEST_ASSERT_EQUAL(4, r.core->queued());
+
+  r.run(10000, true);
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  std::vector<std::string> c = distinct(r.cid());
+  TEST_ASSERT_EQUAL(4, c.size());
+  for (uint32_t i = 1; i <= 4; i++) TEST_ASSERT_TRUE(c[i - 1] == line(1234, ev(i, 130, (uint16_t)i)));
+
+  TEST_ASSERT_TRUE(r.report(a, {ev(5, 130, 5)}, &acked));
+  TEST_ASSERT_EQUAL(5, acked);
+  r.run(5000, true);
+  c = distinct(r.cid());
+  TEST_ASSERT_EQUAL(5, c.size());
+  TEST_ASSERT_TRUE(c[4] == line(1234, ev(5, 130, 5)));
+}
+
+static void test_last_evno_survives_restart() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1), ev(2)}, &acked));
+  r.run(5000);
+  TEST_ASSERT_EQUAL(2, r.cid().size());
+  r.boot();
+  r.handshake(a);
+  TEST_ASSERT_TRUE(r.report(a, {ev(2)}, &acked));
+  TEST_ASSERT_EQUAL(2, acked);
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  r.run(5000);
+  TEST_ASSERT_EQUAL(2, r.cid().size());
+}
+
+static void test_queue_survives_restart() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(0, r.cid().size());
+  r.boot();
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+  r.run(5000);
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(1, c.size());
+  TEST_ASSERT_TRUE(c[0] == line(1234, ev(1)));
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  TEST_ASSERT_TRUE(r.kv.data.count("q0") == 0);
+}
+
+static void test_second_device_same_object_emits_531_once() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234), b(2, r.base_kp.pub, 1234);
+  r.handshake(a);
+  r.handshake(b);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_TRUE(r.report(b, {ev(1, 140)}, &acked));
+  TEST_ASSERT_TRUE(r.report(b, {ev(2, 150)}, &acked));
+  TEST_ASSERT_TRUE(r.report(a, {ev(2, 160)}, &acked));
+  r.run(10000);
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(5, c.size());
+  TEST_ASSERT_TRUE(c[0] == line(1234, ev(1)));
+  TEST_ASSERT_TRUE(c[1] == line(1234, e531()));
+  TEST_ASSERT_TRUE(c[2] == line(1234, ev(1, 140)));
+  TEST_ASSERT_TRUE(c[3] == line(1234, ev(2, 150)));
+  TEST_ASSERT_TRUE(c[4] == line(1234, ev(2, 160)));
+}
+
+static void test_first_device_emits_no_531() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234), b(2, r.base_kp.pub, 4321);
+  r.handshake(a);
+  r.handshake(b);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_TRUE(r.report(b, {ev(1)}, &acked));
+  r.run(10000);
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(2, c.size());
+  TEST_ASSERT_TRUE(c[0] == line(1234, ev(1)));
+  TEST_ASSERT_TRUE(c[1] == line(4321, ev(1)));
+}
+
+static void test_table_eviction_lru() {
+  Rig r(2);
+  Device a(1, r.base_kp.pub, 1), b(2, r.base_kp.pub, 2), c(3, r.base_kp.pub, 3);
+  r.handshake(a);
+  r.handshake(b);
+  r.handshake(c);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1)}, &acked));
+  TEST_ASSERT_TRUE(r.report(b, {ev(1)}, &acked));
+  TEST_ASSERT_TRUE(r.report(a, {ev(2)}, &acked));   // a свежее b
+  TEST_ASSERT_TRUE(r.report(c, {ev(1)}, &acked));   // вытесняет b
+  r.run(10000);
+  TEST_ASSERT_EQUAL(4, r.cid().size());
+  // a помнится: повтор не выдаётся.
+  TEST_ASSERT_TRUE(r.report(a, {ev(2)}, &acked));
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  // b забыт: тот же evno принимается как новый.
+  TEST_ASSERT_TRUE(r.report(b, {ev(1)}, &acked));
+  TEST_ASSERT_EQUAL(1, acked);
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+  r.run(5000);
+  std::vector<std::string> l = r.cid();
+  TEST_ASSERT_EQUAL(5, l.size());
+  TEST_ASSERT_TRUE(l[4] == line(2, ev(1)));
+}
+
+static void test_bad_report_plaintext_ignored() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint8_t pt[REPORT_MAX_BYTES];
+  Event e = ev(1);
+  TEST_ASSERT_EQUAL(15, encodeReport(1234, 4000, &e, 1, pt));
+  pt[0] = 0;  // object 0
+  pt[1] = 0;
+  uint32_t acked = 0;
+  size_t before = r.radio.sent.size();
+  TEST_ASSERT_FALSE(r.sendPlain(a, pt, 15, &acked));
+  TEST_ASSERT_EQUAL(before, r.radio.sent.size());
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  r.run(5000);
+  TEST_ASSERT_EQUAL(0, r.cid().size());
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_report_goes_to_host_once);
+  RUN_TEST(test_duplicate_report_acked_but_not_forwarded);
+  RUN_TEST(test_ack_carries_last_evno);
+  RUN_TEST(test_store_failure_means_no_ack_and_redelivery);
+  RUN_TEST(test_table_write_failure_acked_after_rewrite);
+  RUN_TEST(test_queue_full_stops_acks_then_drains_in_order);
+  RUN_TEST(test_last_evno_survives_restart);
+  RUN_TEST(test_queue_survives_restart);
+  RUN_TEST(test_second_device_same_object_emits_531_once);
+  RUN_TEST(test_first_device_emits_no_531);
+  RUN_TEST(test_table_eviction_lru);
+  RUN_TEST(test_bad_report_plaintext_ignored);
+  return UNITY_END();
+}

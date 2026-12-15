@@ -1,0 +1,250 @@
+#include "base_core.h"
+
+#include <string.h>
+
+#include "frames.h"
+
+namespace sm {
+
+namespace {
+
+constexpr size_t kDevRec = 32 + 2 + 4 + 4;
+constexpr size_t kEvRec = 2 + 4 + 1 + 2 + 1 + 2;
+constexpr size_t kHeadRec = 8;
+constexpr size_t kKeyLen = 12;  // 'q' + 10 цифр + '\0'
+constexpr uint16_t kCodeNewDevice = 531;
+
+void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+// Ключ: буква и десятичное число.
+void makeKey(char* out, char prefix, uint32_t v) {
+  char tmp[10];
+  size_t n = 0;
+  do {
+    tmp[n++] = (char)('0' + v % 10);
+    v /= 10;
+  } while (v != 0);
+  out[0] = prefix;
+  for (size_t i = 0; i < n; i++) out[1 + i] = tmp[n - 1 - i];
+  out[1 + n] = '\0';
+}
+
+size_t clamp(size_t v, size_t hi) { return v < 1 ? 1 : (v > hi ? hi : v); }
+
+}  // namespace
+
+BaseCore::BaseCore(const BaseCfg& cfg, const KeyPair& base, Radio& radio, Rng& rng, KvStore& kv,
+                   ByteStream& host, size_t table_capacity, size_t queue_capacity)
+    : cfg_(cfg),
+      radio_(radio),
+      kv_(kv),
+      sessions_(base, rng),
+      link_(host, cfg.rr, cfg.line),
+      table_cap_(clamp(table_capacity, kMaxTable)),
+      queue_cap_(clamp(queue_capacity, kMaxQueue)) {
+  memset(devs_, 0, sizeof(devs_));
+  load();
+}
+
+void BaseCore::load() {
+  uint8_t b[kDevRec];
+  size_t len = 0;
+  if (kv_.get("qh", b, sizeof(b), &len) && len == kHeadRec) {
+    uint32_t h = getU32(b), t = getU32(b + 4);
+    // Непомерная длина — испорченная запись: очередь считается пустой.
+    if ((uint32_t)(t - h) <= kMaxQueue) {
+      head_ = h;
+      tail_ = t;
+    }
+  }
+  uint32_t max_seen = 0;
+  bool any = false;
+  for (size_t i = 0; i < table_cap_; i++) {
+    char key[kKeyLen];
+    makeKey(key, 'd', (uint32_t)i);
+    if (!kv_.get(key, b, sizeof(b), &len) || len != kDevRec) continue;
+    Dev& d = devs_[i];
+    d.used = true;
+    memcpy(d.pub, b, 32);
+    d.object = get16(b + 32);
+    d.last_evno = getU32(b + 34);
+    d.seen = getU32(b + 38);
+    if (!any || d.seen > max_seen) max_seen = d.seen;
+    any = true;
+  }
+  seen_ctr_ = any ? max_seen + 1 : 0;
+}
+
+void BaseCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
+  (void)now_ms;
+  uint8_t out[kMaxFrame];
+  uint8_t pt[kMaxPlain];
+  size_t out_len = 0;
+  RxData d;
+  BaseSessions::Rx rx = sessions_.onFrame(f, n, out, &out_len, pt, &d);
+  if (rx == BaseSessions::Rx::Reply) {
+    radio_.send(out, out_len);
+  } else if (rx == BaseSessions::Rx::Data) {
+    onReport(d, pt);
+  }
+}
+
+int BaseCore::findDev(const uint8_t pub[32]) const {
+  for (size_t i = 0; i < table_cap_; i++)
+    if (devs_[i].used && memcmp(devs_[i].pub, pub, 32) == 0) return (int)i;
+  return -1;
+}
+
+size_t BaseCore::pickSlot() const {
+  size_t best = 0;
+  for (size_t i = 0; i < table_cap_; i++) {
+    if (!devs_[i].used) return i;
+    if (devs_[i].seen < devs_[best].seen) best = i;
+  }
+  return best;
+}
+
+bool BaseCore::saveDev(size_t i) {
+  Dev& d = devs_[i];
+  uint8_t b[kDevRec];
+  memcpy(b, d.pub, 32);
+  put16(b + 32, d.object);
+  putU32(b + 34, d.last_evno);
+  putU32(b + 38, d.seen);
+  char key[kKeyLen];
+  makeKey(key, 'd', (uint32_t)i);
+  d.dirty = !kv_.put(key, b, sizeof(b));
+  return !d.dirty;
+}
+
+void BaseCore::sendAck(uint32_t sid, uint32_t evno) {
+  uint8_t out[kMaxFrame];
+  size_t n = sessions_.sealAck(sid, evno, out);
+  if (n > 0) radio_.send(out, n);
+}
+
+void BaseCore::onReport(const RxData& rd, const uint8_t* pt) {
+  uint16_t object = 0, batt = 0;
+  Event ev[REPORT_MAX_EVENTS + 1];  // место для E531 в начале
+  size_t count = 0;
+  if (!decodeReport(pt, rd.pt_len, &object, &batt, ev + 1, &count)) return;
+
+  int idx = findDev(rd.dev_pub);
+  uint32_t last = idx >= 0 ? devs_[idx].last_evno : 0;
+
+  // Новые события — по возрастанию evno, сдвигаются к началу (после места для E531).
+  size_t fresh = 0;
+  uint32_t prev = last;
+  for (size_t i = 0; i < count; i++) {
+    if (ev[1 + i].evno <= prev) continue;
+    prev = ev[1 + i].evno;
+    ev[1 + fresh++] = ev[1 + i];
+  }
+
+  if (fresh == 0) {
+    if (idx < 0) return;  // неизвестный прибор без событий
+    // Незаписанная запись таблицы пишется снова; ACK только после успеха.
+    if (devs_[idx].dirty && !saveDev((size_t)idx)) return;
+    sendAck(rd.sid, devs_[idx].last_evno);
+    return;
+  }
+
+  // E531: ключ новый для этого объекта, а объект уже есть у другого ключа.
+  bool add531 = false;
+  if (idx < 0 || devs_[idx].object != object) {
+    for (size_t i = 0; i < table_cap_ && !add531; i++)
+      add531 = devs_[i].used && (int)i != idx && devs_[i].object == object;
+  }
+  const Event* first = ev + 1;
+  size_t total = fresh;
+  if (add531) {
+    ev[0].evno = 0;
+    ev[0].qual = QUAL_EVENT;
+    ev[0].code = kCodeNewDevice;
+    ev[0].part = 0;
+    ev[0].zone = 0;
+    first = ev;
+    total++;
+  }
+
+  size_t slot = idx >= 0 ? (size_t)idx : pickSlot();
+  if (!enqueue(object, first, total)) return;
+
+  // Очередь зафиксирована: RAM обновляется даже при отказе записи d.
+  Dev& d = devs_[slot];
+  if (idx < 0) {
+    memset(&d, 0, sizeof(d));
+    d.used = true;
+    memcpy(d.pub, rd.dev_pub, 32);
+  }
+  d.object = object;
+  d.last_evno = prev;
+  d.seen = seen_ctr_++;
+  if (!saveDev(slot)) return;
+  sendAck(rd.sid, d.last_evno);
+}
+
+bool BaseCore::saveHead(uint32_t head, uint32_t tail) {
+  uint8_t b[kHeadRec];
+  putU32(b, head);
+  putU32(b + 4, tail);
+  return kv_.put("qh", b, sizeof(b));
+}
+
+bool BaseCore::enqueue(uint16_t object, const Event* ev, size_t n) {
+  size_t used = queued();
+  if (used > queue_cap_ || n > queue_cap_ - used) return false;
+  // Записи за хвостом невидимы до записи qh.
+  for (size_t i = 0; i < n; i++) {
+    uint8_t b[kEvRec];
+    put16(b, object);
+    putU32(b + 2, ev[i].evno);
+    b[6] = ev[i].qual;
+    put16(b + 7, ev[i].code);
+    b[9] = ev[i].part;
+    put16(b + 10, ev[i].zone);
+    char key[kKeyLen];
+    makeKey(key, 'q', tail_ + (uint32_t)i);
+    if (!kv_.put(key, b, sizeof(b))) return false;
+  }
+  if (!saveHead(head_, tail_ + (uint32_t)n)) return false;
+  tail_ += (uint32_t)n;
+  return true;
+}
+
+void BaseCore::injectForSelftest(uint16_t object, const Event& e) { enqueue(object, &e, 1); }
+
+void BaseCore::tick(uint32_t now_ms) {
+  if (link_.tick(now_ms) && queued() > 0) {
+    // Подтверждено или отброшено: удалить голову; при отказе записи qh событие уйдёт снова.
+    if (saveHead(head_ + 1, tail_)) {
+      char key[kKeyLen];
+      makeKey(key, 'q', head_);
+      head_++;
+      kv_.del(key);
+    }
+  }
+  while (link_.idle() && queued() > 0) {
+    uint8_t b[kEvRec];
+    size_t len = 0;
+    char key[kKeyLen];
+    makeKey(key, 'q', head_);
+    if (kv_.get(key, b, sizeof(b), &len) && len == kEvRec) {
+      Event e;
+      e.evno = getU32(b + 2);
+      e.qual = b[6];
+      e.code = get16(b + 7);
+      e.part = b[9];
+      e.zone = get16(b + 10);
+      link_.send(get16(b), e);
+      break;
+    }
+    // Голова отсутствует или испорчена — пропустить, чтобы очередь не встала.
+    head_++;
+    saveHead(head_, tail_);
+    kv_.del(key);
+  }
+}
+
+}  // namespace sm

@@ -1,0 +1,85 @@
+// Логика базового прибора: приём отчётов, таблица приборов, очередь выдачи в ЦО.
+//
+// Хранение в KvStore (всё LE):
+// - d<индекс>: dev_pub[32] | object u16 | last_evno u32 | seen u32 — запись таблицы приборов.
+//   seen — монотонный счётчик обновлений; при переполнении таблицы вытесняется наименьший.
+// - q<номер>: object u16 | evno u32 | qual u8 | code u16 | part u8 | zone u16 — событие очереди.
+// - qh: head u32 | tail u32 — в очереди события head … tail−1 (номера растут по модулю 2^32).
+// Запись неверной длины при загрузке считается отсутствующей.
+//
+// Отчёт: в очередь идут события с evno больше last_evno прибора (возрастающие внутри отчёта).
+// Новому dev_pub на объекте, который уже занят другим ключом, предшествует E531 (раздел 0, зона 0).
+// Порядок записи: q-записи за хвостом, затем qh (точка фиксации), затем d. ACK с last_evno
+// уходит только после успешной записи всего; при отказе q/qh ничего не меняется и ACK нет.
+// При отказе записи d очередь уже зафиксирована: RAM хранит новый last_evno (повтор отчёта
+// не ставится дважды), ACK нет, d пишется снова при следующем отчёте этого прибора.
+// Принятая цена: пропадание питания между qh и d — события будут выданы в ЦО дважды.
+//
+// Выдача в ЦО по одному событию через SurgardLink; событие удаляется (qh, затем del q) только
+// после подтверждения. После перезапуска головное событие отправляется снова (at-least-once).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "events.h"
+#include "ports.h"
+#include "session.h"
+#include "surgard.h"
+
+namespace sm {
+
+struct BaseCfg {
+  uint8_t rr;
+  uint8_t line;
+};
+
+class BaseCore {
+ public:
+  static constexpr size_t kMaxTable = 512;
+  static constexpr size_t kMaxQueue = 1000;
+
+  // Ёмкости приводятся к 1…kMaxTable и 1…kMaxQueue. Таблица и очередь восстанавливаются из kv.
+  BaseCore(const BaseCfg& cfg, const KeyPair& base, Radio& radio, Rng& rng, KvStore& kv,
+           ByteStream& host, size_t table_capacity = 512, size_t queue_capacity = 1000);
+  BaseCore(const BaseCore&) = delete;
+  BaseCore& operator=(const BaseCore&) = delete;
+
+  void onFrame(const uint8_t* f, size_t n, uint32_t now_ms);
+  void tick(uint32_t now_ms);
+  void injectForSelftest(uint16_t object, const Event& e);  // только для сборки SM_SELFTEST и тестов
+  size_t queued() const { return (size_t)(tail_ - head_); }
+
+ private:
+  struct Dev {
+    bool used;
+    bool dirty;          // запись d не удалась, RAM новее хранилища
+    uint8_t pub[32];
+    uint16_t object;
+    uint32_t last_evno;
+    uint32_t seen;
+  };
+
+  void onReport(const RxData& d, const uint8_t* pt);
+  int findDev(const uint8_t pub[32]) const;
+  size_t pickSlot() const;                 // свободная или с наименьшим seen
+  bool saveDev(size_t i);                  // пишет d<i>, снимает dirty при успехе
+  bool enqueue(uint16_t object, const Event* ev, size_t n);
+  bool saveHead(uint32_t head, uint32_t tail);
+  void sendAck(uint32_t sid, uint32_t evno);
+  void load();
+
+  BaseCfg cfg_;
+  Radio& radio_;
+  KvStore& kv_;
+  BaseSessions sessions_;
+  SurgardLink link_;
+  size_t table_cap_;
+  size_t queue_cap_;
+  uint32_t head_ = 0;
+  uint32_t tail_ = 0;
+  uint32_t seen_ctr_ = 0;
+  Dev devs_[kMaxTable];
+};
+
+}  // namespace sm
