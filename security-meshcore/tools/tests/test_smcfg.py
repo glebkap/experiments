@@ -1,0 +1,182 @@
+"""Тесты tools/smcfg.py. Порт прибора — пара pty с заглушкой-ответчиком."""
+import json
+import os
+import sys
+import threading
+import tty
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import smcfg  # noqa: E402  (первым: глушит предупреждение cryptography о Python 3.8)
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: E402
+
+B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+
+class FakeDevice(object):
+    """Читает строки-запросы с ведущей стороны pty и отвечает заданными ответами."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.requests = []
+        self.master, self._slave = os.openpty()
+        tty.setraw(self._slave)
+        self.port = os.ttyname(self._slave)
+        self._thread = threading.Thread(target=self._run)
+        self._thread.daemon = True
+        self._thread.start()
+
+    def _run(self):
+        buf = b""
+        while True:
+            try:
+                chunk = os.read(self.master, 4096)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                self.requests.append(json.loads(line.decode()))
+                if self.replies:
+                    os.write(self.master, (json.dumps(self.replies.pop(0)) + "\n").encode())
+
+    def close(self):
+        os.close(self.master)
+        os.close(self._slave)
+
+
+@pytest.fixture
+def device():
+    made = []
+
+    def make(*replies):
+        d = FakeDevice(replies)
+        made.append(d)
+        return d
+
+    yield make
+    for d in made:
+        d.close()
+
+
+def load_vectors():
+    with open(os.path.join(HERE, "vectors.json")) as f:
+        return json.load(f)
+
+
+def pub_of(priv):
+    return X25519PrivateKey.from_private_bytes(priv).public_key().public_bytes_raw()
+
+
+def make_net(priv):
+    return smcfg.format_netcode(pub_of(priv), 868950, 1250, 9, 5, 14)
+
+
+def test_newnet_strings_parse_back(capsys):
+    rc = smcfg.main(["newnet", "--freq-khz", "868950", "--bw", "62.5", "--sf", "9", "--cr", "5",
+                     "--tx", "-3"])
+    assert rc == 0
+    words = capsys.readouterr().out.split()
+    secret = [w for w in words if w.startswith("SMS1-")]
+    net = [w for w in words if w.startswith("SMN1-")]
+    assert len(secret) == 1 and len(net) == 1
+    priv = smcfg.parse_secret(secret[0])
+    n = smcfg.parse_netcode(net[0])
+    assert n["base_pub"] == pub_of(priv)
+    assert (n["freq_khz"], n["bw_hz100"], n["sf"], n["cr"], n["tx_dbm"]) == (868950, 625, 9, 5, -3)
+
+
+def test_netcode_matches_cpp_vectors():
+    v = load_vectors()
+    assert len(v["netcodes"]) >= 3 and len(v["secrets"]) >= 2
+    for e in v["netcodes"]:
+        pub = bytes.fromhex(e["base_pub"])
+        s = smcfg.format_netcode(pub, e["freq_khz"], e["bw_hz100"], e["sf"], e["cr"], e["tx_dbm"])
+        assert s == e["str"]
+        n = smcfg.parse_netcode(e["str"])
+        assert n == {"base_pub": pub, "freq_khz": e["freq_khz"], "bw_hz100": e["bw_hz100"],
+                     "sf": e["sf"], "cr": e["cr"], "tx_dbm": e["tx_dbm"]}
+        # те же правила разбора, что у C++: регистр, пробелы и «-» внутри, опечатка
+        assert smcfg.parse_netcode(" " + e["str"][:20].lower() + "- " + e["str"][20:] + "\n") == n
+        bad = e["str"][:30] + ("B" if e["str"][30] == "A" else "A") + e["str"][31:]
+        with pytest.raises(ValueError):
+            smcfg.parse_netcode(bad)
+    for e in v["secrets"]:
+        priv = bytes.fromhex(e["priv"])
+        s = e["str"]
+        assert smcfg.format_secret(priv) == s
+        assert smcfg.parse_secret(s) == priv
+        assert pub_of(priv).hex() == e["pub"]
+        low = B32[B32.index(s[-1]) | 1]   # ненулевой неиспользуемый бит, CRC та же
+        assert low != s[-1]
+        with pytest.raises(ValueError):
+            smcfg.parse_secret(s[:-1] + low)
+        with pytest.raises(ValueError):
+            smcfg.parse_secret(s[:20] + "\t" + s[20:])
+    with pytest.raises(ValueError):
+        smcfg.parse_secret(v["netcodes"][0]["str"])
+
+
+def test_set_object_sends_expected_json(device, capsys):
+    net = make_net(b"\x01" * 32)
+    d = device({"ok": True, "dev_pub": "ab" * 32})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "42"])
+    assert rc == 0
+    assert d.requests == [{"cmd": "set", "net": net, "cfg": smcfg.default_cfg(42)}]
+    cfg = d.requests[0]["cfg"]
+    assert (cfg["object"], cfg["test_min"], cfg["retries"], cfg["batt_mv"], cfg["screen_s"]) == \
+        (42, 30, 4, 3500, 60)
+    assert cfg["inputs"] == [{"purpose": "off", "contact": "nc", "zone": i + 1, "part": 1,
+                              "debounce_ms": 300, "restore": True, "min_s": 30, "code": 0}
+                             for i in range(7)]
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "dev_pub": "ab" * 32}
+
+
+def test_set_object_with_config_file(device, tmp_path):
+    cfg = smcfg.default_cfg(7)
+    cfg["inputs"][0]["purpose"] = "fire"
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps(cfg))
+    net = make_net(b"\x02" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "8", "--config", str(path)])
+    assert rc == 0
+    cfg["object"] = 8
+    assert d.requests == [{"cmd": "set", "net": net, "cfg": cfg}]
+
+
+def test_error_reply_exits_nonzero_and_prints_err(device, capsys):
+    d = device({"ok": False, "err": "bad_cfg:object"})
+    rc = smcfg.main(["get", d.port])
+    assert rc == 1
+    assert d.requests == [{"cmd": "get"}]
+    assert "bad_cfg:object" in capsys.readouterr().err
+
+
+def test_no_reply_exits_2(device, capsys):
+    d = device()
+    assert smcfg.main(["erase", d.port]) == 2
+    assert d.requests == [{"cmd": "erase"}]
+    assert capsys.readouterr().err
+
+
+def test_provision_base_checks_pair_locally(device, capsys):
+    priv = b"\x03" * 32
+    secret = smcfg.format_secret(priv)
+    d = device({"ok": True})
+    rc = smcfg.main(["provision-base", d.port, "--secret", secret, "--net", make_net(b"\x04" * 32),
+                     "--rr", "1", "--line", "1"])
+    assert rc == 1
+    assert d.requests == []
+    rc = smcfg.main(["provision-base", d.port, "--secret", secret, "--net", make_net(priv),
+                     "--rr", "2", "--line", "3"])
+    assert rc == 0
+    assert d.requests == [{"cmd": "provision", "secret": secret, "net": make_net(priv),
+                           "rr": 2, "line": 3}]
+    out = capsys.readouterr()
+    assert secret[5:] not in out.out and secret[5:] not in out.err

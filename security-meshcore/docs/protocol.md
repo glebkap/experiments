@@ -78,3 +78,103 @@
   рабочий сеанс прибора не страдает.
 - Все сеансы — в ОЗУ (до 64): после перезапуска базового или вытеснения прибор получает NOSESS
   и знакомится заново.
+
+# Настройка по USB
+
+Код: `firmware/lib/proto/src/cfgproto.*` (прошивка), `tools/smcfg.py` (ПК).
+
+- USB CDC, 115200 8N1. Одна строка JSON на запрос и одна на ответ, конец строки — `\n`.
+  Запрос длиннее 2048 байт отклоняется (`too_long`) без разбора.
+- Ответ всегда содержит `"ok"`: `{"ok":true,…}` или `{"ok":false,"err":"<код>"}`.
+- Лишние поля запроса игнорируются. Строки, которые не являются ответом, `smcfg.py` пропускает.
+- Секретный ключ сети и закрытые ключи в ответы не попадают; разобранный секрет стирается.
+
+| Запрос | Прошивка | Ответ / действие |
+|---|---|---|
+| `{"cmd":"info"}` | обе | `fw` (`"object"`/`"base"`), `ver`, `provisioned`; у объектовой — `dev_pub` (64 hex), если ключ прибора создан |
+| `{"cmd":"set","net":"SMN1-…","cfg":{…}}` | объектовая | проверка, создание ключа прибора при его отсутствии, запись; ответ — `dev_pub` |
+| `{"cmd":"get"}` | объектовая | `net`, `cfg` (в той же форме, что принимает `set`) |
+| `{"cmd":"state"}` | объектовая | `inputs` (7 × `"normal"/"alarm"/"open"/"short"`), `mv` (7), `batt_mv`, `link` {`ready`, `last_ack_s` или `null`, `queued`} |
+| `{"cmd":"erase"}` | объектовая | стирает ключ прибора, настройки, очередь |
+| `{"cmd":"provision","secret":"SMS1-…","net":"SMN1-…","rr":1,"line":1}` | базовая | только пока не настроена; после — прошивка на этом порту говорит только Sur-Gard |
+
+Команды чужой прошивки (`provision` на объектовой; `set`, `get`, `state`, `erase` на базовой)
+получают `unknown_cmd`.
+
+## `cfg`
+
+| Поле | Тип, границы | В `ObjectCfg` |
+|---|---|---|
+| `object` | 1–9999 | `object` |
+| `test_min` | 1–1440 | `test_period_min` |
+| `retries` | 1–8 | `fast_retries` |
+| `batt_mv` | 0–10000, 0 — без проверки | `batt_low_mv` |
+| `screen_s` | 0–65535 (0 — всегда включён, 65535 — выключен) | `screen_s` |
+| `inputs` | массив ровно из 7 объектов | `in[0..6]` |
+
+Вход (`inputs[i]`, проверка — `validInputCfg`):
+
+| Поле | Значения | В `InputCfg` |
+|---|---|---|
+| `purpose` | `off`, `burglary`, `panic`, `fire`, `tamper`, `aux24`, `leak`, `ac_loss`, `arm_key`, `custom` | `purpose` |
+| `contact` | `no`, `nc`, `eol`, `eol2` (`eol`/`eol2` — только входы 1–4) | `contact` |
+| `zone` | 1–999 | `zone` |
+| `part` | 0–99 | `part` |
+| `debounce_ms` | 50–5000 | `debounce_ms` |
+| `restore` | `true`/`false` | `report_restore` |
+| `min_s` | 0–3600 | `min_interval_s` |
+| `code` | 100–999; обязателен только для `custom`, иначе по умолчанию 0 | `custom_code` |
+
+Все поля обязательны (кроме `code`), числа — целые JSON. У входа `off` границы не проверяются,
+кроме размера типа. Порядок проверки `set`: `net` → поля `cfg` по порядку таблицы (первое
+неверное даёт `bad_cfg:<поле>`, любая ошибка внутри `inputs` — `bad_cfg:inputs`) → ключ прибора →
+запись. При любой ошибке ничего не записывается.
+
+Порядок проверки `provision`: уже настроен → `secret` → `net` → открытый ключ из `secret`
+совпадает с ключом базового в `net` (иначе `bad_net`) → `rr` 0–99 → `line` 0–9 → запись.
+
+## Коды ошибок
+
+| Код | Когда |
+|---|---|
+| `bad_json` | не JSON, не объект или нет строкового `cmd` |
+| `too_long` | строка длиннее 2048 байт |
+| `unknown_cmd` | команда неизвестна или не для этой прошивки |
+| `bad_net` | код сети не разбирается (опечатка, CRC) или не подходит к секрету |
+| `bad_secret` | секретный ключ сети не разбирается |
+| `bad_cfg:<поле>` | `object`, `test_min`, `retries`, `batt_mv`, `screen_s`, `inputs`, `rr`, `line`; `bad_cfg:cfg` — нет объекта `cfg` или он не прошёл общую проверку |
+| `provisioned` | базовый уже настроен |
+| `store` | ошибка записи/чтения хранилища |
+| `empty` | `get`: настроек нет |
+
+## Примеры
+
+```
+→ {"cmd":"info"}
+← {"ok":true,"fw":"object","ver":"0.1.0","provisioned":true,"dev_pub":"5e9d…b94d"}
+
+→ {"cmd":"set","net":"SMN1-AAAQ…B2LQS","cfg":{"object":42,"test_min":30,"retries":4,"batt_mv":3500,"screen_s":60,"inputs":[{"purpose":"burglary","contact":"nc","zone":1,"part":1,"debounce_ms":300,"restore":true,"min_s":30,"code":0},…]}}
+← {"ok":true,"dev_pub":"5e9d…b94d"}
+
+→ {"cmd":"set","net":"SMN1-AAAQ…B2LQS","cfg":{"object":0,…}}
+← {"ok":false,"err":"bad_cfg:object"}
+
+→ {"cmd":"get"}
+← {"ok":true,"net":"SMN1-AAAQ…B2LQS","cfg":{"object":42,…}}
+
+→ {"cmd":"state"}
+← {"ok":true,"inputs":["normal","alarm","normal","open","normal","normal","short"],"mv":[1650,3300,1650,3300,0,0,0],"batt_mv":3920,"link":{"ready":true,"last_ack_s":12,"queued":0}}
+
+→ {"cmd":"erase"}
+← {"ok":true}
+
+→ {"cmd":"provision","secret":"SMS1-AEBA…BDQI","net":"SMN1-A6RX…C3QW2","rr":1,"line":1}
+← {"ok":true}
+→ {"cmd":"provision",…}
+← {"ok":false,"err":"provisioned"}
+```
+
+`tools/smcfg.py`: `newnet` печатает секретный ключ сети и код сети; `provision-base` до отправки
+проверяет, что секрет и код сети из одной сети; `set-object` без `--config` шлёт `cfg` по
+умолчанию (тест 30 мин, 4 повтора, 3500 мВ, экран 60 с, входы выключены, NC, зона = номер входа,
+раздел 1, 300 мс, восстановление, 30 с). Код выхода: 0 — успех, 1 — отказ, 2 — нет ответа.

@@ -25,7 +25,7 @@ uint16_t crc16Ccitt(const uint8_t* data, size_t n);
 size_t formatNetCode(const NetCode& c, char* out, size_t cap);
 size_t formatSecret(const uint8_t priv[32], char* out, size_t cap);
 
-// false при любой ошибке; при false содержимое out не определено.
+// false при любой ошибке; при false out не меняется.
 bool parseNetCode(const char* s, NetCode* out);
 bool parseSecret(const char* s, uint8_t priv[32]);
 

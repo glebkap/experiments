@@ -1,0 +1,259 @@
+#include "cfgproto.h"
+
+#include <monocypher.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "noise_ik.h"
+
+namespace sm {
+
+namespace {
+
+// Распределитель документа, стирающий память при освобождении: документ запроса
+// provision держит строку секрета сети. (ArduinoJson 7 копирует все строки, кроме литералов.)
+class WipingAllocator : public ArduinoJson::Allocator {
+ public:
+  void* allocate(size_t size) override {
+    if (size > SIZE_MAX - kHdr) return nullptr;
+    uint8_t* p = (uint8_t*)malloc(kHdr + size);
+    if (p == nullptr) return nullptr;
+    memcpy(p, &size, sizeof size);
+    return p + kHdr;
+  }
+  void deallocate(void* ptr) override {
+    if (ptr == nullptr) return;
+    uint8_t* p = (uint8_t*)ptr - kHdr;
+    crypto_wipe(p, kHdr + sizeOf(ptr));
+    free(p);
+  }
+  void* reallocate(void* ptr, size_t new_size) override {
+    void* q = allocate(new_size);
+    if (q == nullptr || ptr == nullptr) return q;
+    size_t old = sizeOf(ptr);
+    memcpy(q, ptr, old < new_size ? old : new_size);
+    deallocate(ptr);
+    return q;
+  }
+
+ private:
+  static constexpr size_t kHdr = alignof(max_align_t) > sizeof(size_t) ? alignof(max_align_t) : sizeof(size_t);
+  static size_t sizeOf(void* ptr) {
+    size_t size;
+    memcpy(&size, (uint8_t*)ptr - kHdr, sizeof size);
+    return size;
+  }
+};
+
+const char* const kPurpose[] = {"off",   "burglary", "panic",   "fire",    "tamper",
+                                "aux24", "leak",     "ac_loss", "arm_key", "custom"};
+const char* const kContact[] = {"no", "nc", "eol", "eol2"};
+constexpr size_t kPurposeCount = sizeof kPurpose / sizeof kPurpose[0];
+constexpr size_t kContactCount = sizeof kContact / sizeof kContact[0];
+
+// Индекс строки v в names; -1, если v не строка или её нет в списке.
+int lookup(JsonVariantConst v, const char* const* names, size_t count) {
+  if (!v.is<const char*>()) return -1;
+  const char* s = v.as<const char*>();
+  for (size_t i = 0; i < count; i++)
+    if (strcmp(s, names[i]) == 0) return (int)i;
+  return -1;
+}
+
+// Целое JSON в [lo, hi]; булево, дробное и строка — нет.
+template <typename T>
+bool getInt(JsonVariantConst v, long lo, long hi, T* out) {
+  if (!v.is<long>()) return false;
+  long x = v.as<long>();
+  if (x < lo || x > hi) return false;
+  *out = (T)x;
+  return true;
+}
+
+// Строка JSON -> NetCode; false, если поля нет, оно не строка или код неверен.
+bool getNet(JsonVariantConst v, NetCode* out) {
+  return v.is<const char*>() && parseNetCode(v.as<const char*>(), out);
+}
+
+void hex32(const uint8_t b[32], char out[65]) {
+  static const char d[] = "0123456789abcdef";
+  for (size_t i = 0; i < 32; i++) {
+    out[2 * i] = d[b[i] >> 4];
+    out[2 * i + 1] = d[b[i] & 15];
+  }
+  out[64] = 0;
+}
+
+bool parseInput(JsonVariantConst v, uint8_t idx, InputCfg* c) {
+  if (!v.is<JsonObjectConst>()) return false;
+  int p = lookup(v["purpose"], kPurpose, kPurposeCount);
+  int k = lookup(v["contact"], kContact, kContactCount);
+  if (p < 0 || k < 0) return false;
+  c->purpose = (Purpose)p;
+  c->contact = (Contact)k;
+  if (!getInt(v["zone"], 0, 0xFFFF, &c->zone)) return false;
+  if (!getInt(v["part"], 0, 0xFF, &c->part)) return false;
+  if (!getInt(v["debounce_ms"], 0, 0xFFFF, &c->debounce_ms)) return false;
+  if (!v["restore"].is<bool>()) return false;
+  c->report_restore = v["restore"].as<bool>();
+  if (!getInt(v["min_s"], 0, 0xFFFF, &c->min_interval_s)) return false;
+  c->custom_code = 0;   // code обязателен только для custom
+  if ((c->purpose == Purpose::Custom || !v["code"].isNull()) &&
+      !getInt(v["code"], 0, 0xFFFF, &c->custom_code))
+    return false;
+  return validInputCfg(idx, *c);
+}
+
+// Разбор cfg. nullptr — успех, иначе имя поля для bad_cfg:<поле>.
+const char* parseCfg(JsonVariantConst v, ObjectCfg* c) {
+  if (!v.is<JsonObjectConst>()) return "cfg";
+  memset(c, 0, sizeof *c);
+  if (!getInt(v["object"], 1, 9999, &c->object)) return "object";
+  if (!getInt(v["test_min"], 1, 1440, &c->test_period_min)) return "test_min";
+  if (!getInt(v["retries"], 1, 8, &c->fast_retries)) return "retries";
+  if (!getInt(v["batt_mv"], 0, 10000, &c->batt_low_mv)) return "batt_mv";
+  if (!getInt(v["screen_s"], 0, 0xFFFF, &c->screen_s)) return "screen_s";
+  if (!v["inputs"].is<JsonArrayConst>()) return "inputs";
+  JsonArrayConst in = v["inputs"];
+  if (in.size() != INPUT_COUNT) return "inputs";
+  for (size_t i = 0; i < INPUT_COUNT; i++)
+    if (!parseInput(in[i], (uint8_t)i, &c->in[i])) return "inputs";
+  if (!validObjectCfg(*c)) return "cfg";   // последний рубеж
+  return nullptr;
+}
+
+// cfg в той же форме, что принимает set; false — в настройках значение вне списка имён.
+bool writeCfg(const ObjectCfg& c, JsonObject o) {
+  o["object"] = c.object;
+  o["test_min"] = c.test_period_min;
+  o["retries"] = c.fast_retries;
+  o["batt_mv"] = c.batt_low_mv;
+  o["screen_s"] = c.screen_s;
+  JsonArray arr = o["inputs"].to<JsonArray>();
+  for (size_t i = 0; i < INPUT_COUNT; i++) {
+    const InputCfg& x = c.in[i];
+    if ((size_t)x.purpose >= kPurposeCount || (size_t)x.contact >= kContactCount) return false;
+    JsonObject e = arr.add<JsonObject>();
+    e["purpose"] = kPurpose[(size_t)x.purpose];
+    e["contact"] = kContact[(size_t)x.contact];
+    e["zone"] = x.zone;
+    e["part"] = x.part;
+    e["debounce_ms"] = x.debounce_ms;
+    e["restore"] = x.report_restore;
+    e["min_s"] = x.min_interval_s;
+    e["code"] = x.custom_code;
+  }
+  return true;
+}
+
+void fail(JsonObject r, const char* err) {
+  r.clear();
+  r["ok"] = false;
+  r["err"] = err;   // строка копируется в документ
+}
+
+void doInfo(bool is_base, const char* ver, CfgHandlers& h, JsonObject r) {
+  r["fw"] = is_base ? "base" : "object";
+  r["ver"] = ver;
+  r["provisioned"] = h.provisioned();
+  uint8_t pub[32];
+  char hx[65];
+  if (!is_base && h.devicePub(pub)) {
+    hex32(pub, hx);
+    r["dev_pub"] = hx;
+  }
+}
+
+void doSet(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
+  NetCode net;
+  ObjectCfg cfg;
+  if (!getNet(req["net"], &net)) return fail(r, "bad_net");
+  if (const char* field = parseCfg(req["cfg"], &cfg)) {
+    char err[24] = "bad_cfg:";
+    strncat(err, field, sizeof err - strlen(err) - 1);
+    return fail(r, err);
+  }
+  uint8_t pub[32];
+  if (!h.ensureDeviceKey() || !h.devicePub(pub) || !h.saveObject(cfg, net)) return fail(r, "store");
+  char hx[65];
+  hex32(pub, hx);
+  r["dev_pub"] = hx;
+}
+
+void doGet(CfgHandlers& h, JsonObject r) {
+  ObjectCfg cfg;
+  NetCode net;
+  if (!h.loadObject(&cfg, &net)) return fail(r, "empty");
+  char s[kNetCodeStrLen + 1];
+  if (formatNetCode(net, s, sizeof s) == 0) return fail(r, "store");
+  r["net"] = s;
+  if (!writeCfg(cfg, r["cfg"].to<JsonObject>())) return fail(r, "store");
+}
+
+void doProvision(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
+  if (h.provisioned()) return fail(r, "provisioned");
+  uint8_t priv[32];
+  if (!req["secret"].is<const char*>() || !parseSecret(req["secret"].as<const char*>(), priv))
+    return fail(r, "bad_secret");
+  const char* err = nullptr;
+  NetCode net;
+  uint8_t rr = 0, line = 0;
+  if (!getNet(req["net"], &net)) {
+    err = "bad_net";
+  } else {
+    KeyPair kp;
+    keypairFromPriv(priv, &kp);
+    bool match = memcmp(kp.pub, net.base_pub, 32) == 0;
+    crypto_wipe(&kp, sizeof kp);
+    if (!match) err = "bad_net";   // код другой сети
+    else if (!getInt(req["rr"], 0, 99, &rr)) err = "bad_cfg:rr";
+    else if (!getInt(req["line"], 0, 9, &line)) err = "bad_cfg:line";
+    else if (!h.provisionBase(priv, net, rr, line)) err = "store";
+  }
+  crypto_wipe(priv, sizeof priv);
+  if (err != nullptr) fail(r, err);
+}
+
+void dispatch(JsonVariantConst req, bool is_base, const char* ver, CfgHandlers& h, JsonObject r) {
+  if (!req.is<JsonObjectConst>() || !req["cmd"].is<const char*>()) return fail(r, "bad_json");
+  const char* cmd = req["cmd"].as<const char*>();
+  if (strcmp(cmd, "info") == 0) return doInfo(is_base, ver, h, r);
+  if (is_base) {
+    if (strcmp(cmd, "provision") == 0) return doProvision(req, h, r);
+  } else {
+    if (strcmp(cmd, "set") == 0) return doSet(req, h, r);
+    if (strcmp(cmd, "get") == 0) return doGet(h, r);
+    if (strcmp(cmd, "state") == 0) return h.fillState(r);
+    if (strcmp(cmd, "erase") == 0) {
+      if (!h.eraseAll()) fail(r, "store");
+      return;
+    }
+  }
+  fail(r, "unknown_cmd");
+}
+
+}  // namespace
+
+size_t handleLine(const char* line, size_t n, bool is_base, const char* ver, CfgHandlers& h,
+                  char* out, size_t cap) {
+  WipingAllocator alloc;
+  JsonDocument resp(&alloc);
+  JsonObject r = resp.to<JsonObject>();
+  r["ok"] = true;
+  if (n > kCfgMaxLine) {
+    fail(r, "too_long");
+  } else {
+    JsonDocument req(&alloc);
+    if (line == nullptr || deserializeJson(req, line, n) != DeserializationError::Ok)
+      fail(r, "bad_json");
+    else
+      dispatch(req.as<JsonVariantConst>(), is_base, ver ? ver : "", h, r);
+  }
+  if (resp.overflowed()) return 0;   // нет памяти: ответ неполон
+  size_t len = measureJson(resp);
+  if (out == nullptr || len + 1 > cap) return 0;
+  return serializeJson(resp, out, cap);
+}
+
+}  // namespace sm

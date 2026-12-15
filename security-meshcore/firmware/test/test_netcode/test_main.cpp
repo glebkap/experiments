@@ -1,9 +1,12 @@
 // Строки «код сети» и «секретный ключ сети».
 #include <unity.h>
 
+#include <initializer_list>
+#include <stdio.h>
 #include <string.h>
 
 #include "netcode.h"
+#include "noise_ik.h"
 
 using namespace sm;
 
@@ -30,18 +33,35 @@ static void b32(const uint8_t* d, size_t n, char* out) {
 }
 
 // Двоичный код сети с произвольными полями и верной CRC -> строка SMN1-…
-static void rawNetString(uint8_t sf, uint8_t cr, char* out) {
+static void rawNet(uint32_t freq, uint16_t bw, uint8_t sf, uint8_t cr, char* out) {
   NetCode c = sample();
   uint8_t b[43];
   memcpy(b, c.base_pub, 32);
-  b[32] = c.freq_khz & 0xFF; b[33] = (c.freq_khz >> 8) & 0xFF;
-  b[34] = (c.freq_khz >> 16) & 0xFF; b[35] = (c.freq_khz >> 24) & 0xFF;
-  b[36] = c.bw_hz100 & 0xFF; b[37] = c.bw_hz100 >> 8;
+  b[32] = freq & 0xFF; b[33] = (freq >> 8) & 0xFF;
+  b[34] = (freq >> 16) & 0xFF; b[35] = (freq >> 24) & 0xFF;
+  b[36] = bw & 0xFF; b[37] = bw >> 8;
   b[38] = sf; b[39] = cr; b[40] = (uint8_t)c.tx_dbm;
   uint16_t crc = crc16Ccitt(b, 41);
   b[41] = crc & 0xFF; b[42] = crc >> 8;
   strcpy(out, "SMN1-");
   b32(b, 43, out + 5);
+}
+
+static void rawNetString(uint8_t sf, uint8_t cr, char* out) { rawNet(868950, 1250, sf, cr, out); }
+
+// Символ base32 с установленным младшим битом (для неиспользуемых хвостовых битов).
+static char setLowBit(char ch) {
+  static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  int v = (int)(strchr(A, ch) - A);
+  return A[v | 1];
+}
+
+static void unhex(const char* h, uint8_t* out, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    unsigned v;
+    sscanf(h + 2 * i, "%2x", &v);
+    out[i] = (uint8_t)v;
+  }
 }
 
 void test_crc_check_value() {
@@ -185,6 +205,135 @@ void test_small_buffer_returns_zero() {
   TEST_ASSERT_EQUAL(kSecretStrLen, formatSecret(p, s, kSecretStrLen + 1));
 }
 
+// Общие примеры с tools/tests/vectors.json (строки получены из этой реализации).
+// Литералы здесь и там должны совпадать: меняются только вместе.
+struct NetVec { const char* pub; uint32_t freq; uint16_t bw; uint8_t sf, cr; int8_t tx; const char* str; };
+static const NetVec kNetVecs[] = {
+    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 868950, 1250, 9, 5, 14,
+     "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPVMQQNADRAICIFB2LQS"},
+    {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 150000, 625, 5, 8, -128,
+     "SMN1-7777777777777777777777777777777777777777777777777777ASICABYQEBIIQB672"},
+    {"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c", 960000, 5000, 12, 6, 22,
+     "SMN1-A6RXZPAUECJ4RN2V3QNRB2DMWQTDOSWRNKUFH3IL37ALFODNDR6ABJQOACEBGDAGC3QW2"},
+    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 433175, 2500, 7, 7, 0,
+     "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPRPHAGADCASBYHACWD4"},
+};
+struct SecVec { const char* priv; const char* pub; const char* str; };
+static const SecVec kSecVecs[] = {
+    {"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+     "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+     "SMS1-AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYUCULBOGAZDINRYHI6D4QBDQI"},
+    {"0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186",
+     "5e9d342b7ca9dd7483c1617c8d07c3e99bff21c855a89951e548c85df975b94d",
+     "SMS1-BMYFK6U7YTUQ4M2YPWRMP3ARGZNYBJOK54KDSXUDVDG7EFZ4MGDECBY"},
+};
+
+void test_python_vectors() {
+  for (const NetVec& v : kNetVecs) {
+    NetCode c, r;
+    unhex(v.pub, c.base_pub, 32);
+    c.freq_khz = v.freq; c.bw_hz100 = v.bw; c.sf = v.sf; c.cr = v.cr; c.tx_dbm = v.tx;
+    char s[128];
+    TEST_ASSERT_EQUAL(kNetCodeStrLen, formatNetCode(c, s, sizeof s));
+    TEST_ASSERT_EQUAL_STRING(v.str, s);
+    TEST_ASSERT_TRUE(parseNetCode(v.str, &r));
+    TEST_ASSERT_EQUAL_MEMORY(c.base_pub, r.base_pub, 32);
+    TEST_ASSERT_EQUAL_UINT32(v.freq, r.freq_khz);
+    TEST_ASSERT_EQUAL_UINT16(v.bw, r.bw_hz100);
+    TEST_ASSERT_EQUAL_UINT8(v.sf, r.sf);
+    TEST_ASSERT_EQUAL_UINT8(v.cr, r.cr);
+    TEST_ASSERT_EQUAL_INT8(v.tx, r.tx_dbm);
+  }
+  for (const SecVec& v : kSecVecs) {
+    uint8_t priv[32], pub[32], q[32];
+    unhex(v.priv, priv, 32);
+    unhex(v.pub, pub, 32);
+    char s[128];
+    TEST_ASSERT_EQUAL(kSecretStrLen, formatSecret(priv, s, sizeof s));
+    TEST_ASSERT_EQUAL_STRING(v.str, s);
+    TEST_ASSERT_TRUE(parseSecret(v.str, q));
+    TEST_ASSERT_EQUAL_MEMORY(priv, q, 32);
+    KeyPair kp;
+    keypairFromPriv(priv, &kp);
+    TEST_ASSERT_EQUAL_MEMORY(pub, kp.pub, 32);
+  }
+}
+
+// Ненулевой неиспользуемый бит в последнем символе при верной CRC декодированных байтов.
+void test_nonzero_unused_bits_rejected() {
+  NetCode c = sample(), r;
+  char s[128];
+  formatNetCode(c, s, sizeof s);   // 43 байта -> 69 символов, 1 лишний бит
+  size_t n = strlen(s);
+  TEST_ASSERT_TRUE(s[n - 1] != setLowBit(s[n - 1]));
+  s[n - 1] = setLowBit(s[n - 1]);
+  TEST_ASSERT_FALSE(parseNetCode(s, &r));
+
+  uint8_t p[32], q[32];
+  for (int i = 0; i < 32; i++) p[i] = (uint8_t)(i * 11);
+  formatSecret(p, s, sizeof s);    // 34 байта -> 55 символов, 3 лишних бита
+  n = strlen(s);
+  TEST_ASSERT_TRUE(s[n - 1] != setLowBit(s[n - 1]));
+  s[n - 1] = setLowBit(s[n - 1]);
+  TEST_ASSERT_FALSE(parseSecret(s, q));
+}
+
+void test_parse_rejects_bad_freq_and_bw() {
+  char s[128]; NetCode r;
+  rawNet(150000, 625, 9, 5, s);
+  TEST_ASSERT_TRUE(parseNetCode(s, &r));       // контроль
+  rawNet(149999, 1250, 9, 5, s);
+  TEST_ASSERT_FALSE(parseNetCode(s, &r));
+  rawNet(960001, 1250, 9, 5, s);
+  TEST_ASSERT_FALSE(parseNetCode(s, &r));
+  rawNet(868950, 1000, 9, 5, s);
+  TEST_ASSERT_FALSE(parseNetCode(s, &r));
+  rawNet(868950, 0, 9, 5, s);
+  TEST_ASSERT_FALSE(parseNetCode(s, &r));
+}
+
+void test_parse_secret_null() {
+  uint8_t q[32];
+  TEST_ASSERT_FALSE(parseSecret(nullptr, q));
+}
+
+void test_whitespace_inside_body_rejected() {
+  NetCode c = sample(), r;
+  char s[128], t[160];
+  formatNetCode(c, s, sizeof s);
+  for (const char* ws : {"\t", "\n", "\r"}) {
+    strncpy(t, s, 20); t[20] = 0;
+    strcat(t, ws);
+    strcat(t, s + 20);
+    TEST_ASSERT_FALSE(parseNetCode(t, &r));
+  }
+  uint8_t p[32] = {9}, q[32];
+  formatSecret(p, s, sizeof s);
+  strncpy(t, s, 20); t[20] = 0;
+  strcat(t, "\t");
+  strcat(t, s + 20);
+  TEST_ASSERT_FALSE(parseSecret(t, q));
+}
+
+void test_output_untouched_on_failure() {
+  NetCode c = sample(), r, before;
+  char s[128];
+  formatNetCode(c, s, sizeof s);
+  s[20] = (s[20] == 'A') ? 'B' : 'A';
+  memset(&r, 0xAA, sizeof r);
+  before = r;
+  TEST_ASSERT_FALSE(parseNetCode(s, &r));
+  TEST_ASSERT_EQUAL_MEMORY(&before, &r, sizeof r);
+
+  uint8_t p[32] = {5}, q[32], qb[32];
+  formatSecret(p, s, sizeof s);
+  s[20] = (s[20] == 'A') ? 'B' : 'A';
+  memset(q, 0xAA, 32);
+  memcpy(qb, q, 32);
+  TEST_ASSERT_FALSE(parseSecret(s, q));
+  TEST_ASSERT_EQUAL_MEMORY(qb, q, 32);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -198,5 +347,11 @@ int main() {
   RUN_TEST(test_bad_input_shapes);
   RUN_TEST(test_secret_roundtrip);
   RUN_TEST(test_small_buffer_returns_zero);
+  RUN_TEST(test_python_vectors);
+  RUN_TEST(test_nonzero_unused_bits_rejected);
+  RUN_TEST(test_parse_rejects_bad_freq_and_bw);
+  RUN_TEST(test_parse_secret_null);
+  RUN_TEST(test_whitespace_inside_body_rejected);
+  RUN_TEST(test_output_untouched_on_failure);
   return UNITY_END();
 }

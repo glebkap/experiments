@@ -1,0 +1,25 @@
+{
+  "_comment": "Строки получены из C++ (formatNetCode/formatSecret/keypairFromPriv). Те же литералы — в firmware/test/test_netcode (test_python_vectors); менять вместе.",
+  "netcodes": [
+    {"base_pub": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+     "freq_khz": 868950, "bw_hz100": 1250, "sf": 9, "cr": 5, "tx_dbm": 14,
+     "str": "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPVMQQNADRAICIFB2LQS"},
+    {"base_pub": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+     "freq_khz": 150000, "bw_hz100": 625, "sf": 5, "cr": 8, "tx_dbm": -128,
+     "str": "SMN1-7777777777777777777777777777777777777777777777777777ASICABYQEBIIQB672"},
+    {"base_pub": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+     "freq_khz": 960000, "bw_hz100": 5000, "sf": 12, "cr": 6, "tx_dbm": 22,
+     "str": "SMN1-A6RXZPAUECJ4RN2V3QNRB2DMWQTDOSWRNKUFH3IL37ALFODNDR6ABJQOACEBGDAGC3QW2"},
+    {"base_pub": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+     "freq_khz": 433175, "bw_hz100": 2500, "sf": 7, "cr": 7, "tx_dbm": 0,
+     "str": "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPRPHAGADCASBYHACWD4"}
+  ],
+  "secrets": [
+    {"priv": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+     "pub": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+     "str": "SMS1-AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYUCULBOGAZDINRYHI6D4QBDQI"},
+    {"priv": "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186",
+     "pub": "5e9d342b7ca9dd7483c1617c8d07c3e99bff21c855a89951e548c85df975b94d",
+     "str": "SMS1-BMYFK6U7YTUQ4M2YPWRMP3ARGZNYBJOK54KDSXUDVDG7EFZ4MGDECBY"}
+  ]
+}

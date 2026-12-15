@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Создание сети и настройка приборов по USB (протокол — docs/protocol.md, «Настройка по USB»).
+
+  smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14
+  smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1
+  smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json]
+  smcfg.py get PORT
+  smcfg.py state PORT [--watch]
+  smcfg.py erase PORT
+
+Коды выхода: 0 — успех, 1 — отказ (ответ с "ok": false или неверные аргументы), 2 — нет ответа.
+Секретный ключ сети печатает только newnet.
+"""
+import argparse
+import base64
+import json
+import secrets
+import sys
+import time
+import warnings
+
+with warnings.catch_warnings():
+    # cryptography предупреждает об устаревшем Python 3.8 (стенд)
+    warnings.simplefilter("ignore")
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+import serial
+
+BAUD = 115200
+REPLY_TIMEOUT_S = 3.0
+
+NET_PREFIX = "SMN1-"
+SECRET_PREFIX = "SMS1-"
+_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+_SPACE = " \t\n\r\v\f"
+BW_KHZ = {62.5: 625, 125.0: 1250, 250.0: 2500, 500.0: 5000}
+
+
+# --- строки «код сети» и «секретный ключ сети» (как firmware/lib/proto/src/netcode.cpp) ---
+
+def _crc16(data):
+    """CRC-16/CCITT-FALSE."""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _encode(prefix, data):
+    return prefix + base64.b32encode(bytes(data)).decode("ascii").rstrip("=")
+
+
+def _ascii_lower(ch):
+    return chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
+
+
+def _decode(s, prefix, want):
+    """<prefix><base32> -> ровно want байт; ValueError при любой ошибке."""
+    if not isinstance(s, str):
+        raise ValueError("не строка")
+    s = s.lstrip(_SPACE)
+    head = s[:len(prefix)]
+    if len(head) != len(prefix) or "".join(_ascii_lower(c) for c in head) != prefix.lower():
+        raise ValueError("нет префикса " + prefix)
+    body = s[len(prefix):]
+    out = bytearray()
+    acc = bits = 0
+    for i, ch in enumerate(body):
+        if ch in "- ":
+            continue
+        if ch in _SPACE:   # прочие пробельные — только в конце строки
+            if any(c not in _SPACE for c in body[i:]):
+                raise ValueError("пробельный символ внутри строки")
+            break
+        v = _ALPHABET.find(ch.upper()) if ch.isascii() else -1
+        if v < 0:
+            raise ValueError("символ вне алфавита")
+        acc = (acc << 5) | v
+        bits += 5
+        if bits >= 8:
+            if len(out) >= want:
+                raise ValueError("строка длиннее нужного")
+            out.append(acc >> (bits - 8))
+            bits -= 8
+            acc &= (1 << bits) - 1
+    if len(out) != want or bits >= 5 or acc != 0:
+        raise ValueError("неверная длина строки")
+    return bytes(out)
+
+
+def _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm):
+    if not 150000 <= freq_khz <= 960000:
+        raise ValueError("частота вне 150000…960000 кГц")
+    if bw_hz100 not in (625, 1250, 2500, 5000):
+        raise ValueError("полоса не 62.5/125/250/500 кГц")
+    if not 5 <= sf <= 12:
+        raise ValueError("SF вне 5…12")
+    if not 5 <= cr <= 8:
+        raise ValueError("CR вне 5…8")
+    if not -128 <= tx_dbm <= 127:
+        raise ValueError("мощность вне -128…127 дБм")
+
+
+def format_netcode(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm):
+    """Код сети SMN1-…; ValueError, если поля вне границ."""
+    if len(base_pub) != 32:
+        raise ValueError("base_pub — 32 байта")
+    _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm)
+    b = bytes(base_pub) + freq_khz.to_bytes(4, "little") + bw_hz100.to_bytes(2, "little") + \
+        bytes([sf, cr, tx_dbm & 0xFF])
+    return _encode(NET_PREFIX, b + _crc16(b).to_bytes(2, "little"))
+
+
+def parse_netcode(s):
+    """SMN1-… -> dict(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm); ValueError при ошибке."""
+    b = _decode(s, NET_PREFIX, 43)
+    if _crc16(b[:41]) != int.from_bytes(b[41:43], "little"):
+        raise ValueError("неверная контрольная сумма кода сети")
+    tx = b[40] - 256 if b[40] >= 128 else b[40]
+    r = {"base_pub": b[:32], "freq_khz": int.from_bytes(b[32:36], "little"),
+         "bw_hz100": int.from_bytes(b[36:38], "little"), "sf": b[38], "cr": b[39], "tx_dbm": tx}
+    _check_fields(r["freq_khz"], r["bw_hz100"], r["sf"], r["cr"], r["tx_dbm"])
+    return r
+
+
+def format_secret(priv):
+    if len(priv) != 32:
+        raise ValueError("закрытый ключ — 32 байта")
+    return _encode(SECRET_PREFIX, bytes(priv) + _crc16(priv).to_bytes(2, "little"))
+
+
+def parse_secret(s):
+    """SMS1-… -> 32 байта закрытого ключа; ValueError при ошибке (секрет в сообщение не попадает)."""
+    b = _decode(s, SECRET_PREFIX, 34)
+    if _crc16(b[:32]) != int.from_bytes(b[32:], "little"):
+        raise ValueError("неверная контрольная сумма секретного ключа")
+    return b[:32]
+
+
+def public_key(priv):
+    """Открытый ключ X25519 по закрытому."""
+    return X25519PrivateKey.from_private_bytes(bytes(priv)).public_key().public_bytes_raw()
+
+
+# --- настройки прибора ---
+
+def default_cfg(obj):
+    """cfg по умолчанию (§6 проекта): все входы выключены."""
+    return {
+        "object": obj, "test_min": 30, "retries": 4, "batt_mv": 3500, "screen_s": 60,
+        "inputs": [{"purpose": "off", "contact": "nc", "zone": i + 1, "part": 1, "debounce_ms": 300,
+                    "restore": True, "min_s": 30, "code": 0} for i in range(7)],
+    }
+
+
+# --- порт ---
+
+def _open(port):
+    s = serial.Serial()
+    s.port = port
+    s.baudrate = BAUD   # 8N1 по умолчанию
+    s.timeout = 0.1
+    s.write_timeout = REPLY_TIMEOUT_S
+    try:
+        # DTR/RTS не поднимаем до open(), чтобы не перезапустить плату
+        s.dtr = False
+        s.rts = False
+    except (serial.SerialException, OSError, ValueError):
+        pass
+    s.open()
+    return s
+
+
+def _reply_of(line):
+    try:
+        r = json.loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    return r if isinstance(r, dict) and "ok" in r else None
+
+
+def request(port, obj, timeout=REPLY_TIMEOUT_S):
+    """Отправляет obj одной строкой JSON; ответ (dict) или None, если ответа нет за timeout.
+
+    Строки, не являющиеся ответом (журнал прошивки), пропускаются.
+    """
+    s = _open(port)
+    try:
+        s.reset_input_buffer()
+        s.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+        s.flush()
+        deadline = time.monotonic() + timeout
+        buf = b""
+        while time.monotonic() < deadline:
+            buf += s.read(s.in_waiting or 1)
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                r = _reply_of(line)
+                if r is not None:
+                    return r
+        return None
+    finally:
+        s.close()
+
+
+def _run(port, obj):
+    """Запрос и вывод ответа; код выхода."""
+    try:
+        r = request(port, obj)
+    except (serial.SerialException, OSError) as e:
+        print("порт %s: %s" % (port, e), file=sys.stderr)
+        return 2
+    if r is None:
+        print("нет ответа от %s" % port, file=sys.stderr)
+        return 2
+    if r.get("ok") is not True:
+        print("ошибка: %s" % r.get("err", "?"), file=sys.stderr)
+        return 1
+    print(json.dumps(r, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _fail(msg):
+    print(msg, file=sys.stderr)
+    return 1
+
+
+# --- подкоманды ---
+
+def cmd_newnet(a):
+    bw = BW_KHZ.get(a.bw)
+    if bw is None:
+        return _fail("--bw: 62.5, 125, 250 или 500")
+    priv = secrets.token_bytes(32)
+    try:
+        net = format_netcode(public_key(priv), a.freq_khz, bw, a.sf, a.cr, a.tx)
+    except ValueError as e:
+        return _fail(str(e))
+    print("Секретный ключ сети (только для provision-base, хранить в тайне): " + format_secret(priv))
+    print("Код сети: " + net)
+    return 0
+
+
+def cmd_provision_base(a):
+    try:
+        priv = parse_secret(a.secret)
+    except ValueError:
+        return _fail("неверный секретный ключ сети")
+    try:
+        net = parse_netcode(a.net)
+    except ValueError as e:
+        return _fail("неверный код сети: %s" % e)
+    if public_key(priv) != net["base_pub"]:
+        return _fail("секретный ключ и код сети относятся к разным сетям")
+    return _run(a.port, {"cmd": "provision", "secret": a.secret, "net": a.net, "rr": a.rr, "line": a.line})
+
+
+def cmd_set_object(a):
+    try:
+        parse_netcode(a.net)
+    except ValueError as e:
+        return _fail("неверный код сети: %s" % e)
+    if a.config is None:
+        cfg = default_cfg(a.object)
+    else:
+        try:
+            with open(a.config, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError) as e:
+            return _fail("%s: %s" % (a.config, e))
+        if not isinstance(cfg, dict):
+            return _fail("%s: ожидается объект cfg" % a.config)
+        cfg["object"] = a.object
+    return _run(a.port, {"cmd": "set", "net": a.net, "cfg": cfg})
+
+
+def cmd_state(a):
+    if not a.watch:
+        return _run(a.port, {"cmd": "state"})
+    try:
+        while True:
+            _run(a.port, {"cmd": "state"})
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="smcfg.py", description="Создание сети и настройка приборов по USB.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("newnet", help="новая сеть: секретный ключ и код сети")
+    s.add_argument("--freq-khz", type=int, default=868950)
+    s.add_argument("--bw", type=float, default=125.0, help="кГц: 62.5, 125, 250, 500")
+    s.add_argument("--sf", type=int, default=9)
+    s.add_argument("--cr", type=int, default=5)
+    s.add_argument("--tx", type=int, default=14, help="мощность, дБм")
+    s.set_defaults(fn=cmd_newnet)
+
+    s = sub.add_parser("provision-base", help="настроить базовый прибор (однократно)")
+    s.add_argument("port")
+    s.add_argument("--secret", required=True)
+    s.add_argument("--net", required=True)
+    s.add_argument("--rr", type=int, default=1, help="номер приёмника Sur-Gard, 0…99")
+    s.add_argument("--line", type=int, default=1, help="номер линии Sur-Gard, 0…9")
+    s.set_defaults(fn=cmd_provision_base)
+
+    s = sub.add_parser("set-object", help="записать настройки объектового прибора")
+    s.add_argument("port")
+    s.add_argument("--net", required=True)
+    s.add_argument("--object", type=int, required=True, help="номер объекта 1…9999")
+    s.add_argument("--config", help="JSON-файл в форме cfg")
+    s.set_defaults(fn=cmd_set_object)
+
+    s = sub.add_parser("get", help="прочитать настройки объектового прибора")
+    s.add_argument("port")
+    s.set_defaults(fn=lambda a: _run(a.port, {"cmd": "get"}))
+
+    s = sub.add_parser("state", help="состояние входов и связи")
+    s.add_argument("port")
+    s.add_argument("--watch", action="store_true", help="повторять каждую секунду до Ctrl-C")
+    s.set_defaults(fn=cmd_state)
+
+    s = sub.add_parser("erase", help="стереть ключ, настройки и очередь")
+    s.add_argument("port")
+    s.set_defaults(fn=lambda a: _run(a.port, {"cmd": "erase"}))
+
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
