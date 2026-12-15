@@ -23,8 +23,8 @@ ACK = b"\x06"
 NAK = b"\x15"
 MAX_LINE = 64  # без терминатора длиннее — одна негодная строка
 
-_EVENT = re.compile(rb"^5(\d{2})(\d) 18(\d{4})([ER])(\d{3})(\d{2})(\d{3})$")
-_HEARTBEAT = re.compile(rb"^1(\d{2})(\d) {11}@ {4}$")
+_EVENT = re.compile(rb"5(\d{2})(\d) 18(\d{4})([ER])(\d{3})(\d{2})(\d{3})")
+_HEARTBEAT = re.compile(rb"1(\d{2})(\d) {11}@ {4}")
 
 
 def parse_line(data):
@@ -32,7 +32,7 @@ def parse_line(data):
     data = bytes(data)
     if data.endswith(bytes([TERM])):
         data = data[:-1]
-    m = _EVENT.match(data)
+    m = _EVENT.fullmatch(data)
     if m:
         return {
             "kind": "event",
@@ -44,7 +44,7 @@ def parse_line(data):
             "part": int(m.group(6)),
             "zone": int(m.group(7)),
         }
-    m = _HEARTBEAT.match(data)
+    m = _HEARTBEAT.fullmatch(data)
     if m:
         return {"kind": "heartbeat", "rr": int(m.group(1)), "line": int(m.group(2))}
     return {"kind": "bad", "raw": data.hex()}
@@ -82,6 +82,7 @@ def run(ser, args):
     start = time.monotonic()
     end = start + args.duration if args.duration is not None else None
     buf = bytearray()
+    skipping = False  # хвост слишком длинной строки: пропуск до ближайшего 0x14
     events = 0
 
     def handle(raw):
@@ -99,7 +100,9 @@ def run(ser, args):
     while end is None or time.monotonic() < end:
         chunk = ser.read(256)
         for b in chunk:
-            if b == TERM:
+            if skipping:
+                skipping = b != TERM
+            elif b == TERM:
                 handle(bytes(buf))
                 buf = bytearray()
             else:
@@ -107,14 +110,22 @@ def run(ser, args):
                 if len(buf) > MAX_LINE:
                     handle(bytes(buf))
                     buf = bytearray()
+                    skipping = True
+
+
+def _non_negative(text):
+    n = int(text)
+    if n < 0:
+        raise argparse.ArgumentTypeError("не может быть отрицательным")
+    return n
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="sc_sim.py", description="Имитатор ЦО (приёмник Sur-Gard).")
     p.add_argument("port")
     p.add_argument("--rtscts", action="store_true", help="аппаратное управление потоком")
-    p.add_argument("--drop-ack", type=int, default=0, metavar="N", help="не отвечать на каждое N-е событие")
-    p.add_argument("--nak", type=int, default=0, metavar="N", help="отвечать 0x15 на каждое N-е событие")
+    p.add_argument("--drop-ack", type=_non_negative, default=0, metavar="N", help="не отвечать на каждое N-е событие")
+    p.add_argument("--nak", type=_non_negative, default=0, metavar="N", help="отвечать 0x15 на каждое N-е событие")
     p.add_argument("--silent-for", type=float, default=0.0, metavar="SEC", help="молчать первые SEC секунд")
     p.add_argument("--duration", type=float, default=None, metavar="SEC", help="завершиться через SEC секунд")
     p.add_argument("--json", action="store_true", help="по объекту JSON на строку")
