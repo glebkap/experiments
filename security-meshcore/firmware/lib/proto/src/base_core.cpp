@@ -14,6 +14,7 @@ constexpr size_t kHeadRec = 8;
 constexpr size_t kKeyLen = 12;  // 'q' + 10 цифр + '\0'
 constexpr uint16_t kCodeNewDevice = 531;
 constexpr uint32_t kStallRetryMs = 1000;   // голова при остановке перечитывается не чаще
+constexpr size_t kInitProbe = 256;         // initStore: qh такой длины и короче считается читаемым
 
 void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -48,17 +49,33 @@ BaseCore::BaseCore(const BaseCfg& cfg, const KeyPair& base, Radio& radio, Rng& r
   load();
 }
 
+BaseCore::InitStore BaseCore::initStore(KvStore& kv) {
+  // Читаемый qh любой длины (до kInitProbe байт) — хранилище уже с очередью: ничего не пишется.
+  uint8_t probe[kInitProbe];
+  size_t len = 0;
+  if (kv.get("qh", probe, sizeof probe, &len)) return InitStore::NotEmpty;
+  uint8_t b[kHeadRec] = {0};
+  return kv.put("qh", b, sizeof b) ? InitStore::Ok : InitStore::Failed;
+}
+
+// qh читается, длина 8, длина очереди не больше ёмкости кольца — head_/tail_ из него.
+bool BaseCore::loadHeader() {
+  uint8_t b[kHeadRec];
+  size_t len = 0;
+  if (!kv_.get("qh", b, sizeof(b), &len) || len != kHeadRec) return false;
+  uint32_t h = getU32(b), t = getU32(b + 4);
+  if ((uint32_t)(t - h) > queue_cap_) return false;
+  head_ = h;
+  tail_ = t;
+  return true;
+}
+
 void BaseCore::load() {
   uint8_t b[kDevRec];
   size_t len = 0;
-  if (kv_.get("qh", b, sizeof(b), &len) && len == kHeadRec) {
-    uint32_t h = getU32(b), t = getU32(b + 4);
-    // Длина больше ёмкости кольца — испорченная запись: очередь считается пустой.
-    if ((uint32_t)(t - h) <= queue_cap_) {
-      head_ = h;
-      tail_ = t;
-    }
-  }
+  // Заголовок нет или негоден — остановка (как нечитаемая голова): qh не создаётся из ничего,
+  // его пишет только initStore при настройке.
+  hdr_ok_ = loadHeader();
   uint32_t max_seen = 0;
   bool any = false;
   for (size_t i = 0; i < table_cap_; i++) {
@@ -78,7 +95,7 @@ void BaseCore::load() {
   seen_ctr_ = any ? max_seen + 1 : 0;
   uint16_t object;
   Event e;
-  stalled_ = queued() > 0 && !readHead(&object, &e);
+  stalled_ = !hdr_ok_ || (queued() > 0 && !readHead(&object, &e));
 }
 
 bool BaseCore::readHead(uint16_t* object, Event* e) {
@@ -235,6 +252,8 @@ bool BaseCore::saveHead(uint32_t head, uint32_t tail) {
 uint32_t BaseCore::slot(uint32_t n) const { return n % (uint32_t)queue_cap_; }
 
 bool BaseCore::enqueue(uint16_t object, const Event* ev, size_t n) {
+  // Заголовок неизвестен: запись за «хвостом» затёрла бы настоящую очередь — отказ без записи.
+  if (!hdr_ok_) return false;
   size_t used = queued();
   if (used > queue_cap_ || n > queue_cap_ - used) return false;
   // Записи за хвостом невидимы до записи qh.
@@ -262,11 +281,16 @@ void BaseCore::tick(uint32_t now_ms) {
   Event e;
   if (stalled_) {
     // Остановлен: в ЦО ничего (ни событий, ни контроля связи — link_.tick не вызывается),
-    // голова перечитывается не чаще раза в секунду; прочиталась — работа продолжается.
+    // заголовок (если он неизвестен) и голова перечитываются не чаще раза в секунду;
+    // прочитались — работа продолжается.
     if (retry_armed_ && now_ms - retry_ms_ < kStallRetryMs) return;
     retry_armed_ = true;
     retry_ms_ = now_ms;
-    if (!readHead(&object, &e)) return;
+    if (!hdr_ok_) {
+      if (!loadHeader()) return;
+      hdr_ok_ = true;
+    }
+    if (queued() > 0 && !readHead(&object, &e)) return;
     stalled_ = false;
   } else if (link_.idle() && queued() > 0 && !readHead(&object, &e)) {
     stall(now_ms);   // до link_.tick: в ЦО не уходит даже контроль связи

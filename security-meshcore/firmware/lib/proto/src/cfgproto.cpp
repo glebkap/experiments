@@ -251,7 +251,11 @@ void doProvision(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
     if (!match) err = "bad_net";   // код другой сети
     else if (!getInt(req["rr"], 0, 99, &rr)) err = "bad_cfg:rr";
     else if (!getInt(req["line"], 0, 9, &line)) err = "bad_cfg:line";
-    else if (!h.provisionBase(priv, net, rr, line)) err = "store";
+    else {
+      ProvisionResult pr = h.provisionBase(priv, net, rr, line);
+      if (pr == ProvisionResult::NotEmpty) err = "not_empty";
+      else if (pr != ProvisionResult::Ok) err = "store";
+    }
   }
   crypto_wipe(priv, sizeof priv);
   if (err != nullptr) fail(r, err);

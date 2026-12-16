@@ -190,6 +190,22 @@ def test_provision_base_checks_pair_locally(device, capsys):
     assert secret[5:] not in out.out and secret[5:] not in out.err
 
 
+def test_provision_base_not_empty_explains(device, capsys):
+    priv = b"\x06" * 32
+    secret = smcfg.format_secret(priv)
+    d = device({"ok": False, "err": "not_empty"})
+    rc = smcfg.main(["provision-base", d.port, "--secret", secret, "--net", make_net(priv),
+                     "--rr", "1", "--line", "1"])
+    assert rc != 0
+    assert d.requests == [{"cmd": "provision", "secret": secret, "net": make_net(priv),
+                           "rr": 1, "line": 1}]
+    err = capsys.readouterr().err
+    assert "not_empty" in err
+    assert "очередь" in err
+    assert "erase_flash" in err
+    assert secret[5:] not in err
+
+
 def test_set_object_drop_queue_sends_field(device):
     net = make_net(b"\x05" * 32)
     d = device({"ok": True, "dev_pub": "ab" * 32})

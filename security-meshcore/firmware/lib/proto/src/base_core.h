@@ -8,7 +8,8 @@
 //   с номером n лежит в ячейке n % ёмкость очереди (кольцо; ключи перезаписываются, не удаляются).
 // - qh: head u32 | tail u32 — в очереди события head … tail−1 (сквозные номера); только qh
 //   решает, какие ячейки годны: вне [head, tail) содержимое ячеек — устаревшее.
-// Запись неверной длины при загрузке считается отсутствующей.
+// Запись d неверной длины при загрузке считается отсутствующей; qh отсутствующий, нечитаемый,
+// неверной длины или негодный — остановка (stalled()), а не пустая очередь.
 //
 // Отчёт: эпоха другая, чем в записи прибора (или прибор новый), — last_evno считается 0 до
 // отбора; в очередь идут события с evno больше last_evno (возрастающие внутри отчёта); новая
@@ -48,6 +49,13 @@ class BaseCore {
   // Ёмкости приводятся к 1…kMaxTable и 1…kMaxQueue. Таблица и очередь восстанавливаются из kv.
   BaseCore(const BaseCfg& cfg, const KeyPair& base, Radio& radio, Rng& rng, KvStore& kv,
            ByteStream& host, size_t table_capacity = 512, size_t queue_capacity = 1000);
+  // Хранилище настроенного базового всегда содержит qh; его пишет только initStore — при
+  // настройке (provisionBase), до записи, которая делает базовый настроенным. qh читается
+  // (любой длины) — NotEmpty, ничего не пишется: в хранилище очередь прежней настройки, сначала
+  // стереть. Иначе пишется пустой qh: Ok или Failed (ошибка записи).
+  enum class InitStore : uint8_t { Ok, NotEmpty, Failed };
+  static InitStore initStore(KvStore& kv);
+
   BaseCore(const BaseCore&) = delete;
   BaseCore& operator=(const BaseCore&) = delete;
 
@@ -59,7 +67,10 @@ class BaseCore {
   // пропускается, qh не меняется. Пока остановлен — в ЦО ничего (ни событий, ни контроля
   // связи), кадры приборов не обрабатываются (ни HS2, ни таблицы, ни ACK); голова
   // перечитывается не чаще раза в секунду, прочиталась — работа продолжается по порядку.
-  // Остановка, найденная при запуске (load), действует так же.
+  // Остановка, найденная при запуске (load), действует так же. То же при запуске, если qh нет,
+  // не читается, неверной длины или негоден (длина очереди больше ёмкости): очередь
+  // неизвестна, qh перечитывается раз в секунду; пока он неизвестен, enqueue и
+  // injectForSelftest отказывают без записи в хранилище.
   bool stalled() const { return stalled_; }
 
  private:
@@ -80,6 +91,7 @@ class BaseCore {
   bool enqueue(uint16_t object, const Event* ev, size_t n);
   bool saveHead(uint32_t head, uint32_t tail);
   bool readHead(uint16_t* object, Event* e);   // false — голова не читается или неверной длины
+  bool loadHeader();                       // qh в head_/tail_; false — нет, не читается, негоден
   void stall(uint32_t now_ms);
   uint32_t slot(uint32_t n) const;        // ячейка кольца очереди: n % queue_cap_
   void sendAck(uint32_t sid, uint32_t evno);
@@ -96,6 +108,7 @@ class BaseCore {
   uint32_t tail_ = 0;
   uint32_t seen_ctr_ = 0;
   bool stalled_ = false;
+  bool hdr_ok_ = false;        // qh прочитан и годен (head_/tail_ известны)
   bool retry_armed_ = false;   // retry_ms_ задан (остановка при load — первая попытка на первом tick)
   uint32_t retry_ms_ = 0;
   Dev devs_[kMaxTable];

@@ -97,6 +97,10 @@ python -m esptool --port PORT erase_flash
 pio run -e base -t upload --upload-port PORT
 ```
 
+Настраивается базовый только на чистой плате: если во flash осталась очередь от
+прежней настройки, `provision-base` отвечает `not_empty` и ничего не пишет —
+сначала стирание, как выше.
+
 Объектовый прибор стирается командой `smcfg.py erase`.
 
 ## Стенд этого репозитория

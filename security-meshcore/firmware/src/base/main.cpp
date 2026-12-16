@@ -111,14 +111,22 @@ class Handlers final : public sm::CfgHandlers {
     return ok;
   }
 
-  // net, затем bcfg, затем basekey: без годного basekey прибор считается ненастроенным.
-  bool provisionBase(const uint8_t priv[32], const sm::NetCode& n, uint8_t rr, uint8_t ln) override {
+  // Настройка — только на хранилище без очереди: qh читается (очередь прежней настройки) —
+  // not_empty, ничего не пишется; выход — erase_flash. Иначе пустой qh (BaseCore::initStore),
+  // затем net, bcfg и последним basekey: без годного basekey прибор считается ненастроенным.
+  sm::ProvisionResult provisionBase(const uint8_t priv[32], const sm::NetCode& n, uint8_t rr,
+                                    uint8_t ln) override {
+    switch (sm::BaseCore::initStore(kv)) {
+      case sm::BaseCore::InitStore::NotEmpty: return sm::ProvisionResult::NotEmpty;
+      case sm::BaseCore::InitStore::Failed: return sm::ProvisionResult::Store;
+      case sm::BaseCore::InitStore::Ok: break;
+    }
     uint8_t nb[kNetLen];
-    if (!sm::encodeNetBin(n, nb) || !kv.put(kKeyNet, nb, sizeof nb)) return false;
+    if (!sm::encodeNetBin(n, nb) || !kv.put(kKeyNet, nb, sizeof nb)) return sm::ProvisionResult::Store;
     const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln};
-    if (!kv.put(kKeyCfg, cb, sizeof cb) || !kv.put(kKeyBase, priv, 32)) return false;
+    if (!kv.put(kKeyCfg, cb, sizeof cb) || !kv.put(kKeyBase, priv, 32)) return sm::ProvisionResult::Store;
     restart_pending = true;
-    return true;
+    return sm::ProvisionResult::Ok;
   }
 } handlers;
 

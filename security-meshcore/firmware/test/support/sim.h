@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include <unity.h>
+
 #include "base_core.h"
 #include "events.h"
 #include "fakes.h"
@@ -243,7 +245,13 @@ struct World {
         base_kv(new MemKv),
         up(seed * 7919 + 3, now),
         down(seed * 7919 + 4, now) {
+    initBaseStore();
     bootBase();
+  }
+
+  // Хранилище настроенного базового: provisionBase записал пустой qh (BaseCore::initStore).
+  void initBaseStore() {
+    TEST_ASSERT_TRUE(BaseCore::initStore(*base_kv) == BaseCore::InitStore::Ok);
   }
 
   void bootBase() {
@@ -261,6 +269,7 @@ struct World {
   void replaceBaseWithSpare() {
     base.reset();
     base_kv.reset(new MemKv);
+    initBaseStore();
     bootBase();
   }
 

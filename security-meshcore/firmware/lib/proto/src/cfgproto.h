@@ -14,6 +14,10 @@ namespace sm {
 
 constexpr size_t kCfgMaxLine = 2048;   // длиннее — too_long без разбора
 
+// Итог provisionBase: Store — ошибка записи (ответ store), NotEmpty — в хранилище очередь
+// прежней настройки, ничего не записано (ответ not_empty).
+enum class ProvisionResult : uint8_t { Ok, Store, NotEmpty };
+
 // Действия прошивки. Методы, не относящиеся к её виду, не вызываются.
 struct CfgHandlers {
   virtual bool loadObject(ObjectCfg* c, NetCode* n) = 0;   // false — настроек нет (во flash)
@@ -27,7 +31,8 @@ struct CfgHandlers {
   virtual void fillState(JsonObject out) = 0;              // поля ответа на state
   virtual bool eraseAll() = 0;
   virtual bool provisioned() = 0;
-  virtual bool provisionBase(const uint8_t priv[32], const NetCode& n, uint8_t rr, uint8_t line) = 0;
+  virtual ProvisionResult provisionBase(const uint8_t priv[32], const NetCode& n, uint8_t rr,
+                                        uint8_t line) = 0;
   virtual size_t queuedEvents() = 0;   // недоставленные события в очереди прибора (во flash)
   virtual bool dropQueue() = 0;        // удаляет их, нумерация сохраняется; false — ошибка записи
 

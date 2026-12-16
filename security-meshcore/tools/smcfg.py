@@ -260,7 +260,17 @@ def cmd_provision_base(a):
         return _fail("неверный код сети: %s" % e)
     if public_key(priv) != net["base_pub"]:
         return _fail("секретный ключ и код сети относятся к разным сетям")
-    return _run(a.port, {"cmd": "provision", "secret": a.secret, "net": a.net, "rr": a.rr, "line": a.line})
+    return _run(a.port, {"cmd": "provision", "secret": a.secret, "net": a.net, "rr": a.rr, "line": a.line},
+                _explain_provision)
+
+
+def _explain_provision(r):
+    if r.get("err") != "not_empty":
+        return None
+    return ("Во flash базового прибора есть очередь событий от прежней настройки; настройка не "
+            "выполнена, ничего не записано.\n"
+            "Базовый настраивается только на чистой плате: сначала сотрите её "
+            "(esptool erase_flash, затем прошивка) — эта очередь будет потеряна, — и повторите.")
 
 
 def cmd_set_object(a):

@@ -629,7 +629,9 @@ struct SimCfg : CfgHandlers {
   void fillState(JsonObject) override {}
   bool eraseAll() override { return false; }
   bool provisioned() override { return true; }
-  bool provisionBase(const uint8_t*, const NetCode&, uint8_t, uint8_t) override { return false; }
+  ProvisionResult provisionBase(const uint8_t*, const NetCode&, uint8_t, uint8_t) override {
+    return ProvisionResult::Store;
+  }
   size_t queuedEvents() override { return d.core->status().queued; }
   bool dropQueue() override { return d.core->dropQueue(); }
 };
@@ -752,6 +754,7 @@ static void test_reconfigure_network_with_queued_event() {
     std::unique_ptr<MemKv> kv_a(new MemKv);
     kv_a.swap(w.base_kv);
     w.base_kp = kp_b;
+    w.initBaseStore();                          // B настроен на чистой плате
     w.bootBase();
     w.restartDevice(0);
     w.up.loss = 0;
@@ -862,6 +865,7 @@ static void test_base_stalls_on_unreadable_head_then_resumes() {
     World w(seed);
     FlakyQKv* kv = new FlakyQKv;
     w.base_kv.reset(kv);
+    w.initBaseStore();
     w.bootBase();
     SimDevice& d = w.addDevice(cfgFor(1001), seed * 100 + 1);
     CHECK(w.settle(10 * kMin));

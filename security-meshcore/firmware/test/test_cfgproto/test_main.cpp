@@ -27,6 +27,7 @@ struct StubHandlers : CfgHandlers {
   NetCode prov_net;
   uint8_t prov_rr = 0, prov_line = 0;
   bool fail_store = false;
+  bool not_empty = false;            // provisionBase: в хранилище очередь прежней настройки
   size_t queued = 0;                 // события в очереди прибора
   bool fail_drop = false;
   size_t queued_at_save = 99;        // queued в момент последнего saveObject
@@ -70,11 +71,13 @@ struct StubHandlers : CfgHandlers {
   }
   bool eraseAll() override { erases++; have_obj = false; have_key = false; return !fail_store; }
   bool provisioned() override { prov_checks++; return is_prov; }
-  bool provisionBase(const uint8_t priv[32], const NetCode& n, uint8_t rr, uint8_t line) override {
+  ProvisionResult provisionBase(const uint8_t priv[32], const NetCode& n, uint8_t rr,
+                                uint8_t line) override {
     provs++;
-    if (fail_store) return false;
+    if (not_empty) return ProvisionResult::NotEmpty;
+    if (fail_store) return ProvisionResult::Store;
     memcpy(prov_priv, priv, 32); prov_net = n; prov_rr = rr; prov_line = line; is_prov = true;
-    return true;
+    return ProvisionResult::Ok;
   }
   size_t queuedEvents() override { queries++; return queued; }
   bool dropQueue() override {
@@ -416,6 +419,18 @@ void test_provision_checks() {
   TEST_ASSERT_FALSE(h.is_prov);
 }
 
+// Хранилище с очередью прежней настройки: not_empty, в ответе только ok и err.
+void test_provision_not_empty() {
+  StubHandlers h;
+  h.not_empty = true;
+  JsonDocument d = reply(h, provReq(secretStr(), netStr()), true);
+  TEST_ASSERT_FALSE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("not_empty", d["err"].as<const char*>());
+  TEST_ASSERT_EQUAL(2, d.as<JsonObjectConst>().size());
+  TEST_ASSERT_EQUAL(1, h.provs);
+  TEST_ASSERT_FALSE(h.is_prov);
+}
+
 void test_provision_rejected_on_object_fw() {
   StubHandlers h;
   assertErr(h, provReq(secretStr(), netStr()), "unknown_cmd");
@@ -667,6 +682,7 @@ int main() {
   RUN_TEST(test_state_and_erase);
   RUN_TEST(test_provision_only_once);
   RUN_TEST(test_provision_checks);
+  RUN_TEST(test_provision_not_empty);
   RUN_TEST(test_provision_rejected_on_object_fw);
   RUN_TEST(test_secret_never_echoed);
   RUN_TEST(test_small_out_buffer);

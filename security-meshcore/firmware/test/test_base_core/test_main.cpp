@@ -89,7 +89,11 @@ struct Rig {
   std::unique_ptr<BaseCore> core;
   uint32_t now = 1000;
 
-  Rig(size_t tcap = 512, size_t qcap = 1000) : base_kp(makeKeys(key_rng)) { boot(tcap, qcap); }
+  // init_store — хранилище настроенного базового (provisionBase записал пустой qh).
+  Rig(size_t tcap = 512, size_t qcap = 1000, bool init_store = true) : base_kp(makeKeys(key_rng)) {
+    if (init_store) TEST_ASSERT_TRUE(BaseCore::initStore(kv) == BaseCore::InitStore::Ok);
+    boot(tcap, qcap);
+  }
 
   // Новый BaseCore на том же хранилище (перезапуск).
   void boot(size_t tcap = 512, size_t qcap = 1000) {
@@ -638,6 +642,113 @@ static void test_epoch_zero_rejected() {
   TEST_ASSERT_EQUAL(0, r.core->queued());
 }
 
+// --- заголовок очереди qh: нет или негоден — остановка (как нечитаемая голова) ---
+
+// Кадр HS1 нового прибора; true — базовый ответил.
+static bool hs1Answered(Rig& r, uint64_t seed) {
+  Device d(seed, r.base_kp.pub, 777);
+  uint8_t f[kMaxFrame];
+  size_t n = d.s.startHandshake(f);
+  return frameAnswered(r, f, n);
+}
+
+// Хранилище без qh (или с негодным qh): остановлен; больше 60 с ни строки в ЦО, приборам
+// без ответа, самопроверка не ставится, в хранилище ничего не пишется; qh не создаётся.
+static void test_missing_or_invalid_header_stalls() {
+  for (int k = 0; k < 4; k++) {
+    Rig r(512, 1000, false);
+    if (k == 1) r.kv.data["qh"] = std::vector<uint8_t>(7, 0);              // неверная длина
+    if (k == 2) r.kv.data["qh"] = std::vector<uint8_t>(9, 0);
+    if (k == 3) r.kv.data["qh"] = {0, 0, 0, 0, 0xE9, 0x03, 0, 0};          // 0…1001 > ёмкости
+    r.boot();
+    TEST_ASSERT_TRUE(r.core->stalled());
+    std::map<std::string, std::vector<uint8_t>> before = r.kv.data;
+    size_t puts = r.kv.puts;
+    r.run(65000);
+    TEST_ASSERT_TRUE(r.core->stalled());
+    TEST_ASSERT_EQUAL(0, r.host.out.size());
+    TEST_ASSERT_FALSE(hs1Answered(r, 5));
+    r.core->injectForSelftest(kSelfObj0, ev(1, 130, 1));
+    r.run(2000);
+    TEST_ASSERT_EQUAL(puts, r.kv.puts);
+    TEST_ASSERT_TRUE(before == r.kv.data);
+    TEST_ASSERT_EQUAL(0, r.core->queued());
+    TEST_ASSERT_EQUAL(0, r.host.out.size());
+  }
+}
+
+// qh не читается при запуске, в очереди 300 событий (уже подтверждённых приборам): остановлен,
+// самопроверка во время остановки не пишет ничего; чтение восстановилось — все 300 в ЦО по
+// порядку, по разу, и работа продолжается.
+static void test_header_read_fails_at_start_then_recovers() {
+  Rig r;
+  for (uint16_t z = 1; z <= 300; z++) r.core->injectForSelftest(kSelfObj0, ev(z, 130, z));
+  TEST_ASSERT_EQUAL(300, r.core->queued());
+  std::vector<uint8_t> qh = r.kv.data["qh"];
+  r.kv.fail_get = "qh";
+  r.boot();
+  TEST_ASSERT_TRUE(r.core->stalled());
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  std::map<std::string, std::vector<uint8_t>> before = r.kv.data;
+  size_t puts = r.kv.puts;
+  r.run(65000);
+  TEST_ASSERT_TRUE(r.kv.failed_gets >= 60 && r.kv.failed_gets <= 67);   // не чаще раза в секунду
+  r.core->injectForSelftest(kSelfObj0, ev(999, 130, 999));             // отказ: заголовок неизвестен
+  TEST_ASSERT_FALSE(hs1Answered(r, 6));
+  r.run(1000);
+  TEST_ASSERT_EQUAL(0, r.host.out.size());
+  TEST_ASSERT_EQUAL(puts, r.kv.puts);
+  TEST_ASSERT_TRUE(before == r.kv.data);
+  TEST_ASSERT_TRUE(qh == r.kv.data["qh"]);
+
+  r.kv.fail_get.clear();
+  r.run(1100);
+  TEST_ASSERT_FALSE(r.core->stalled());
+  for (int i = 0; i < 600 && r.core->queued() > 0; i++) r.run(1000);
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(300, c.size());
+  for (uint16_t z = 1; z <= 300; z++) TEST_ASSERT_TRUE(c[z - 1] == line(kSelfObj0, ev(z, 130, z)));
+  TEST_ASSERT_TRUE(heartbeats(r.host) >= 1);
+  TEST_ASSERT_TRUE(hs1Answered(r, 7));                                  // приборы снова слышны
+}
+
+// initStore: на чистом хранилище пишет пустой qh, базовый стартует без остановки; читаемый qh
+// любой длины — NotEmpty, хранилище не меняется ни на байт; после стирания — снова Ok.
+static void test_init_store() {
+  SelKv kv;
+  TEST_ASSERT_TRUE(BaseCore::initStore(kv) == BaseCore::InitStore::Ok);
+  TEST_ASSERT_EQUAL(1, kv.puts);
+  TEST_ASSERT_TRUE(kv.data["qh"] == std::vector<uint8_t>(8, 0));
+
+  Rig r;                                   // Rig вызывает initStore
+  TEST_ASSERT_FALSE(r.core->stalled());
+  r.run(31000);
+  TEST_ASSERT_TRUE(heartbeats(r.host) >= 1);
+  TEST_ASSERT_TRUE(hs1Answered(r, 8));
+  r.core->injectForSelftest(kSelfObj0, ev(1, 130, 1));
+
+  for (int k = 0; k < 4; k++) {
+    if (k == 1) r.kv.data["qh"] = {1, 2, 3};
+    if (k == 2) r.kv.data["qh"] = std::vector<uint8_t>(40, 0xAB);
+    if (k == 3) r.kv.data["qh"] = {0, 0, 0, 0, 0xE9, 0x03, 0, 0};
+    std::map<std::string, std::vector<uint8_t>> before = r.kv.data;
+    size_t puts = r.kv.puts;
+    TEST_ASSERT_TRUE(BaseCore::initStore(r.kv) == BaseCore::InitStore::NotEmpty);
+    TEST_ASSERT_EQUAL(puts, r.kv.puts);
+    TEST_ASSERT_TRUE(before == r.kv.data);
+  }
+
+  r.kv.data.clear();                       // стирание (erase_flash)
+  TEST_ASSERT_TRUE(BaseCore::initStore(r.kv) == BaseCore::InitStore::Ok);
+  r.boot();
+  TEST_ASSERT_FALSE(r.core->stalled());
+
+  SelKv bad;
+  bad.fail_puts = true;
+  TEST_ASSERT_TRUE(BaseCore::initStore(bad) == BaseCore::InitStore::Failed);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_report_goes_to_host_once);
@@ -658,6 +769,9 @@ int main(int, char**) {
   RUN_TEST(test_unreadable_head_stalls_then_resumes_in_order);
   RUN_TEST(test_wrong_length_head_stalls);
   RUN_TEST(test_stall_survives_restart);
+  RUN_TEST(test_missing_or_invalid_header_stalls);
+  RUN_TEST(test_header_read_fails_at_start_then_recovers);
+  RUN_TEST(test_init_store);
   RUN_TEST(test_epoch_change_resets_count);
   RUN_TEST(test_epoch_persisted_across_base_restart);
   RUN_TEST(test_epoch_zero_rejected);

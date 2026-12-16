@@ -239,7 +239,9 @@ class Handlers final : public sm::CfgHandlers {
     return loadSettings(&c, &n);
   }
 
-  bool provisionBase(const uint8_t*, const sm::NetCode&, uint8_t, uint8_t) override { return false; }
+  sm::ProvisionResult provisionBase(const uint8_t*, const sm::NetCode&, uint8_t, uint8_t) override {
+    return sm::ProvisionResult::Store;
+  }
 
   // Очередь — у работающего ObjectCore; без него (прибор не настроен) — временная
   // EventQueue над тем же хранилищем.
