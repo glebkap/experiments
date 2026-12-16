@@ -1,9 +1,10 @@
-// HostGate: строка в FIFO USB целиком и только при свободном FIFO; байты, принятые до того,
-// как ждавшая строка попала на линию, не выдаются.
+// HostGate: строка в FIFO USB целиком и только при свободном FIFO; ответ хоста относится только
+// к строке, которую он уже забрал; две разные строки не ждут ответа одновременно.
 #include <unity.h>
 
 #include <deque>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "host_gate.h"
@@ -17,28 +18,53 @@ void tearDown() {}
 namespace {
 
 constexpr int ACK = 0x06;
+constexpr int NAK = 0x15;
+constexpr uint32_t kWait = HostGate::kAnswerWaitMs;
 
-// FIFO конечной точки: после put занят, пока хост не заберёт пакет (take).
+// FIFO конечной точки: после put занят, пока хост не заберёт пакет (take). Логические часы
+// clock упорядочивают send (в Harness), забор строки хостом и приход каждого байта.
 struct FakeFifo : HostFifo {
+  struct Take {
+    std::string line;
+    unsigned seq;
+  };
+  struct Rx {
+    int c;
+    unsigned seq;   // момент прихода
+    int owner;      // индекс в takes забора, на который это ответ; −1 — не указан
+  };
+
   bool is_free = true;
   bool put_ok = true;
+  std::string cur;                              // строка в FIFO, ещё не забранная хостом
   std::vector<std::string> puts;
-  std::deque<int> in;
+  std::vector<Take> takes;
+  std::deque<Rx> in;
+  unsigned clock = 0;
+  unsigned last_rx_seq = 0;
+  int last_rx_owner = -1;
 
   bool free() override { return is_free; }
   bool put(const uint8_t* p, size_t n) override {
     if (!put_ok || !is_free) return false;
-    puts.push_back(std::string((const char*)p, n));
+    cur.assign((const char*)p, n);
+    puts.push_back(cur);
     is_free = false;
     return true;
   }
   int rx() override {
     if (in.empty()) return -1;
-    int c = in.front();
+    Rx x = in.front();
     in.pop_front();
-    return c;
+    last_rx_seq = x.seq;
+    last_rx_owner = x.owner;
+    return x.c;
   }
-  void take() { is_free = true; }
+  void take() {
+    if (!is_free) takes.push_back(Take{cur, ++clock});
+    is_free = true;
+  }
+  void answer(int c, int owner = -1) { in.push_back(Rx{c, ++clock, owner}); }
 };
 
 const uint8_t* u(const std::string& s) { return (const uint8_t*)s.data(); }
@@ -65,7 +91,8 @@ std::string cid(uint16_t zone) {
 
 }  // namespace
 
-// (a)
+// --- правила без SurgardLink ---
+
 void test_free_fifo_puts_at_once() {
   FakeFifo f;
   HostGate g(f);
@@ -74,50 +101,39 @@ void test_free_fifo_puts_at_once() {
   TEST_ASSERT_EQUAL_STRING(A.c_str(), f.puts[0].c_str());
 }
 
-// (b)
 void test_busy_fifo_holds_then_puts_once() {
   FakeFifo f;
   f.is_free = false;
   HostGate g(f);
   TEST_ASSERT_EQUAL(A.size(), g.write(u(A), A.size()));
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(0, f.puts.size());
   f.take();
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
   TEST_ASSERT_EQUAL_STRING(A.c_str(), f.puts[0].c_str());
   f.take();
-  g.pump();
-  g.pump();
+  g.pump(0);
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
 }
 
-// (c)
 void test_bytes_before_held_line_put_are_dropped() {
   FakeFifo f;
   f.is_free = false;
   HostGate g(f);
   g.write(u(A), A.size());
-  f.in.push_back(ACK);
+  f.answer(ACK);
   TEST_ASSERT_EQUAL(-1, g.read());   // строка ещё не на линии
   f.take();
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
-  TEST_ASSERT_EQUAL(-1, g.read());   // 0x06 отброшен при укладке строки
-  f.in.push_back(ACK);
-  TEST_ASSERT_EQUAL(ACK, g.read());  // после укладки — выдаётся
+  TEST_ASSERT_EQUAL(-1, g.read());
+  f.take();                          // хост забрал A
+  f.answer(ACK);
+  TEST_ASSERT_EQUAL(ACK, g.read());  // ответ после забора — выдаётся
 }
 
-void test_direct_put_discards_nothing() {
-  FakeFifo f;
-  HostGate g(f);
-  f.in.push_back(ACK);
-  g.write(u(A), A.size());
-  TEST_ASSERT_EQUAL(1, f.puts.size());
-  TEST_ASSERT_EQUAL(ACK, g.read());
-}
-
-// (d)
 void test_newer_line_replaces_held() {
   FakeFifo f;
   f.is_free = false;
@@ -125,61 +141,60 @@ void test_newer_line_replaces_held() {
   g.write(u(A), A.size());
   g.write(u(B), B.size());
   f.take();
-  g.pump();
+  g.pump(0);
   f.take();
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
   TEST_ASSERT_EQUAL_STRING(B.c_str(), f.puts[0].c_str());
 }
 
-// (e)
+// R5: повтор последней строки, пока ответа нет.
 void test_identical_retry_not_put_twice_until_taken() {
   FakeFifo f;
   HostGate g(f);
   g.write(u(A), A.size());                                // в FIFO, хост не забрал
   TEST_ASSERT_EQUAL(A.size(), g.write(u(A), A.size()));   // повтор принят и отброшен
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
   f.take();
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
-  g.write(u(A), A.size());                                // хост забрал — повтор кладётся
+  g.write(u(A), A.size());                                // хост забрал — повтор кладётся сразу
   TEST_ASSERT_EQUAL(2, f.puts.size());
 }
 
+// Повтор последней строки, пока ждёт другая: поведение прежнее (ждущая снимается).
 void test_identical_to_last_put_clears_held() {
   FakeFifo f;
   HostGate g(f);
   g.write(u(A), A.size());   // в FIFO
   g.write(u(B), B.size());   // ждёт
   g.write(u(A), A.size());   // снова A, копия A ещё в FIFO: B снимается, A не дублируется
-  f.in.push_back(ACK);
-  TEST_ASSERT_EQUAL(ACK, g.read());   // ничего не ждёт: ответ относится к A, которая на линии
   f.take();
-  g.pump();
+  f.answer(ACK);
+  TEST_ASSERT_EQUAL(ACK, g.read());   // ничего не ждёт: ответ относится к A, которая на линии
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
   TEST_ASSERT_EQUAL_STRING(A.c_str(), f.puts[0].c_str());
 }
 
-// (f)
 void test_put_failure_keeps_line_held() {
   FakeFifo f;
   f.put_ok = false;
   HostGate g(f);
   TEST_ASSERT_EQUAL(A.size(), g.write(u(A), A.size()));
   TEST_ASSERT_EQUAL(0, f.puts.size());
-  f.in.push_back(ACK);
+  f.answer(ACK);
   TEST_ASSERT_EQUAL(-1, g.read());
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(0, f.puts.size());
   f.put_ok = true;
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(1, f.puts.size());
   TEST_ASSERT_EQUAL_STRING(A.c_str(), f.puts[0].c_str());
   TEST_ASSERT_EQUAL(-1, g.read());
 }
 
-// (g)
 void test_bad_lengths_rejected() {
   FakeFifo f;
   f.is_free = false;
@@ -188,43 +203,123 @@ void test_bad_lengths_rejected() {
   TEST_ASSERT_EQUAL(0, g.write(u(A), 0));
   TEST_ASSERT_EQUAL(0, g.write(big, sizeof big));
   TEST_ASSERT_EQUAL(0, g.write(nullptr, 5));
-  f.in.push_back(ACK);
-  TEST_ASSERT_EQUAL(ACK, g.read());   // ничего не ждёт
+  f.answer(ACK);
+  TEST_ASSERT_EQUAL(ACK, g.read());   // ничего не ждёт и ничего не положено
   f.take();
-  g.pump();
+  g.pump(0);
   TEST_ASSERT_EQUAL(0, f.puts.size());
   TEST_ASSERT_EQUAL(HostGate::kMaxLine, g.write(big, HostGate::kMaxLine));
   TEST_ASSERT_EQUAL(1, f.puts.size());
 }
 
-// (h) SurgardLink поверх HostGate. Свойство: tick сообщает «подтверждено», только если строка
-// ожидающего события была положена в FIFO хотя бы раз после send.
+// (g) байт, принятый, пока последняя положенная строка не забрана, вызывающему не выдаётся.
+void test_byte_before_take_never_passed() {
+  FakeFifo f;
+  HostGate g(f);
+  f.answer(ACK);               // пришёл раньше, чем строка положена
+  g.write(u(A), A.size());     // положена сразу, хост не забрал
+  TEST_ASSERT_EQUAL(1, f.puts.size());
+  TEST_ASSERT_EQUAL(-1, g.read());
+  f.answer(ACK);
+  g.pump(0);
+  TEST_ASSERT_EQUAL(-1, g.read());
+  TEST_ASSERT_TRUE(f.in.empty());   // поглощены шлюзом
+  f.take();
+  f.answer(ACK);
+  TEST_ASSERT_EQUAL(ACK, g.read());
+}
+
+// R4: другая строка ждёт, пока на прежнюю не пришёл ответ (или kAnswerWaitMs после забора).
+void test_different_line_waits_for_answer_or_timeout() {
+  FakeFifo f;
+  HostGate g(f);
+  g.pump(1000);
+  g.write(u(A), A.size());
+  f.take();
+  g.write(u(B), B.size());     // A без ответа — B ждёт
+  g.pump(1000);
+  TEST_ASSERT_EQUAL(1, f.puts.size());
+  g.pump(1000 + kWait - 1);
+  TEST_ASSERT_EQUAL(1, f.puts.size());
+  g.pump(1000 + kWait);        // ответа на A не будет
+  TEST_ASSERT_EQUAL(2, f.puts.size());
+  TEST_ASSERT_EQUAL_STRING(B.c_str(), f.puts[1].c_str());
+}
+
+// Ожидание ответа отсчитывается с забора строки, а не с укладки: порт закрыт — строка ждёт.
+void test_answer_wait_starts_at_take() {
+  FakeFifo f;
+  HostGate g(f);
+  g.pump(0);
+  g.write(u(A), A.size());     // хост не забирает
+  g.write(u(B), B.size());
+  for (uint32_t t = 0; t <= 60000; t += 500) g.pump(t);
+  TEST_ASSERT_EQUAL(1, f.puts.size());
+  f.take();
+  g.pump(60000);
+  g.pump(60000 + kWait - 1);
+  TEST_ASSERT_EQUAL(1, f.puts.size());
+  g.pump(60000 + kWait);
+  TEST_ASSERT_EQUAL(2, f.puts.size());
+}
+
+// --- SurgardLink поверх HostGate ---
+// Свойство (проверяется на каждом «подтверждено»): строка с содержимым события забрана хостом
+// после send, а подтверждающий байт пришёл после этого забора.
 namespace {
+
+struct Tap : ByteStream {
+  HostGate& g;
+  FakeFifo& f;
+  bool acked = false;        // в текущем tick SurgardLink получил 0x06
+  unsigned ack_seq = 0;      // момент прихода первого такого 0x06
+  int ack_owner = -1;        // и забор, на который он ответ (если хост его указал)
+  size_t passed = 0;         // всего байтов выдано SurgardLink
+
+  Tap(HostGate& gate, FakeFifo& fifo) : g(gate), f(fifo) {}
+  size_t write(const uint8_t* p, size_t n) override { return g.write(p, n); }
+  int read() override {
+    int c = g.read();
+    if (c >= 0) passed++;
+    if (c == ACK && !acked) {
+      acked = true;
+      ack_seq = f.last_rx_seq;
+      ack_owner = f.last_rx_owner;
+    }
+    return c;
+  }
+};
 
 struct Harness {
   FakeFifo f;
   HostGate g{f};
-  SurgardLink link{g, 1, 1};
-  std::string pending;      // строка ожидающего события
-  size_t mark = 0;          // f.puts.size() в момент send
+  Tap tap{g, f};
+  SurgardLink link{tap, 1, 1};
+  std::string pending;
+  unsigned sent_seq = 0;
   int confirmed = 0;
 
   void send(uint16_t zone) {
-    mark = f.puts.size();   // до send: строка может уйти прямо внутри send
     pending = cid(zone);
+    sent_seq = ++f.clock;
     link.send(123, ev(zone));
   }
-  bool putSinceSend() const {
-    for (size_t i = mark; i < f.puts.size(); i++)
-      if (f.puts[i] == pending) return true;
+  bool takenBefore(unsigned upto) const {
+    for (const FakeFifo::Take& t : f.takes)
+      if (t.line == pending && t.seq > sent_seq && t.seq < upto) return true;
     return false;
   }
   bool tick(uint32_t t) {
-    g.pump();
+    g.pump(t);
+    tap.acked = false;
     bool c = link.tick(t);
-    g.pump();
+    g.pump(t);
     if (c) {
-      TEST_ASSERT_TRUE_MESSAGE(putSinceSend(), "confirmed an event whose line was never put after send");
+      TEST_ASSERT_TRUE_MESSAGE(tap.acked && takenBefore(tap.ack_seq),
+                               "confirmed by a byte not received after the event's line was taken");
+      // Если хост указал, на какой забор ответ, — это забор строки с содержимым события.
+      TEST_ASSERT_TRUE_MESSAGE(tap.ack_owner < 0 || f.takes[(size_t)tap.ack_owner].line == pending,
+                               "confirmed by an answer owed to a line of other content");
       confirmed++;
     }
     return c;
@@ -234,84 +329,305 @@ struct Harness {
     for (const std::string& p : f.puts) n += p == s;
     return n;
   }
+  size_t taken(const std::string& s) const {
+    size_t n = 0;
+    for (const FakeFifo::Take& t : f.takes) n += t.line == s;
+    return n;
+  }
+  // Контроль связи положен, забран и подтверждён; линия свободна.
+  void settle(uint32_t t) {
+    tick(t);
+    f.take();
+    f.answer(ACK);
+    tick(t);
+    TEST_ASSERT_TRUE(link.idle());
+  }
 };
 
 }  // namespace
 
-// Поздний 0x06 на контроль связи, пока строка события только ждёт.
-void test_link_stale_ack_while_held_not_taken() {
+// (a) Порядок рецензента: контроль связи в FIFO не забран, событие ждёт; хост забирает контроль
+// связи; событие кладётся только после ответа на него, и этот ответ SurgardLink не получает.
+void test_link_held_event_waits_for_heartbeat_answer() {
   Harness h;
-  h.tick(0);                     // контроль связи в FIFO; хост порт закрыл
+  h.tick(0);                                   // контроль связи в FIFO; порт ЦО закрыт
   TEST_ASSERT_EQUAL(1, h.f.puts.size());
-  h.tick(2000);                  // окно ответа на контроль связи прошло
+  h.tick(2000);                                // окно ответа на контроль связи прошло
   TEST_ASSERT_TRUE(h.link.idle());
-  h.send(1);                     // FIFO занят — строка ждёт
-  TEST_ASSERT_FALSE(h.tick(2000));
-  TEST_ASSERT_FALSE(h.tick(4000));   // повтор той же строки — ждёт
-  h.f.in.push_back(ACK);         // устаревший ответ на контроль связи
-  TEST_ASSERT_FALSE(h.tick(4500));
-  h.f.take();                    // хост открыл порт и забрал контроль связи
-  h.f.in.push_back(ACK);         // и ответил на него
-  TEST_ASSERT_FALSE(h.tick(4600));   // строка события уложена, старые 0x06 отброшены
-  TEST_ASSERT_EQUAL(1, h.count(cid(1)));
+  h.send(1);
+  for (uint32_t t = 2000; t <= 40000; t += 500) TEST_ASSERT_FALSE(h.tick(t));
+  TEST_ASSERT_EQUAL(0, h.count(cid(1)));
+  h.f.take();                                  // ЦО открыл порт и забрал контроль связи
+  TEST_ASSERT_FALSE(h.tick(40100));
+  TEST_ASSERT_EQUAL(0, h.count(cid(1)));       // событие ждёт ответа на контроль связи
+  size_t passed = h.tap.passed;
+  h.f.answer(ACK);                             // ответ на контроль связи
+  TEST_ASSERT_FALSE(h.tick(40200));
+  TEST_ASSERT_EQUAL(passed, h.tap.passed);     // SurgardLink его не получил
+  TEST_ASSERT_EQUAL(1, h.count(cid(1)));       // и событие положено
+  h.f.answer(ACK);                             // лишний байт до забора строки события
+  TEST_ASSERT_FALSE(h.tick(40300));
   h.f.take();
-  h.f.in.push_back(ACK);         // ответ на событие 1
-  TEST_ASSERT_TRUE(h.tick(4700));
-  h.send(2);                     // следующее событие уходит сразу
-  TEST_ASSERT_EQUAL(1, h.count(cid(2)));
+  h.f.answer(ACK);                             // ответ на событие
+  TEST_ASSERT_TRUE(h.tick(40400));
   TEST_ASSERT_EQUAL(1, h.confirmed);
 }
 
-// Порт закрыт с ожидающим событием, повторы; после открытия два 0x06 на одну строку.
-void test_link_duplicate_acks_after_reopen() {
+// (b) То же, ответа на контроль связи нет: событие кладётся через kAnswerWaitMs после забора,
+// подтверждается своим ответом, дальше строки идут без ожиданий.
+void test_link_unanswered_heartbeat_releases_after_wait() {
   Harness h;
   h.tick(0);
-  h.f.take();
-  h.f.in.push_back(ACK);
-  h.tick(10);                    // контроль связи подтверждён
-  TEST_ASSERT_TRUE(h.link.idle());
-  h.send(1);                     // сразу в FIFO; хост порт закрыл
+  h.tick(2000);
+  h.send(1);
+  for (uint32_t t = 2000; t <= 40000; t += 500) h.tick(t);
+  h.f.take();                                  // забран при t = 40100, ответа не будет
+  uint32_t t = 40100;
+  for (; t < 40100 + kWait; t += 100) {
+    TEST_ASSERT_FALSE(h.tick(t));
+    TEST_ASSERT_EQUAL(0, h.count(cid(1)));
+  }
+  h.tick(t);
   TEST_ASSERT_EQUAL(1, h.count(cid(1)));
-  for (uint32_t t = 10; t <= 10000; t += 500) TEST_ASSERT_FALSE(h.tick(t));
-  TEST_ASSERT_EQUAL(1, h.count(cid(1)));   // повторы не копятся
-  h.f.take();                    // хост открыл порт, забрал строку
-  h.f.in.push_back(ACK);
-  h.f.in.push_back(ACK);         // лишний 0x06 на ту же строку
-  TEST_ASSERT_TRUE(h.tick(10100));
-  h.send(2);
-  h.f.in.push_back(ACK);         // ещё один лишний
-  h.tick(10150);
   h.f.take();
-  h.f.in.push_back(ACK);
-  h.tick(10200);
-  h.send(3);
-  h.tick(10250);
-  // Каждое подтверждённое событие ушло на линию (проверено в tick); строки 2 и 3 положены.
-  TEST_ASSERT_TRUE(h.count(cid(2)) >= 1);
-  TEST_ASSERT_TRUE(h.count(cid(3)) >= 1);
+  h.f.answer(ACK);
+  TEST_ASSERT_TRUE(h.tick(t));
+  TEST_ASSERT_EQUAL(3, h.f.puts.size());       // в том же tick ушёл очередной контроль связи
+  h.f.take();
+  h.f.answer(ACK);
+  h.tick(t);
+  TEST_ASSERT_TRUE(h.link.idle());
+  for (uint16_t z = 2; z <= 6; z++) {          // часы стоят: ни одного ожидания
+    h.send(z);
+    TEST_ASSERT_EQUAL(1, h.count(cid(z)));
+    h.f.take();
+    h.f.answer(ACK);
+    TEST_ASSERT_TRUE(h.tick(t));
+  }
+  TEST_ASSERT_EQUAL(6, h.confirmed);
 }
 
-// Лишний 0x06 приходит, когда строка следующего события ещё ждёт (FIFO занят).
-void test_link_extra_ack_while_next_line_held() {
+// (c) Две копии строки события забраны, на каждую ответ: первый подтверждает событие, второй
+// не подтверждает следующее; строка следующего кладётся после второго ответа.
+void test_link_second_answer_to_copy_not_taken_for_next() {
   Harness h;
-  h.tick(0);
+  h.settle(0);
+  h.send(1);
+  h.tick(10);                                  // таймер ответа стартует
   h.f.take();
-  h.f.in.push_back(ACK);
-  h.tick(10);
-  h.send(1);                     // в FIFO
-  h.f.in.push_back(ACK);         // ответ на событие 1 (хост ещё не освободил FIFO)
-  TEST_ASSERT_TRUE(h.tick(20));
-  h.send(2);                     // FIFO занят — ждёт
-  h.f.in.push_back(ACK);         // второй 0x06 на событие 1
-  TEST_ASSERT_FALSE(h.tick(30));
-  TEST_ASSERT_FALSE(h.tick(40));
+  TEST_ASSERT_FALSE(h.tick(2010));             // нет ответа 2 с — повтор, вторая копия
+  TEST_ASSERT_EQUAL(2, h.count(cid(1)));
   h.f.take();
-  TEST_ASSERT_FALSE(h.tick(50));   // строка 2 уложена, лишний 0x06 отброшен
+  h.f.answer(ACK);                             // ответ на первую копию
+  TEST_ASSERT_TRUE(h.tick(2020));
+  h.send(2);
+  TEST_ASSERT_EQUAL(0, h.count(cid(2)));       // ждёт ответа на вторую копию
+  TEST_ASSERT_FALSE(h.tick(2030));
+  TEST_ASSERT_EQUAL(0, h.count(cid(2)));
+  h.f.answer(ACK);                             // ответ на вторую копию
+  TEST_ASSERT_FALSE(h.tick(2040));             // не подтверждает событие 2
   TEST_ASSERT_EQUAL(1, h.count(cid(2)));
   h.f.take();
-  h.f.in.push_back(ACK);
-  TEST_ASSERT_TRUE(h.tick(60));
+  h.f.answer(ACK);
+  TEST_ASSERT_TRUE(h.tick(2050));
   TEST_ASSERT_EQUAL(2, h.confirmed);
+}
+
+// (c') То же, второй ответ потерян: строка следующего кладётся через kAnswerWaitMs.
+void test_link_lost_answer_to_copy_releases_after_wait() {
+  Harness h;
+  h.settle(0);
+  h.send(1);
+  h.tick(10);
+  h.f.take();
+  h.tick(2010);                                // вторая копия
+  h.f.take();                                  // забрана при t = 2020
+  h.f.answer(ACK);
+  TEST_ASSERT_TRUE(h.tick(2020));
+  h.send(2);
+  TEST_ASSERT_FALSE(h.tick(2020 + kWait - 1));
+  TEST_ASSERT_EQUAL(0, h.count(cid(2)));
+  TEST_ASSERT_FALSE(h.tick(2020 + kWait));
+  TEST_ASSERT_EQUAL(1, h.count(cid(2)));
+  h.f.take();
+  h.f.answer(ACK);
+  TEST_ASSERT_TRUE(h.tick(2020 + kWait + 10));
+  TEST_ASSERT_EQUAL(2, h.confirmed);
+}
+
+// (d) Два разных события с побайтно одинаковыми строками: хост забрал не меньше строк этого
+// содержимого, чем подтверждено событий.
+void test_link_identical_lines_of_two_events() {
+  const std::string L = cid(5);
+  {
+    Harness h;                                 // без повторов
+    h.settle(0);
+    h.send(5);
+    h.f.take();
+    h.f.answer(ACK);
+    TEST_ASSERT_TRUE(h.tick(10));
+    h.send(5);
+    TEST_ASSERT_EQUAL(2, h.count(L));
+    TEST_ASSERT_FALSE(h.tick(20));
+    h.f.take();
+    h.f.answer(ACK);
+    TEST_ASSERT_TRUE(h.tick(30));
+    TEST_ASSERT_TRUE(h.taken(L) >= (size_t)h.confirmed);
+  }
+  {
+    Harness h;                                 // у первого события две копии
+    h.settle(0);
+    h.send(5);
+    h.tick(10);
+    h.f.take();
+    h.tick(2010);                              // вторая копия
+    h.f.take();
+    h.f.answer(ACK);                           // ответ на первую копию
+    TEST_ASSERT_TRUE(h.tick(2020));
+    h.send(5);                                 // второе событие: та же строка, третья копия
+    h.f.answer(ACK);                           // ответ на вторую копию, третья не забрана
+    TEST_ASSERT_FALSE(h.tick(2030));
+    h.f.take();
+    h.f.answer(ACK);
+    TEST_ASSERT_TRUE(h.tick(2040));
+    TEST_ASSERT_EQUAL(2, h.confirmed);
+    TEST_ASSERT_TRUE(h.taken(L) >= (size_t)h.confirmed);
+  }
+}
+
+// (e) 0x15 — тоже ответ: строка сразу повторяется, следующий 0x06 подтверждает её.
+void test_link_nak_resends_at_once() {
+  Harness h;
+  h.settle(0);
+  h.send(1);
+  h.f.take();
+  h.f.answer(NAK);
+  TEST_ASSERT_FALSE(h.tick(10));
+  TEST_ASSERT_EQUAL(2, h.count(cid(1)));
+  h.f.take();
+  h.f.answer(ACK);
+  TEST_ASSERT_TRUE(h.tick(10));
+  h.send(2);
+  TEST_ASSERT_EQUAL(1, h.count(cid(2)));       // ответ на 0x15 не оставил долга
+}
+
+// (f) Установившийся режим: 200 строк, каждая забрана и подтверждена; часы стоят — каждая
+// следующая строка кладётся в том же проходе, где прочитан ответ на прежнюю.
+void test_link_steady_state_no_waits() {
+  Harness h;
+  h.settle(0);
+  for (uint16_t z = 1; z <= 200; z++) {
+    size_t before = h.f.puts.size();
+    h.send(z);
+    TEST_ASSERT_EQUAL(before + 1, h.f.puts.size());
+    TEST_ASSERT_TRUE(h.f.puts.back() == cid(z));
+    h.f.take();
+    h.f.answer(ACK);
+    TEST_ASSERT_TRUE(h.tick(0));
+  }
+  TEST_ASSERT_EQUAL(200, h.confirmed);
+  TEST_ASSERT_EQUAL(201, h.f.puts.size());     // 200 событий и один контроль связи
+}
+
+// Повтор строки, пока FIFO занят её копией, не копится (порт закрыт, ответы приходят парами).
+void test_link_duplicate_acks_after_reopen() {
+  Harness h;
+  h.settle(0);
+  h.send(1);
+  TEST_ASSERT_EQUAL(1, h.count(cid(1)));
+  for (uint32_t t = 10; t <= 10000; t += 500) TEST_ASSERT_FALSE(h.tick(t));
+  TEST_ASSERT_EQUAL(1, h.count(cid(1)));
+  h.f.take();
+  h.f.answer(ACK);
+  h.f.answer(ACK);                             // лишний 0x06 на ту же строку
+  TEST_ASSERT_TRUE(h.tick(10100));
+  h.send(2);
+  h.f.take();
+  h.f.answer(ACK);
+  TEST_ASSERT_TRUE(h.tick(10200));
+  TEST_ASSERT_EQUAL(2, h.confirmed);
+}
+
+// (h) Свойство на случайных расписаниях (фиксированные семена): забор строк хостом, ответы
+// (0x06/0x15) не позже 2,9 с после забора, потерянные ответы, повторные копии, закрытие порта
+// до 70 с. Хост помечает каждый ответ забором, на который он отвечает; лишних и поздних ответов
+// нет, поэтому подтверждение ответом на строку другого содержимого — нарушение (сильнее
+// свойства из Harness::tick). Затем спокойная фаза: хост забирает и отвечает — все события
+// должны дойти.
+namespace {
+
+struct Lcg {
+  uint32_t s;
+  uint32_t below(uint32_t n) {
+    s = s * 1664525u + 1013904223u;
+    return (s >> 8) % n;
+  }
+};
+
+struct Due {
+  uint32_t at;
+  int c;
+  int owner;
+};
+
+void runSchedule(uint32_t seed) {
+  constexpr int kEvents = 60;
+  Harness h;
+  Lcg r{seed};
+  std::deque<Due> due;
+  bool open = true;
+  uint32_t reopen_at = 0;
+  uint32_t t = 0;
+  int sent = 0;
+  uint16_t zone = 0;
+
+  auto host = [&](bool calm) {
+    if (!open && (calm || (int32_t)(t - reopen_at) >= 0)) open = true;
+    if (!calm && open && r.below(1000) < 4) {
+      open = false;
+      reopen_at = t + r.below(70000);
+      due.clear();                             // ответы закрытого порта не придут
+    }
+    if (!open) return;
+    if (!h.f.is_free && (calm || r.below(100) < 70)) {
+      h.f.take();
+      uint32_t k = calm ? 99 : r.below(100);
+      if (k >= 12) {                           // иначе ответ потерян
+        // Короткий ответ или поздний, около срока повтора SurgardLink (2 с): тогда копий две.
+        uint32_t delay = r.below(2) ? r.below(300) : 1500 + r.below(900);
+        uint32_t at = calm ? t : t + delay;
+        if (!due.empty() && (int32_t)(due.back().at - at) > 0) at = due.back().at;   // ЦО отвечает по порядку
+        due.push_back(Due{at, k < 22 ? NAK : ACK, (int)h.f.takes.size() - 1});
+      }
+    }
+    while (!due.empty() && (int32_t)(t - due.front().at) >= 0) {
+      h.f.answer(due.front().c, due.front().owner);
+      due.pop_front();
+    }
+  };
+
+  auto step = [&](bool calm, uint32_t dt) {
+    t += dt;
+    host(calm);
+    h.tick(t);
+    host(calm);
+    if (h.link.idle() && sent < kEvents) {
+      if (zone == 0 || r.below(100) >= 10) zone = (uint16_t)(zone % 999 + 1);   // иногда та же строка
+      h.send(zone);
+      sent++;
+    }
+  };
+
+  for (int i = 0; i < 3000 && h.confirmed < kEvents; i++) step(false, 50 + r.below(450));
+  TEST_ASSERT_TRUE_MESSAGE(h.confirmed > 0, "no progress in the random phase");
+  for (int i = 0; i < 20000 && h.confirmed < kEvents; i++) step(true, 100);
+  TEST_ASSERT_EQUAL_MESSAGE(kEvents, h.confirmed, "an event waits while the host takes and answers");
+}
+
+}  // namespace
+
+void test_link_property_random_schedules() {
+  for (uint32_t seed = 1; seed <= 100; seed++) runSchedule(seed);
 }
 
 int main() {
@@ -319,14 +635,22 @@ int main() {
   RUN_TEST(test_free_fifo_puts_at_once);
   RUN_TEST(test_busy_fifo_holds_then_puts_once);
   RUN_TEST(test_bytes_before_held_line_put_are_dropped);
-  RUN_TEST(test_direct_put_discards_nothing);
   RUN_TEST(test_newer_line_replaces_held);
   RUN_TEST(test_identical_retry_not_put_twice_until_taken);
   RUN_TEST(test_identical_to_last_put_clears_held);
   RUN_TEST(test_put_failure_keeps_line_held);
   RUN_TEST(test_bad_lengths_rejected);
-  RUN_TEST(test_link_stale_ack_while_held_not_taken);
+  RUN_TEST(test_byte_before_take_never_passed);
+  RUN_TEST(test_different_line_waits_for_answer_or_timeout);
+  RUN_TEST(test_answer_wait_starts_at_take);
+  RUN_TEST(test_link_held_event_waits_for_heartbeat_answer);
+  RUN_TEST(test_link_unanswered_heartbeat_releases_after_wait);
+  RUN_TEST(test_link_second_answer_to_copy_not_taken_for_next);
+  RUN_TEST(test_link_lost_answer_to_copy_releases_after_wait);
+  RUN_TEST(test_link_identical_lines_of_two_events);
+  RUN_TEST(test_link_nak_resends_at_once);
+  RUN_TEST(test_link_steady_state_no_waits);
   RUN_TEST(test_link_duplicate_acks_after_reopen);
-  RUN_TEST(test_link_extra_ack_while_next_line_held);
+  RUN_TEST(test_link_property_random_schedules);
   return UNITY_END();
 }

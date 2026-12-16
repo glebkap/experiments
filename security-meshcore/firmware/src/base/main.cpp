@@ -250,5 +250,5 @@ void loop() {
 #if SM_SELFTEST
   selftest(now);
 #endif
-  host.pump();
+  host.pump(now);
 }
