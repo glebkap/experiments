@@ -57,6 +57,7 @@ class Inputs {
     bool r_alarm, r_open, r_short;  // поднятые состояния
     bool have_prev;       // есть время предыдущей поднятой тревоги
     uint32_t prev_ms;
+    bool deferred;        // тревога подавлена min_interval и ждёт его истечения
     bool key_known;       // ArmKey получил первое значение взят/снят
   };
 

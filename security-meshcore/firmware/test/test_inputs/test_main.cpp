@@ -51,6 +51,11 @@ static void settle(Inputs& in, uint8_t idx, uint16_t mv, uint32_t t) {
   in.sample(idx, mv, t + 300);
 }
 
+// Значение держится на отрезке [from, to) с отсчётами каждые 100 мс (через ноль — тоже).
+static void hold(Inputs& in, uint8_t idx, uint16_t mv, uint32_t from, uint32_t to) {
+  for (uint32_t t = from; t != to; t += 100) in.sample(idx, mv, t);
+}
+
 void test_classify_table() {
   TEST_ASSERT_EQUAL(Loop::Normal, classify(Contact::NO, 1650));
   TEST_ASSERT_EQUAL(Loop::Alarm, classify(Contact::NO, 1649));
@@ -122,6 +127,8 @@ void test_restore_suppressed_when_disabled() {
   f.rec.expect(0, QUAL_EVENT, 120, 2, 7);
 }
 
+// Подавленная тревога, после которой шлейф вернулся в норму до конца интервала, не выдаётся
+// и по его истечении (и восстановления нет).
 void test_min_interval() {
   Fix f;
   f.cfg[0] = mk(Purpose::Panic, Contact::NO, 7, 2, true, 30);
@@ -132,6 +139,7 @@ void test_min_interval() {
   TEST_ASSERT_EQUAL(2, f.rec.n);
   settle(in, 0, NO_ALM, 10000);    // ~9 с после предыдущей: не выдаётся
   settle(in, 0, NO_NORM, 11000);   // и восстановления нет
+  hold(in, 0, NO_NORM, 11300, 32000);   // интервал истёк, шлейф в норме — ничего
   TEST_ASSERT_EQUAL(2, f.rec.n);
   settle(in, 0, NO_ALM, 32000);    // 31 с после предыдущей
   TEST_ASSERT_EQUAL(3, f.rec.n);
@@ -139,6 +147,101 @@ void test_min_interval() {
   settle(in, 0, NO_NORM, 33000);
   TEST_ASSERT_EQUAL(4, f.rec.n);
   f.rec.expect(3, QUAL_RESTORE, 120, 2, 7);
+}
+
+// Тревога — восстановление — тревога внутри интервала, шлейф остаётся в тревоге: ровно одно
+// событие по истечении интервала, последнее слово ЦО — «тревога».
+void test_min_interval_deferred_alarm_emitted_at_expiry() {
+  Fix f;
+  f.cfg[0] = mk(Purpose::Panic, Contact::NO, 7, 2, true, 30);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 0, NO_NORM, 0);
+  settle(in, 0, NO_ALM, 1000);     // E в 1300
+  settle(in, 0, NO_NORM, 2000);    // R в 2300
+  hold(in, 0, NO_ALM, 10000, 31200);
+  TEST_ASSERT_EQUAL(2, f.rec.n);
+  in.sample(0, NO_ALM, 31300);     // 30 с после E
+  TEST_ASSERT_EQUAL(3, f.rec.n);
+  f.rec.expect(2, QUAL_EVENT, 120, 2, 7);
+  hold(in, 0, NO_ALM, 31400, 100000);
+  TEST_ASSERT_EQUAL(3, f.rec.n);
+  settle(in, 0, NO_NORM, 100000);
+  TEST_ASSERT_EQUAL(4, f.rec.n);
+  f.rec.expect(3, QUAL_RESTORE, 120, 2, 7);
+}
+
+// Шлейф вернулся в норму до истечения интервала — ничего.
+void test_min_interval_deferred_dropped_when_normal() {
+  Fix f;
+  f.cfg[0] = mk(Purpose::Panic, Contact::NO, 7, 2, true, 30);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 0, NO_NORM, 0);
+  settle(in, 0, NO_ALM, 1000);
+  settle(in, 0, NO_NORM, 2000);
+  hold(in, 0, NO_ALM, 10000, 20000);
+  hold(in, 0, NO_NORM, 20000, 60000);
+  TEST_ASSERT_EQUAL(2, f.rec.n);
+}
+
+// Раздел снят до истечения интервала — ничего (и после истечения, пока снят).
+void test_min_interval_deferred_dropped_when_disarmed() {
+  Fix f;
+  f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1, true, 30);
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 1, NO_NORM, 0);
+  settle(in, 0, NO_NORM, 0);
+  settle(in, 1, NO_ALM, 500);      // взят: R409
+  settle(in, 0, NO_ALM, 1000);     // E130 в 1300
+  settle(in, 0, NO_NORM, 2000);    // R130
+  hold(in, 0, NO_ALM, 10000, 15000);   // подавлена
+  settle(in, 1, NO_NORM, 15000);   // снят: E409
+  TEST_ASSERT_EQUAL(4, f.rec.n);
+  hold(in, 0, NO_ALM, 15000, 60000);
+  TEST_ASSERT_EQUAL(4, f.rec.n);
+  f.rec.expect(3, QUAL_EVENT, 409, 1, 9);
+}
+
+// Путь взятия: нарушенный охранный шлейф при взятии внутри интервала — тревога откладывается
+// и выдаётся по истечении.
+void test_min_interval_deferred_on_arming() {
+  Fix f;
+  f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1, true, 30);
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 1, NO_NORM, 0);
+  settle(in, 0, NO_NORM, 0);
+  settle(in, 1, NO_ALM, 500);      // взят: R409
+  settle(in, 0, NO_ALM, 1000);     // E130 в 1300
+  settle(in, 0, NO_NORM, 2000);    // R130
+  settle(in, 1, NO_NORM, 3000);    // снят: E409
+  settle(in, 0, NO_ALM, 4000);     // снят — тревоги нет
+  settle(in, 1, NO_ALM, 5000);     // взят при нарушенном шлейфе: R409, тревога подавлена
+  TEST_ASSERT_EQUAL(5, f.rec.n);
+  for (uint32_t t = 5300; t < 31300; t += 100) {
+    in.sample(1, NO_ALM, t);
+    in.sample(0, NO_ALM, t);
+  }
+  TEST_ASSERT_EQUAL(5, f.rec.n);
+  in.sample(0, NO_ALM, 31300);
+  TEST_ASSERT_EQUAL(6, f.rec.n);
+  f.rec.expect(5, QUAL_EVENT, 130, 1, 2);
+}
+
+// Интервал через переход счётчика миллисекунд через ноль.
+void test_min_interval_deferred_across_wrap() {
+  Fix f;
+  f.cfg[0] = mk(Purpose::Panic, Contact::NO, 7, 2, true, 30);
+  Inputs in(f.cfg, f.rec);
+  const uint32_t b = 0xFFFFFFFFu - 20000u;
+  settle(in, 0, NO_NORM, b);
+  settle(in, 0, NO_ALM, b + 1000);     // E в b+1300
+  settle(in, 0, NO_NORM, b + 2000);
+  hold(in, 0, NO_ALM, b + 10000, b + 31200);   // переход через ноль внутри
+  TEST_ASSERT_EQUAL(2, f.rec.n);
+  in.sample(0, NO_ALM, b + 31300);
+  TEST_ASSERT_EQUAL(3, f.rec.n);
+  f.rec.expect(2, QUAL_EVENT, 120, 2, 7);
 }
 
 void test_eol2_open_and_short_troubles() {
@@ -347,6 +450,11 @@ int main(int, char**) {
   RUN_TEST(test_alarm_and_restore_codes);
   RUN_TEST(test_restore_suppressed_when_disabled);
   RUN_TEST(test_min_interval);
+  RUN_TEST(test_min_interval_deferred_alarm_emitted_at_expiry);
+  RUN_TEST(test_min_interval_deferred_dropped_when_normal);
+  RUN_TEST(test_min_interval_deferred_dropped_when_disarmed);
+  RUN_TEST(test_min_interval_deferred_on_arming);
+  RUN_TEST(test_min_interval_deferred_across_wrap);
   RUN_TEST(test_eol2_open_and_short_troubles);
   RUN_TEST(test_alarm_not_repeated_via_trouble);
   RUN_TEST(test_burglary_only_when_armed);

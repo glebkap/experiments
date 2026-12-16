@@ -69,8 +69,16 @@ void Inputs::sample(uint8_t idx, uint16_t mv, uint32_t now_ms) {
   St& s = st_[idx];
 
   // Забываем время прошлой тревоги по истечении интервала (устойчиво к переходу через 49 суток).
-  if (s.have_prev && now_ms - s.prev_ms >= static_cast<uint32_t>(c.min_interval_s) * 1000u)
+  // Подавленная за это время тревога выдаётся сейчас, если шлейф всё ещё в тревоге, тревога не
+  // поднята и (для охранного) раздел на охране; иначе она пропадает (и восстановления не будет).
+  if (s.have_prev && now_ms - s.prev_ms >= static_cast<uint32_t>(c.min_interval_s) * 1000u) {
     s.have_prev = false;
+    if (s.deferred) {
+      s.deferred = false;
+      if (s.deb == Loop::Alarm && !s.r_alarm && (c.purpose != Purpose::Burglary || armed(c.part)))
+        raiseAlarm(idx, now_ms);
+    }
+  }
 
   Loop v = classify(c.contact, mv);
   if (s.have_stable && v == s.deb) {
@@ -141,7 +149,10 @@ void Inputs::raiseAlarm(uint8_t idx, uint32_t now) {
   St& s = st_[idx];
   if (s.r_alarm) return;
   if (c.min_interval_s != 0) {
-    if (s.have_prev && now - s.prev_ms < static_cast<uint32_t>(c.min_interval_s) * 1000u) return;
+    if (s.have_prev && now - s.prev_ms < static_cast<uint32_t>(c.min_interval_s) * 1000u) {
+      s.deferred = true;   // не теряется: выдаётся по истечении интервала (sample)
+      return;
+    }
     s.have_prev = true;
     s.prev_ms = now;
   }
