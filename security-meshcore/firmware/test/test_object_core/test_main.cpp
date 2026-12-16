@@ -16,6 +16,8 @@ using namespace sm;
 void setUp() {}
 void tearDown() {}
 
+static FakeRng g_rng(9);   // эпохи временных EventQueue тестов
+
 static KeyPair makeKeys(FakeRng& rng) {
   uint8_t priv[32];
   rng.fill(priv, 32);
@@ -39,6 +41,7 @@ static ObjectCfg defaultCfg() {
 // Отчёт, принятый базовым.
 struct Report {
   uint16_t batt_mv;
+  uint32_t epoch;
   size_t count;
   Event ev[REPORT_MAX_EVENTS];
 };
@@ -84,7 +87,7 @@ struct Rig {
       } else if (rx == BaseSessions::Rx::Data) {
         Report r;
         uint16_t object = 0;
-        TEST_ASSERT_TRUE(decodeReport(pt, d.pt_len, &object, &r.batt_mv, r.ev, &r.count));
+        TEST_ASSERT_TRUE(decodeReport(pt, d.pt_len, &object, &r.batt_mv, &r.epoch, r.ev, &r.count));
         TEST_ASSERT_EQUAL(1234, object);
         TEST_ASSERT_TRUE(r.count > 0);
         reports.push_back(r);
@@ -371,7 +374,7 @@ void test_timers_survive_millis_wraparound() {
   TEST_ASSERT_EQUAL(0, r.core.status().queued);
 }
 
-// Блоб очереди в формате EventQueue: версия 1 | последний evno u32 | count u8 | события.
+// Блоб очереди в формате EventQueue: версия 2 | эпоха u32 | последний evno u32 | count u8 | события.
 static void put16(std::vector<uint8_t>& b, uint16_t v) {
   b.push_back(v & 0xFF);
   b.push_back(v >> 8);
@@ -382,7 +385,8 @@ static void put32(std::vector<uint8_t>& b, uint32_t v) {
 }
 static std::vector<uint8_t> evqBlob(const Event* ev, size_t n) {
   std::vector<uint8_t> b;
-  b.push_back(1);
+  b.push_back(2);
+  put32(b, 0x0E0E0E0Eu);
   put32(b, ev[n - 1].evno);
   b.push_back((uint8_t)n);
   for (size_t i = 0; i < n; i++) {
@@ -592,7 +596,7 @@ void test_drop_queue_keeps_numbering_and_persists() {
   TEST_ASSERT_FALSE(r.core.dropQueue());
   TEST_ASSERT_EQUAL(3, r.core.status().queued);
   {
-    EventQueue q(r.kv);
+    EventQueue q(r.kv, g_rng);
     TEST_ASSERT_EQUAL(3, q.size());
   }
   r.kv.fail_puts = false;
@@ -600,7 +604,7 @@ void test_drop_queue_keeps_numbering_and_persists() {
   TEST_ASSERT_TRUE(r.core.dropQueue());
   TEST_ASSERT_EQUAL(0, r.core.status().queued);
   {
-    EventQueue q(r.kv);             // то же хранилище после перезапуска
+    EventQueue q(r.kv, g_rng);             // то же хранилище после перезапуска
     TEST_ASSERT_EQUAL(0, q.size());
     TEST_ASSERT_EQUAL_UINT32(3, q.lastEvno());
   }
@@ -630,12 +634,12 @@ void test_drop_queue_clears_stale_flash_after_failed_ack_write() {
   r.run(60000);                     // ACK пришёл, запись удаления не удалась
   TEST_ASSERT_EQUAL(0, r.core.status().queued);
   {
-    EventQueue q(r.kv);
+    EventQueue q(r.kv, g_rng);
     TEST_ASSERT_EQUAL(2, q.size());
   }
   r.kv.fail_puts = false;
   TEST_ASSERT_TRUE(r.core.dropQueue());
-  EventQueue q(r.kv);
+  EventQueue q(r.kv, g_rng);
   TEST_ASSERT_EQUAL(0, q.size());
   TEST_ASSERT_EQUAL_UINT32(2, q.lastEvno());
 }
@@ -664,7 +668,7 @@ void test_long_outage_keeps_alarms_and_one_test() {
   r.run(100 * 60000);
   TEST_ASSERT_EQUAL(7, r.core.status().queued);
   {
-    EventQueue q(r.kv);
+    EventQueue q(r.kv, g_rng);
     Event e[8];
     TEST_ASSERT_EQUAL(7, q.peek(e, 8));
     TEST_ASSERT_EQUAL(305, e[0].code);

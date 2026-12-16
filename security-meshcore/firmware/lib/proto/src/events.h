@@ -27,24 +27,29 @@ struct Event {
 bool isServiceEvent(uint16_t code);
 
 constexpr size_t REPORT_MAX_EVENTS = 8;
-constexpr size_t REPORT_MAX_BYTES = 5 + 10 * REPORT_MAX_EVENTS;
+constexpr size_t REPORT_HDR_BYTES = 9;
+constexpr size_t REPORT_MAX_BYTES = REPORT_HDR_BYTES + 10 * REPORT_MAX_EVENTS;
 
-// Отчёт: object u16 | batt_mv u16 | count u8 | count × (evno u32, qual u8, code u16, part u8, zone u16), всё LE.
-// Возвращает число записанных байт (5 + 10 × count); out вмещает не менее REPORT_MAX_BYTES.
-// 0, если count > 8 или поле не пройдёт decodeReport (получатель отверг бы отчёт).
-size_t encodeReport(uint16_t object, uint16_t batt_mv, const Event* ev, size_t count, uint8_t* out);
+// Отчёт: object u16 | batt_mv u16 | epoch u32 | count u8 |
+// count × (evno u32, qual u8, code u16, part u8, zone u16), всё LE. epoch — эпоха нумерации
+// прибора (EventQueue::epoch), не 0. Возвращает число записанных байт (9 + 10 × count); out
+// вмещает не менее REPORT_MAX_BYTES. 0, если count > 8 или поле не пройдёт decodeReport
+// (получатель отверг бы отчёт).
+size_t encodeReport(uint16_t object, uint16_t batt_mv, uint32_t epoch, const Event* ev, size_t count,
+                    uint8_t* out);
 
-// ev вмещает REPORT_MAX_EVENTS записей. При false выходные значения не определены,
-// за их пределами ничего не пишется.
-bool decodeReport(const uint8_t* in, size_t n, uint16_t* object, uint16_t* batt_mv, Event* ev,
-                  size_t* count);
+// ev вмещает REPORT_MAX_EVENTS записей. epoch 0 — отказ. При false выходные значения не
+// определены, за их пределами ничего не пишется.
+bool decodeReport(const uint8_t* in, size_t n, uint16_t* object, uint16_t* batt_mv, uint32_t* epoch,
+                  Event* ev, size_t* count);
 
 class EventQueue {
  public:
   static constexpr size_t kMaxQueue = 32;
 
-  // capacity зажимается в 1…kMaxQueue. Очередь и счётчик восстанавливаются из kv (ключ "evq").
-  EventQueue(KvStore& kv, size_t capacity = 32);
+  // capacity зажимается в 1…kMaxQueue. Очередь, счётчик и эпоха восстанавливаются из kv
+  // (ключ "evq"); rng нужен для новой эпохи, когда записи нет или она негодна.
+  EventQueue(KvStore& kv, Rng& rng, size_t capacity = 32);
 
   // Возвращает evno; 0 при отказе записи, исчерпании счётчика или если служебному событию
   // некуда встать (состояние не меняется). Новый тест (602) заменяет стоящий в очереди: тот
@@ -74,18 +79,27 @@ class EventQueue {
 
   uint32_t lastEvno() const { return last_; }
 
+  // Эпоха нумерации (не 0): новая случайная, когда запись очереди потеряна или негодна
+  // (очередь пуста, последний номер 0); иначе сохранённая — через перезапуски, clear() и
+  // resyncAfter. Получатель, увидев другую эпоху, начинает счёт номеров прибора заново.
+  uint32_t epoch() const { return epoch_; }
+
   size_t size() const { return count_; }
 
  private:
-  static constexpr size_t kBlobMax = 6 + 10 * kMaxQueue;
+  static constexpr size_t kHdr = 10;   // версия, эпоха, последний номер, count
+  static constexpr size_t kBlobMax = kHdr + 10 * kMaxQueue;
   size_t serialize(uint8_t* b, const Event* ev, size_t n, uint32_t last) const;
-  bool load();
+  bool load();   // false — записи нет или она негодна (состояние не тронуто)
+  uint32_t newEpoch();
 
   KvStore& kv_;
+  Rng& rng_;
   size_t cap_;
   Event q_[kMaxQueue];
   size_t count_ = 0;
   uint32_t last_ = 0;  // последний выданный evno
+  uint32_t epoch_ = 0;
 };
 
 }  // namespace sm

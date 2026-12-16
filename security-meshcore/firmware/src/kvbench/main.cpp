@@ -1,5 +1,5 @@
 // Измеритель хранилища «ключ → байты» на плате (не прибор): ключи и размеры записей как у
-// BaseCore — d<idx> 42 байта (таблица, 512 ключей), q<ячейка> 12 байт (кольцо очереди из 1000
+// BaseCore — d<idx> 46 байт (таблица, 512 ключей), q<ячейка> 12 байт (кольцо очереди из 1000
 // ячеек: событие n — в ячейке n % 1000), qh 8 байт (голова и хвост).
 // Радио не запускается, секретов нет. USB-порт запускается первым; по USB идут только строки
 // JSON с результатами, в конце {"done":true}. Замер начинается по первому байту от хоста
@@ -42,7 +42,7 @@ bool remount(Store& kv) {
 namespace {
 
 constexpr size_t kDevKeys = 512;
-constexpr size_t kDevRec = 42;
+constexpr size_t kDevRec = 46;   // как d<idx> BaseCore (с эпохой прибора)
 constexpr size_t kEvRec = 12;
 constexpr size_t kHeadRec = 8;
 constexpr uint32_t kSlots = 1000;   // ёмкость очереди BaseCore

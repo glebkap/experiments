@@ -74,6 +74,7 @@ struct Device {
   KeyPair kp;
   ObjectSession s;
   uint16_t object;
+  uint32_t epoch = 1;   // эпоха нумерации в отчётах
   Device(uint64_t seed, const uint8_t base_pub[32], uint16_t obj)
       : rng(seed), kp(makeKeys(rng)), s(kp, base_pub, rng), object(obj) {}
 };
@@ -124,7 +125,7 @@ struct Rig {
 
   bool report(Device& d, const std::vector<Event>& evs, uint32_t* acked) {
     uint8_t pt[REPORT_MAX_BYTES];
-    size_t n = encodeReport(d.object, 4000, evs.data(), evs.size(), pt);
+    size_t n = encodeReport(d.object, 4000, d.epoch, evs.data(), evs.size(), pt);
     TEST_ASSERT_TRUE(n > 0);
     return sendPlain(d, pt, n, acked);
   }
@@ -484,7 +485,7 @@ static void test_unreadable_head_stalls_then_resumes_in_order() {
   uint8_t f[kMaxFrame];
   uint8_t pt[REPORT_MAX_BYTES];
   Event e4 = ev(4, 130, 4);
-  size_t pn = encodeReport(1234, 4000, &e4, 1, pt);
+  size_t pn = encodeReport(1234, 4000, a.epoch, &e4, 1, pt);
   size_t fn = a.s.sealData(pt, pn, f);
   std::map<std::string, std::vector<uint8_t>> before = r.kv.data;
   TEST_ASSERT_FALSE(frameAnswered(r, f, fn));
@@ -555,16 +556,86 @@ static void test_bad_report_plaintext_ignored() {
   r.handshake(a);
   uint8_t pt[REPORT_MAX_BYTES];
   Event e = ev(1);
-  TEST_ASSERT_EQUAL(15, encodeReport(1234, 4000, &e, 1, pt));
+  TEST_ASSERT_EQUAL(19, encodeReport(1234, 4000, 1, &e, 1, pt));
   pt[0] = 0;  // object 0
   pt[1] = 0;
   uint32_t acked = 0;
   size_t before = r.radio.sent.size();
-  TEST_ASSERT_FALSE(r.sendPlain(a, pt, 15, &acked));
+  TEST_ASSERT_FALSE(r.sendPlain(a, pt, 19, &acked));
   TEST_ASSERT_EQUAL(before, r.radio.sent.size());
   TEST_ASSERT_EQUAL(0, r.core->queued());
   r.run(5000);
   TEST_ASSERT_EQUAL(0, r.cid().size());
+}
+
+// --- эпоха нумерации прибора ---
+
+// Другая эпоха: счёт номеров прибора с нуля — события 1…n идут в ЦО, хотя базовый помнил больший
+// номер; ACK — последний номер новой эпохи. Та же эпоха — повторы отсеиваются, как прежде.
+static void test_epoch_change_resets_count() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  a.epoch = 0x1111;
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(4, 130, 4), ev(5, 130, 5), ev(6, 130, 6)}, &acked));
+  TEST_ASSERT_EQUAL(6, acked);
+  a.epoch = 0x2222;                       // запись очереди прибора потеряна
+  TEST_ASSERT_TRUE(r.report(a, {ev(1, 130, 11), ev(2, 130, 12)}, &acked));
+  TEST_ASSERT_EQUAL(2, acked);
+  TEST_ASSERT_TRUE(r.report(a, {ev(1, 130, 11), ev(2, 130, 12)}, &acked));   // повтор
+  TEST_ASSERT_EQUAL(2, acked);
+  TEST_ASSERT_TRUE(r.report(a, {ev(2, 130, 12), ev(3, 130, 13)}, &acked));
+  TEST_ASSERT_EQUAL(3, acked);
+  r.run(20000);
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(6, c.size());
+  TEST_ASSERT_TRUE(c[3] == line(1234, ev(1, 130, 11)));
+  TEST_ASSERT_TRUE(c[4] == line(1234, ev(2, 130, 12)));
+  TEST_ASSERT_TRUE(c[5] == line(1234, ev(3, 130, 13)));
+  for (const std::string& l : c) TEST_ASSERT_TRUE(l.find("E531") == std::string::npos);
+}
+
+// Эпоха хранится в d<idx>: после перезапуска базового та же эпоха отсеивает старые номера,
+// другая — начинает счёт заново.
+static void test_epoch_persisted_across_base_restart() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  a.epoch = 0x3333;
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1), ev(2), ev(3)}, &acked));
+  r.run(10000);
+  r.boot();
+  r.handshake(a);
+  TEST_ASSERT_TRUE(r.report(a, {ev(2), ev(3)}, &acked));
+  TEST_ASSERT_EQUAL(3, acked);
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  r.boot();
+  r.handshake(a);
+  a.epoch = 0x4444;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1, 130, 9)}, &acked));
+  TEST_ASSERT_EQUAL(1, acked);
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+  r.boot();                               // новая эпоха записана
+  r.handshake(a);
+  TEST_ASSERT_TRUE(r.report(a, {ev(1, 130, 9)}, &acked));
+  TEST_ASSERT_EQUAL(1, acked);
+  TEST_ASSERT_EQUAL(1, r.core->queued());
+}
+
+// Отчёт с эпохой 0 отвергается: ни ACK, ни очереди.
+static void test_epoch_zero_rejected() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint8_t pt[REPORT_MAX_BYTES];
+  Event e = ev(1);
+  TEST_ASSERT_EQUAL(19, encodeReport(1234, 4000, 7, &e, 1, pt));
+  pt[4] = pt[5] = pt[6] = pt[7] = 0;
+  uint32_t acked = 0;
+  TEST_ASSERT_FALSE(r.sendPlain(a, pt, 19, &acked));
+  TEST_ASSERT_EQUAL(0, r.core->queued());
 }
 
 int main(int, char**) {
@@ -587,5 +658,8 @@ int main(int, char**) {
   RUN_TEST(test_unreadable_head_stalls_then_resumes_in_order);
   RUN_TEST(test_wrong_length_head_stalls);
   RUN_TEST(test_stall_survives_restart);
+  RUN_TEST(test_epoch_change_resets_count);
+  RUN_TEST(test_epoch_persisted_across_base_restart);
+  RUN_TEST(test_epoch_zero_rejected);
   return UNITY_END();
 }

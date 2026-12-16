@@ -767,6 +767,75 @@ static void test_reconfigure_network_with_queued_event() {
   }
 }
 
+// Эпоха: базовый помнит номер 3 прибора; прибор теряет запись очереди и до первого обмена
+// ставит четыре события (номера 1–4 новой эпохи) — ЦО получает все четыре по одному разу.
+static void test_device_queue_lost_four_events_before_first_exchange() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    SimDevice& d = w.addDevice(cfgFor(1001), seed * 100 + 1);
+    pulse(w, d, 0);
+    pulse(w, d, 1);
+    CHECK(w.settle(10 * kMin));
+    CHECK_EQ(3, (int)d.seen);                    // E305, две тревоги: базовый помнит 3
+    size_t lines = w.host.events().size();
+
+    w.up.loss = 1.0;                             // до первого обмена — ни одного кадра
+    d.kv.del("evq");
+    w.restartDevice(0);                          // E305 — №1 новой эпохи
+    pulse(w, d, 3);
+    pulse(w, d, 4);
+    pulse(w, d, 5);
+    CHECK_EQ(4, (int)d.core->status().queued);
+    CHECK_EQ(4, (int)d.seen);
+    w.up.loss = 0;
+    CHECK(w.settle(30 * kMin));
+
+    const std::vector<std::string> ev = w.host.events();
+    CHECK_EQ((int)lines + 4, (int)ev.size());
+    CHECK_EQ(305, (int)lineCode(ev[lines]));
+    for (int k = 0; k < 3; k++) {
+      CHECK_EQ(120, (int)lineCode(ev[lines + 1 + k]));
+      CHECK_EQ(4 + k, (int)lineZone(ev[lines + 1 + k]));
+    }
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
+// erase и новая настройка прибора, которого базовый знает: erase стирает и ключ прибора, и
+// очередь (новый ключ на том же объекте — E531), события после настройки доходят до ЦО.
+static void test_erase_and_set_known_device_events_arrive() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    SimDevice& d = w.addDevice(cfgFor(1001), seed * 100 + 1);
+    pulse(w, d, 0);
+    pulse(w, d, 1);
+    CHECK(w.settle(10 * kMin));
+    size_t lines = w.host.events().size();
+
+    d.kv.data.clear();                           // erase: ключ, настройки, очередь
+    FakeRng key_rng(seed * 100 + 50);
+    d.kp = keysFromRng(key_rng);                 // set создаёт новый ключ прибора
+    w.restartDevice(0);                          // перезапуск после set (cfg тот же)
+    w.run(1 * kMin);
+    pulse(w, d, 2);
+    CHECK(w.settle(30 * kMin));
+
+    const std::vector<std::string> ev = w.host.events();
+    std::multiset<std::pair<uint16_t, uint16_t>> exp, got;
+    exp.insert(std::make_pair((uint16_t)531, (uint16_t)0));
+    exp.insert(std::make_pair((uint16_t)305, (uint16_t)0));
+    exp.insert(std::make_pair((uint16_t)120, (uint16_t)3));
+    for (size_t i = lines; i < ev.size(); i++) {
+      CHECK_EQ(1001, (int)lineObject(ev[i]));
+      got.insert(std::make_pair(lineCode(ev[i]), lineZone(ev[i])));
+    }
+    CHECK(exp == got);
+  }
+}
+
 // Хранилище базового, у которого может отказывать чтение ячеек очереди q<n> (qh читается).
 struct FlakyQKv : MemKv {
   bool fail_q = false;
@@ -833,5 +902,7 @@ int main(int, char**) {
   RUN_TEST(test_reconfigure_object_number_with_queued_event);
   RUN_TEST(test_reconfigure_network_with_queued_event);
   RUN_TEST(test_base_stalls_on_unreadable_head_then_resumes);
+  RUN_TEST(test_device_queue_lost_four_events_before_first_exchange);
+  RUN_TEST(test_erase_and_set_known_device_events_arrive);
   return UNITY_END();
 }

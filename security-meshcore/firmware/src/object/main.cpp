@@ -245,13 +245,13 @@ class Handlers final : public sm::CfgHandlers {
   // EventQueue над тем же хранилищем.
   size_t queuedEvents() override {
     if (core != nullptr) return core->status().queued;
-    sm::EventQueue q(kv);
+    sm::EventQueue q(kv, rng);
     return q.size();
   }
 
   bool dropQueue() override {
     if (core != nullptr) return core->dropQueue();
-    sm::EventQueue q(kv);
+    sm::EventQueue q(kv, rng);
     return q.clear();
   }
 } handlers;

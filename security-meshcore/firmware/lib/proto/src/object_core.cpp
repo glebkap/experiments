@@ -5,6 +5,8 @@
 
 namespace sm {
 
+static_assert(REPORT_MAX_BYTES <= kMaxPlain, "полный отчёт помещается в кадр DATA");
+
 namespace {
 constexpr uint32_t kFastMs = 8000;
 constexpr uint32_t kFastJitterMs = 2000;
@@ -20,7 +22,7 @@ constexpr uint16_t kCodeTest = 602;
 // Событие, которое отчёт может нести (поля в пределах decodeReport).
 bool encodable(const Event& e) {
   uint8_t b[REPORT_MAX_BYTES];
-  return encodeReport(1, 0, &e, 1, b) != 0;
+  return encodeReport(1, 0, 1, &e, 1, b) != 0;
 }
 }  // namespace
 
@@ -41,7 +43,7 @@ bool validObjectCfg(const ObjectCfg& c) {
 
 ObjectCore::ObjectCore(const ObjectCfg& cfg, const KeyPair& dev, const uint8_t base_pub[32],
                        Radio& radio, Rng& rng, KvStore& kv)
-    : cfg_(cfg), radio_(radio), rng_(rng), sess_(dev, base_pub, rng), q_(kv), in_(cfg.in, *this) {}
+    : cfg_(cfg), radio_(radio), rng_(rng), sess_(dev, base_pub, rng), q_(kv, rng), in_(cfg.in, *this) {}
 
 void ObjectCore::begin(uint32_t now_ms, bool queue_restart) {
   now_ = now_ms;
@@ -214,7 +216,7 @@ void ObjectCore::sendData(uint32_t now) {
   while (ok < count && encodable(ev[ok])) ok++;
   if (ok == 0) return;
   uint8_t pt[REPORT_MAX_BYTES];
-  size_t len = encodeReport(cfg_.object, batt_mv_, ev, ok, pt);
+  size_t len = encodeReport(cfg_.object, batt_mv_, q_.epoch(), ev, ok, pt);
   if (len == 0) return;
   uint8_t f[kMaxFrame];
   transmit(f, sess_.sealData(pt, len, f), now);

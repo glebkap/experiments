@@ -7,7 +7,7 @@ namespace sm {
 namespace {
 
 const char kKey[] = "evq";
-const uint8_t kVersion = 1;
+const uint8_t kVersion = 2;   // 1 — раскладка без эпохи, негодна
 const uint32_t kLastEvno = 0xFFFFFFFEu;
 const uint16_t kCodeTest = 602;   // периодический тест
 
@@ -43,61 +43,86 @@ Event getEvent(const uint8_t* p) {
 
 bool isServiceEvent(uint16_t code) { return (code >= 300 && code <= 399) || (code >= 600 && code <= 699); }
 
-size_t encodeReport(uint16_t object, uint16_t batt_mv, const Event* ev, size_t count, uint8_t* out) {
-  if (count > REPORT_MAX_EVENTS || object < 1 || object > 9999) return 0;
+size_t encodeReport(uint16_t object, uint16_t batt_mv, uint32_t epoch, const Event* ev, size_t count,
+                    uint8_t* out) {
+  if (count > REPORT_MAX_EVENTS || object < 1 || object > 9999 || epoch == 0) return 0;
   for (size_t i = 0; i < count; i++)
     if (!fieldsOk(ev[i])) return 0;
   put16(out, object);
   put16(out + 2, batt_mv);
-  out[4] = (uint8_t)count;
-  for (size_t i = 0; i < count; i++) putEvent(out + 5 + 10 * i, ev[i]);
-  return 5 + 10 * count;
+  put32(out + 4, epoch);
+  out[8] = (uint8_t)count;
+  for (size_t i = 0; i < count; i++) putEvent(out + REPORT_HDR_BYTES + 10 * i, ev[i]);
+  return REPORT_HDR_BYTES + 10 * count;
 }
 
-bool decodeReport(const uint8_t* in, size_t n, uint16_t* object, uint16_t* batt_mv, Event* ev,
-                  size_t* count) {
-  if (n < 5) return false;
-  size_t c = in[4];
-  if (c > REPORT_MAX_EVENTS || n != 5 + 10 * c) return false;
+bool decodeReport(const uint8_t* in, size_t n, uint16_t* object, uint16_t* batt_mv, uint32_t* epoch,
+                  Event* ev, size_t* count) {
+  if (n < REPORT_HDR_BYTES) return false;
+  size_t c = in[8];
+  if (c > REPORT_MAX_EVENTS || n != REPORT_HDR_BYTES + 10 * c) return false;
   uint16_t obj = get16(in);
   if (obj < 1 || obj > 9999) return false;
+  uint32_t ep = get32(in + 4);
+  if (ep == 0) return false;
   Event tmp[REPORT_MAX_EVENTS];
   for (size_t i = 0; i < c; i++) {
-    tmp[i] = getEvent(in + 5 + 10 * i);
+    tmp[i] = getEvent(in + REPORT_HDR_BYTES + 10 * i);
     if (!fieldsOk(tmp[i])) return false;
   }
   *object = obj;
   *batt_mv = get16(in + 2);
+  *epoch = ep;
   for (size_t i = 0; i < c; i++) ev[i] = tmp[i];
   *count = c;
   return true;
 }
 
-EventQueue::EventQueue(KvStore& kv, size_t capacity)
-    : kv_(kv), cap_(capacity < 1 ? 1 : (capacity > kMaxQueue ? kMaxQueue : capacity)) {
-  load();
+EventQueue::EventQueue(KvStore& kv, Rng& rng, size_t capacity)
+    : kv_(kv), rng_(rng), cap_(capacity < 1 ? 1 : (capacity > kMaxQueue ? kMaxQueue : capacity)) {
+  // Записи нет или она негодна: пустая очередь, номер 0, новая случайная эпоха. Эпоха
+  // записывается с первой записью очереди (до неё нет событий, которые она бы метила).
+  if (!load()) {
+    count_ = 0;
+    last_ = 0;
+    epoch_ = newEpoch();
+  }
 }
 
-// Блоб: версия u8 | последний evno u32 | count u8 | count × событие (10 байт).
+// Случайное ненулевое; генератор, дающий одни нули, — эпоха 1.
+uint32_t EventQueue::newEpoch() {
+  for (int i = 0; i < 8; i++) {
+    uint8_t b[4];
+    rng_.fill(b, sizeof b);
+    uint32_t v = get32(b);
+    if (v != 0) return v;
+  }
+  return 1;
+}
+
+// Блоб: версия u8 | эпоха u32 | последний evno u32 | count u8 | count × событие (10 байт).
 size_t EventQueue::serialize(uint8_t* b, const Event* ev, size_t n, uint32_t last) const {
   b[0] = kVersion;
-  put32(b + 1, last);
-  b[5] = (uint8_t)n;
-  for (size_t i = 0; i < n; i++) putEvent(b + 6 + 10 * i, ev[i]);
-  return 6 + 10 * n;
+  put32(b + 1, epoch_);
+  put32(b + 5, last);
+  b[9] = (uint8_t)n;
+  for (size_t i = 0; i < n; i++) putEvent(b + kHdr + 10 * i, ev[i]);
+  return kHdr + 10 * n;
 }
 
 bool EventQueue::load() {
   uint8_t b[kBlobMax];
   size_t len = 0;
   if (!kv_.get(kKey, b, sizeof b, &len)) return false;
-  if (len < 6 || b[0] != kVersion) return false;
-  size_t n = b[5];
-  if (n > kMaxQueue || len != 6 + 10 * n) return false;
-  uint32_t last = get32(b + 1);
+  if (len < kHdr || b[0] != kVersion) return false;
+  size_t n = b[9];
+  if (n > kMaxQueue || len != kHdr + 10 * n) return false;
+  uint32_t epoch = get32(b + 1);
+  if (epoch == 0) return false;
+  uint32_t last = get32(b + 5);
   Event tmp[kMaxQueue];
   for (size_t i = 0; i < n; i++) {
-    tmp[i] = getEvent(b + 6 + 10 * i);
+    tmp[i] = getEvent(b + kHdr + 10 * i);
     if (tmp[i].evno > last) return false;
     if (i > 0 && tmp[i].evno <= tmp[i - 1].evno) return false;
   }
@@ -105,6 +130,7 @@ bool EventQueue::load() {
   count_ = n - skip;
   for (size_t i = 0; i < count_; i++) q_[i] = tmp[skip + i];
   last_ = last;
+  epoch_ = epoch;
   return true;
 }
 

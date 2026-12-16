@@ -147,7 +147,8 @@ struct SimDevice {
   std::unique_ptr<ObjectCore> core;
   uint16_t mv[INPUT_COUNT];
   bool alive = true;
-  uint32_t seen = 0;           // последний замеченный evno
+  uint32_t seen = 0;           // последний замеченный evno (в эпохе epoch)
+  uint32_t epoch = 0;          // эпоха нумерации из evq (0 — ещё не видели)
   size_t gaps = 0;             // события, ушедшие из evq до наблюдения (ошибка модели)
   std::vector<Event> emitted;
   int begins = 0;
@@ -160,17 +161,23 @@ struct SimDevice {
     for (size_t i = 0; i < INPUT_COUNT; i++) mv[i] = 0;
   }
 
-  // Новые события из evq (блоб: версия u8 | last u32 | count u8 | count × 10 байт).
+  // Новые события из evq (блоб: версия u8 | epoch u32 | last u32 | count u8 | count × 10 байт).
+  // Новая эпоха (запись очереди потеряна) — счёт номеров с нуля.
   void observe() {
-    uint8_t b[6 + 10 * EventQueue::kMaxQueue];
+    uint8_t b[10 + 10 * EventQueue::kMaxQueue];
     size_t len = 0;
-    if (!kv.get("evq", b, sizeof(b), &len) || len < 6) return;
-    uint32_t last = getU32(b + 1);
+    if (!kv.get("evq", b, sizeof(b), &len) || len < 10) return;
+    uint32_t ep = getU32(b + 1);
+    if (ep != epoch) {
+      epoch = ep;
+      seen = 0;
+    }
+    uint32_t last = getU32(b + 5);
     if (last == seen) return;
-    size_t n = b[5];
+    size_t n = b[9];
     uint32_t next = seen + 1;
-    for (size_t i = 0; i < n && 6 + 10 * (i + 1) <= len; i++) {
-      const uint8_t* p = b + 6 + 10 * i;
+    for (size_t i = 0; i < n && 10 + 10 * (i + 1) <= len; i++) {
+      const uint8_t* p = b + 10 + 10 * i;
       Event e;
       e.evno = getU32(p);
       if (e.evno <= seen) continue;

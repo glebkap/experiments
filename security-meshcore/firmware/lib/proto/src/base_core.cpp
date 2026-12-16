@@ -8,7 +8,7 @@ namespace sm {
 
 namespace {
 
-constexpr size_t kDevRec = 32 + 2 + 4 + 4;
+constexpr size_t kDevRec = 32 + 2 + 4 + 4 + 4;
 constexpr size_t kEvRec = 2 + 4 + 1 + 2 + 1 + 2;
 constexpr size_t kHeadRec = 8;
 constexpr size_t kKeyLen = 12;  // 'q' + 10 цифр + '\0'
@@ -71,6 +71,7 @@ void BaseCore::load() {
     d.object = get16(b + 32);
     d.last_evno = getU32(b + 34);
     d.seen = getU32(b + 38);
+    d.epoch = getU32(b + 42);
     if (!any || d.seen > max_seen) max_seen = d.seen;
     any = true;
   }
@@ -135,6 +136,7 @@ bool BaseCore::saveDev(size_t i) {
   put16(b + 32, d.object);
   putU32(b + 34, d.last_evno);
   putU32(b + 38, d.seen);
+  putU32(b + 42, d.epoch);
   char key[kKeyLen];
   makeKey(key, 'd', (uint32_t)i);
   d.dirty = !kv_.put(key, b, sizeof(b));
@@ -149,12 +151,15 @@ void BaseCore::sendAck(uint32_t sid, uint32_t evno) {
 
 void BaseCore::onReport(const RxData& rd, const uint8_t* pt) {
   uint16_t object = 0, batt = 0;
+  uint32_t epoch = 0;
   Event ev[REPORT_MAX_EVENTS + 1];  // место для E531 в начале
   size_t count = 0;
-  if (!decodeReport(pt, rd.pt_len, &object, &batt, ev + 1, &count)) return;
+  if (!decodeReport(pt, rd.pt_len, &object, &batt, &epoch, ev + 1, &count)) return;
 
   int idx = findDev(rd.dev_pub);
-  uint32_t last = idx >= 0 ? devs_[idx].last_evno : 0;
+  // Другая эпоха (запись очереди прибора потеряна) или прибор впервые: счёт номеров с нуля.
+  bool new_epoch = idx < 0 || devs_[idx].epoch != epoch;
+  uint32_t last = new_epoch ? 0 : devs_[idx].last_evno;
 
   // Новые события — по возрастанию evno, сдвигаются к началу (после места для E531).
   size_t fresh = 0;
@@ -167,6 +172,11 @@ void BaseCore::onReport(const RxData& rd, const uint8_t* pt) {
 
   if (fresh == 0) {
     if (idx < 0) return;  // неизвестный прибор без событий
+    if (new_epoch) {      // отчёт без событий в новой эпохе: эпоха и номер 0 — в запись
+      devs_[idx].epoch = epoch;
+      devs_[idx].last_evno = 0;
+      devs_[idx].dirty = true;
+    }
     // Незаписанная запись таблицы пишется снова; ACK только после успеха.
     if (devs_[idx].dirty && !saveDev((size_t)idx)) return;
     sendAck(rd.sid, devs_[idx].last_evno);
@@ -202,6 +212,7 @@ void BaseCore::onReport(const RxData& rd, const uint8_t* pt) {
     memcpy(d.pub, rd.dev_pub, 32);
   }
   d.object = object;
+  d.epoch = epoch;
   d.last_evno = prev;
   d.seen = seen_ctr_++;
   if (!saveDev(slot)) return;
