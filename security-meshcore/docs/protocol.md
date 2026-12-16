@@ -94,7 +94,7 @@
 | `{"cmd":"info"}` | обе | `fw` (`"object"`/`"base"`), `ver`, `provisioned`; у объектовой — `dev_pub` (64 hex), если ключ прибора создан |
 | `{"cmd":"set","net":"SMN1-…","cfg":{…}}` | объектовая | проверка, создание ключа прибора при его отсутствии, запись; ответ — `dev_pub` |
 | `{"cmd":"get"}` | объектовая | `net`, `cfg` (в той же форме, что принимает `set`) |
-| `{"cmd":"state"}` | объектовая | `inputs` (7 × `"normal"/"alarm"/"open"/"short"`), `mv` (7), `batt_mv`, `link` {`ready`, `last_ack_s` или `null`, `queued`} |
+| `{"cmd":"state"}` | объектовая | `inputs` (7 × `"normal"/"alarm"/"open"/"short"`), `mv` (7), `batt_mv`, `link` {`ready`, `last_ack_s` или `null`, `queued`, `radio` — модуль радио запустился} |
 | `{"cmd":"erase"}` | объектовая | стирает ключ прибора, настройки, очередь |
 | `{"cmd":"provision","secret":"SMS1-…","net":"SMN1-…","rr":1,"line":1}` | базовая | только пока не настроена; после — прошивка на этом порту говорит только Sur-Gard |
 
@@ -169,7 +169,7 @@
 ← {"ok":true,"net":"SMN1-AAAQ…B2LQS","cfg":{"object":42,…}}
 
 → {"cmd":"state"}
-← {"ok":true,"inputs":["normal","alarm","normal","open","normal","normal","short"],"mv":[1650,3300,1650,3300,0,0,0],"batt_mv":3920,"link":{"ready":true,"last_ack_s":12,"queued":0}}
+← {"ok":true,"inputs":["normal","alarm","normal","open","normal","normal","short"],"mv":[1650,3300,1650,3300,0,0,0],"batt_mv":3920,"link":{"ready":true,"last_ack_s":12,"queued":0,"radio":true}}
 
 → {"cmd":"erase"}
 ← {"ok":true}

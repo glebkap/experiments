@@ -4,6 +4,8 @@
 // После успешных set и erase прибор перезапускается: новое состояние берётся из flash.
 #include <Arduino.h>
 #include <cfgproto.h>
+#include <esp_attr.h>
+#include <esp_system.h>
 #include <monocypher.h>
 #include <netcode.h>
 #include <noise_ik.h>
@@ -44,6 +46,12 @@ struct NoRadio : sm::Radio {
   bool send(const uint8_t*, size_t) override { return false; }
 } no_radio;
 
+// Радио не запустилось: прибор работает дальше (входы, очередь, USB) и раз в 10 мин
+// перезапускается, чтобы попробовать снова — радио запускается только до usb.begin().
+constexpr uint32_t kRadioRetryMs = 10UL * 60UL * 1000UL;
+constexpr uint32_t kRadioRetryMark = 0x52414449u;   // "RADI"
+uint32_t started_ms = 0;
+
 MeshTransport* radio = nullptr;
 sm::ObjectCore* core = nullptr;
 sm::ObjectCfg cfg;
@@ -51,6 +59,14 @@ bool restart_pending = false;
 
 char line[sm::kCfgMaxLine + 16];
 char out[1536];
+
+}  // namespace
+
+// Метка «перезапуск ради радио»: RTC-память без инициализации переживает программный сброс;
+// годна только вместе с причиной сброса ESP_RST_SW. Такой запуск не ставит E305.
+RTC_NOINIT_ATTR uint32_t radio_retry_mark;
+
+namespace {
 
 // --- записи хранилища (LE) ---
 
@@ -192,6 +208,7 @@ class Handlers final : public sm::CfgHandlers {
       link["ready"] = false;
       link["last_ack_s"] = nullptr;
       link["queued"] = 0;
+      link["radio"] = radio != nullptr;
       return;
     }
     sm::ObjectStatus st = core->status();
@@ -199,6 +216,7 @@ class Handlers final : public sm::CfgHandlers {
     if (st.ever_acked) link["last_ack_s"] = (uint32_t)(millis() - st.last_ack_ms) / 1000;
     else link["last_ack_s"] = nullptr;
     link["queued"] = st.queued;
+    link["radio"] = radio != nullptr;
   }
 
   bool eraseAll() override {
@@ -246,12 +264,15 @@ UiView view(uint32_t now) {
   v.ever_acked = st.ever_acked;
   v.ack_age_s = (now - st.last_ack_ms) / 1000;
   v.queued = st.queued;
+  v.radio_ok = radio != nullptr;
   return v;
 }
 
 }  // namespace
 
 void setup() {
+  const bool radio_retry = esp_reset_reason() == ESP_RST_SW && radio_retry_mark == kRadioRetryMark;
+  radio_retry_mark = 0;
   rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
   board.begin();
   bool fs_ok = kv.begin();
@@ -286,7 +307,8 @@ void setup() {
   if (radio != nullptr) radio->onFrame(onRadioFrame, nullptr);
   now = millis();
   core->onBattery(io.battMv(), now);
-  core->begin(now);
+  core->begin(now, !radio_retry);   // самоперезапуск ради радио — не новое событие E305
+  started_ms = millis();
 }
 
 void loop() {
@@ -300,4 +322,8 @@ void loop() {
   if (core != nullptr) core->tick(millis());
   now = millis();
   ui.loop(now, view(now));
+  if (core != nullptr && radio == nullptr && (uint32_t)(now - started_ms) >= kRadioRetryMs) {
+    radio_retry_mark = kRadioRetryMark;
+    ESP.restart();
+  }
 }

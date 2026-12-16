@@ -74,7 +74,7 @@ python smcfg.py info /dev/ttyACM0          # {"fw":"object","provisioned":false}
 NET=$(grep -o "SMN1-[A-Z0-9]*" ~/security-meshcore-stand.txt | head -1)
 python smcfg.py set-object /dev/ttyACM0 --net "$NET" --object 123   # dev_pub
 python smcfg.py get /dev/ttyACM0           # те же net и cfg (= default_cfg(123))
-python smcfg.py state /dev/ttyACM0 --watch # входы, мВ, батарея, link
+python smcfg.py state /dev/ttyACM0 --watch # входы, мВ, батарея, link (radio)
 python -m esptool --port /dev/ttyACM0 --after hard_reset chip_id
 python smcfg.py state /dev/ttyACM0         # queued вырос на 1 (событие запуска)
 python smcfg.py set-object /dev/ttyACM0 --net "$NET" --object 0     # bad_cfg:object, код 1
@@ -90,6 +90,23 @@ python smcfg.py erase /dev/ttyACM0         # затем info: provisioned false,
 классифицирует их как NC — все входы `alarm`.
 Базового приёмника на стенде пока нет: `link.ready` — `false`, события копятся
 в очереди (`queued`).
+
+### Отказ радио объектового прибора (2026-12-16)
+
+Если модуль радио не запустился, прибор работает дальше: входы, очередь, USB;
+`state` → `link.radio: false`, на экране «радио: отказ» вместо строки связи.
+Раз в 10 мин (`kRadioRetryMs`) он перезапускается сам, чтобы снова попробовать
+радио. Такой перезапуск не ставит E305: метка в RTC-памяти без инициализации,
+годная только при причине сброса `ESP_RST_SW`.
+
+Проверено временной сборкой (не в репозитории): неверный `P_LORA_NSS` (47),
+период 60 с; после `erase_flash`, `set-object --object 123`. Порт открыт 150 с,
+`state` раз в 10 с: всё время `"radio":false`, `queued` 1 (E305 после
+перезапуска от `set-object`); два самоперезапуска (через ~71 с: 60 с работы и
+~11 с запуска) — в порту только текст загрузчика ROM (`rst:0xc
+(RTC_SW_CPU_RST)`) и ответы JSON, текста MeshCore нет; `queued` после них
+остаётся 1. Контроль: сброс `esptool --after hard_reset` — `queued` 2 (E305 на
+внешний сброс ставится). Экран не осматривали (нужен человек).
 
 ### Ручная проверка входа (ожидает человека)
 

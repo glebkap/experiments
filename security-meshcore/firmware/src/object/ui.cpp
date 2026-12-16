@@ -29,6 +29,7 @@ const Glyph kCyr[] = {
     {0x0432, {0x7C, 0x54, 0x54, 0x54, 0x28}},   // в
     {0x0434, {0xC0, 0x7C, 0x44, 0x7C, 0xC0}},   // д
     {0x0437, {0x28, 0x44, 0x54, 0x54, 0x28}},   // з
+    {0x0438, {0x7C, 0x20, 0x10, 0x08, 0x7C}},   // и
     {0x043A, {0x7C, 0x10, 0x28, 0x44, 0x00}},   // к
     {0x043D, {0x7C, 0x10, 0x10, 0x10, 0x7C}},   // н
     {0x0442, {0x04, 0x04, 0x7C, 0x04, 0x04}},   // т
@@ -163,7 +164,9 @@ void Ui::compose(const UiView& v) {
   snprintf(s, sizeof s, "объект %u", (unsigned)v.object);
   text(0, 0, s);
   for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) icon(1 + i * 18, 13, i, v.in[i], v.off[i]);
-  if (v.ever_acked) {
+  if (!v.radio_ok) {
+    snprintf(s, sizeof s, "радио: отказ");
+  } else if (v.ever_acked) {
     unsigned long age = v.ack_age_s > 999999 ? 999999 : (unsigned long)v.ack_age_s;
     snprintf(s, sizeof s, "связь: %lu с назад", age);
   } else {

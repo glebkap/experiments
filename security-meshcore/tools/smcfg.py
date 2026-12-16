@@ -325,7 +325,7 @@ def main(argv=None):
     s.add_argument("port")
     s.set_defaults(fn=lambda a: _run(a.port, {"cmd": "get"}))
 
-    s = sub.add_parser("state", help="состояние входов и связи")
+    s = sub.add_parser("state", help="состояние входов, связи и радио")
     s.add_argument("port")
     s.add_argument("--watch", action="store_true", help="повторять каждую секунду до Ctrl-C")
     s.set_defaults(fn=cmd_state)

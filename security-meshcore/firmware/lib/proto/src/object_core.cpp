@@ -37,12 +37,12 @@ ObjectCore::ObjectCore(const ObjectCfg& cfg, const KeyPair& dev, const uint8_t b
                        Radio& radio, Rng& rng, KvStore& kv)
     : cfg_(cfg), radio_(radio), rng_(rng), sess_(dev, base_pub, rng), q_(kv), in_(cfg.in, *this) {}
 
-void ObjectCore::begin(uint32_t now_ms) {
+void ObjectCore::begin(uint32_t now_ms, bool queue_restart) {
   now_ = now_ms;
   begun_ = true;
   test_from_ = now_ms;
-  emit(QUAL_EVENT, kCodeRestart, 0, 0);
-  // Очередь, восстановленная из flash, уходит и при отказе записи E305.
+  if (queue_restart) emit(QUAL_EVENT, kCodeRestart, 0, 0);
+  // Очередь, восстановленная из flash, уходит и при отказе записи E305 (и без него).
   if (q_.size() > 0 && !pending_) arm(now_ms, 0);
   service(now_ms);
 }

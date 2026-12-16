@@ -536,6 +536,29 @@ void test_ack_ahead_of_numbering_resyncs_then_delivers() {
   TEST_ASSERT_EQUAL_UINT32(54, r.reports.back().ev[0].evno);
 }
 
+// Запуск после самоперезапуска ради радио: E305 не ставится, восстановленная очередь уходит.
+void test_begin_without_restart_event() {
+  const Event ev[1] = {{7, QUAL_EVENT, 130, 1, 5}};
+  Rig r(defaultCfg(), 1000, evqBlob(ev, 1));
+  r.core.begin(r.now, false);
+  r.pump();
+  TEST_ASSERT_EQUAL(1, r.reports.size());
+  TEST_ASSERT_EQUAL(1, r.reports[0].count);
+  TEST_ASSERT_EQUAL_UINT32(7, r.reports[0].ev[0].evno);
+  TEST_ASSERT_EQUAL(0, r.countCode(305));
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+
+  Rig q;                            // пустая очередь: эфир молчит
+  q.core.begin(q.now, false);
+  q.pump();
+  q.run(60000);
+  TEST_ASSERT_EQUAL(0, q.radio.sent.size());
+  TEST_ASSERT_EQUAL(0, q.core.status().queued);
+  q.button();                       // дальше прибор работает как обычно
+  TEST_ASSERT_EQUAL(1, q.countCode(601));
+  TEST_ASSERT_EQUAL_UINT32(1, q.reports.back().ev[0].evno);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -554,5 +577,6 @@ int main(int, char**) {
   RUN_TEST(test_invalid_cfg_rejected);
   RUN_TEST(test_no_progress_ack_changes_only_contact_time);
   RUN_TEST(test_ack_ahead_of_numbering_resyncs_then_delivers);
+  RUN_TEST(test_begin_without_restart_event);
   return UNITY_END();
 }

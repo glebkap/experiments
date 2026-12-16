@@ -18,7 +18,8 @@
 // - NOSESS: сразу HS1, но не чаще раза в 60 с; unanswered не меняется.
 // - Событие, которое отчёт не может нести, не ставится в очередь; такое же событие
 //   во главе восстановленной очереди удаляется. DATA несёт самый длинный годный префикс.
-// - begin(): восстановленная из flash очередь передаётся, даже если запись E305 не удалась.
+// - begin(): восстановленная из flash очередь передаётся, даже если запись E305 не удалась
+//   или E305 не ставится (queue_restart == false).
 // Время — только беззнаковые разности uint32_t (переполнение millis() безопасно).
 #pragma once
 
@@ -59,7 +60,9 @@ class ObjectCore : private EventSink {
   ObjectCore(const ObjectCore&) = delete;
   ObjectCore& operator=(const ObjectCore&) = delete;
 
-  void begin(uint32_t now_ms);                       // событие E305, раздел 0, зона 0
+  // Запуск: событие E305 (раздел 0, зона 0), если queue_restart; false — запуск после
+  // самоперезапуска ради повторной попытки радио (не новое событие для ЦО).
+  void begin(uint32_t now_ms, bool queue_restart = true);
   void onSample(uint8_t idx, uint16_t mv, uint32_t now_ms);
   void onBattery(uint16_t mv, uint32_t now_ms);      // E302 при падении ниже порога, R302 при возврате выше порог+200 мВ
   void onButton(uint32_t now_ms);                    // E601
