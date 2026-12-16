@@ -202,6 +202,40 @@ void test_rejected_send_blocks_until_tick() {
   TEST_ASSERT_EQUAL(1, count(s.out, LINE));
 }
 
+// Новая строка (событие, контроль связи) — writeNew, повтор (после 0x15 и после 2 с) — write.
+namespace {
+struct CallLog : MemStream {
+  std::string calls;   // по символу на запись: N — writeNew, R — write; h/e — контроль связи/событие
+  size_t write(const uint8_t* p, size_t n) override {
+    calls += 'R';
+    calls += (n > 0 && p[0] == '1') ? 'h' : 'e';
+    return MemStream::write(p, n);
+  }
+  size_t writeNew(const uint8_t* p, size_t n) override {
+    calls += 'N';
+    calls += (n > 0 && p[0] == '1') ? 'h' : 'e';
+    return MemStream::write(p, n);
+  }
+};
+}  // namespace
+
+void test_new_lines_use_writeNew_repeats_use_write() {
+  CallLog s;
+  SurgardLink l(s, 1, 1);
+  l.tick(0);                   // контроль связи
+  s.feed("\x06");
+  l.tick(100);
+  l.send(123, mk());           // событие
+  l.tick(200);
+  s.feed("\x15");
+  l.tick(300);                 // повтор после 0x15
+  l.tick(2300);                // повтор после 2 с без ответа
+  s.feed("\x06");
+  TEST_ASSERT_TRUE(l.tick(2400));
+  l.tick(30000);               // очередной контроль связи
+  TEST_ASSERT_EQUAL_STRING("NhNeReReNh", s.calls.c_str());
+}
+
 void test_clock_wrap() {
   MemStream s;
   SurgardLink l(s, 1, 1);
@@ -230,6 +264,7 @@ int main() {
   RUN_TEST(test_unformattable_event_dropped);
   RUN_TEST(test_stale_ack_before_send_not_taken);
   RUN_TEST(test_rejected_send_blocks_until_tick);
+  RUN_TEST(test_new_lines_use_writeNew_repeats_use_write);
   RUN_TEST(test_clock_wrap);
   return UNITY_END();
 }

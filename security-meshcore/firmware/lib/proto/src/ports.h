@@ -27,7 +27,12 @@ struct KvStore {
 
 // Байтовый поток (USB-последовательный порт, ЦО).
 struct ByteStream {
+  // Повтор строки, переданной последним writeNew (или первым write, если writeNew ещё не было).
   virtual size_t write(const uint8_t* p, size_t n) = 0;
+  // Первая передача новой строки; следующие вызовы write повторяют эту же строку. Новая она или
+  // повтор, говорит вызывающий: по содержимому их не различают (у двух разных событий строки
+  // бывают побайтно равны).
+  virtual size_t writeNew(const uint8_t* p, size_t n) { return write(p, n); }
   virtual int read() = 0;  // -1, если пусто
 };
 

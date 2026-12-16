@@ -6,7 +6,6 @@ namespace sm {
 
 HostGate::HostGate(HostFifo& f) : fifo_(f) {
   memset(held_, 0, sizeof held_);
-  memset(last_, 0, sizeof last_);
 }
 
 void HostGate::observeTake() {
@@ -30,27 +29,40 @@ void HostGate::consumeAll() {
 
 bool HostGate::putLine(const uint8_t* p, size_t n) {
   if (!fifo_.put(p, n)) return false;
-  memcpy(last_, p, n);
-  last_len_ = n;
   if (unanswered_ < UINT16_MAX) unanswered_++;
   taken_ = false;
   return true;
 }
 
-size_t HostGate::write(const uint8_t* p, size_t n) {
-  if (p == nullptr || n == 0 || n > kMaxLine) return 0;
-  observeTake();
-  expireWait();
-  bool same = n == last_len_ && memcmp(p, last_, n) == 0;
-  if (same && unanswered_ > 0) {   // R5: повтор последней строки
-    held_len_ = 0;
-    if (!fifo_.free() || putLine(p, n)) return n;
-  } else if (held_len_ == 0 && unanswered_ == 0 && fifo_.free() && putLine(p, n)) {
-    return n;                      // R4: можно сразу
-  }
+void HostGate::hold(const uint8_t* p, size_t n) {
   memcpy(held_, p, n);             // R1/R4: ждёт (заменяет прежнюю ждущую)
   held_len_ = n;
   pump(now_);
+}
+
+size_t HostGate::writeNew(const uint8_t* p, size_t n) {
+  if (p == nullptr || n == 0 || n > kMaxLine) return 0;
+  started_ = true;
+  observeTake();
+  expireWait();
+  if (held_len_ == 0 && unanswered_ == 0 && fifo_.free() && putLine(p, n)) return n;   // R4
+  hold(p, n);
+  return n;
+}
+
+size_t HostGate::write(const uint8_t* p, size_t n) {
+  if (!started_) return writeNew(p, n);
+  if (p == nullptr || n == 0 || n > kMaxLine) return 0;
+  observeTake();
+  expireWait();
+  if (held_len_ == 0) {
+    if (unanswered_ > 0) {         // R5: повтор строки, на которую ждём ответ
+      if (!fifo_.free() || putLine(p, n)) return n;
+    } else if (fifo_.free() && putLine(p, n)) {
+      return n;
+    }
+  }
+  hold(p, n);                      // ждущая строка — эта же: остаётся ждущей
   return n;
 }
 

@@ -67,7 +67,7 @@ void SurgardLink::send(uint16_t object, const Event& e) {
     return;
   }
   while (host_.read() >= 0) {}  // устаревшие байты не относятся к новому событию
-  host_.write(pending_, SG_LINE_LEN);
+  host_.writeNew(pending_, SG_LINE_LEN);
   state_ = EVENT;
   fresh_ = true;
 }
@@ -103,7 +103,8 @@ bool SurgardLink::tick(uint32_t now) {
   if (state_ == IDLE && (!hb_started_ || (uint32_t)(now - last_hb_) >= HEARTBEAT_MS)) {
     uint8_t hb[SG_LINE_LEN];
     if (formatHeartbeat(rr_, line_, hb) == SG_LINE_LEN) {
-      writeLine(hb, now);
+      host_.writeNew(hb, SG_LINE_LEN);   // новая строка; writeLine — только повторы события
+      sent_at_ = now;
       state_ = HB_WAIT;
     }
     hb_started_ = true;
