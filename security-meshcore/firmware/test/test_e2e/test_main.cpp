@@ -527,6 +527,50 @@ static void test_random_frames_injected() {
   }
 }
 
+// Запись evq прибора пропала между двумя запусками (ключ тот же), базовый помнит прежний номер:
+// события после этого доходят до ЦО ровно по разу, кадров в эфире — ограниченное число.
+static void test_device_queue_lost_numbering_resyncs() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    w.addDevice(cfgFor(1001), seed * 100 + 1);
+    SimDevice& d = *w.devs[0];
+    Stimulus st;
+    FakeRng prng(seed * 31 + 5);
+    st.add(prng, 5, 1, 1 * kMin, 10 * kMin);
+    w.on_step = [&]() { st.apply(w); };
+    w.run(11 * kMin);
+    CHECK(w.settle(30 * kMin));
+    CHECK(d.seen >= 6);                         // базовый помнит номер не меньше 6
+
+    d.kv.del("evq");
+    w.restartDevice(0);
+    uint32_t restarted = w.now;
+    size_t lines = w.host.events().size();
+    size_t frames = w.up.n_sent;
+    Stimulus st2;
+    FakeRng prng2(seed * 31 + 6);
+    st2.add(prng2, 5, 1, w.now + 1 * kMin, w.now + 20 * kMin);
+    w.on_step = [&]() { st2.apply(w); };
+    w.run(21 * kMin);
+    CHECK(w.settle(30 * kMin));
+    CHECK(w.up.n_sent - frames <= 40);
+
+    // (код, зона) строк ЦО после перезапуска: E305, тревоги st2, тесты — каждое по разу.
+    std::multiset<std::pair<uint16_t, uint16_t>> exp, got;
+    exp.insert(std::make_pair((uint16_t)305, (uint16_t)0));
+    for (uint16_t z : st2.zones[1001]) exp.insert(std::make_pair((uint16_t)120, z));
+    for (uint32_t i = 0; i < (w.now - restarted) / (15 * kMin); i++)
+      exp.insert(std::make_pair((uint16_t)602, (uint16_t)0));
+    const std::vector<std::string> ev = w.host.events();
+    for (size_t i = lines; i < ev.size(); i++) {
+      CHECK_EQ(1001, (int)lineObject(ev[i]));
+      got.insert(std::make_pair(lineCode(ev[i]), lineZone(ev[i])));
+    }
+    CHECK(exp == got);
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_exactly_once_with_30pct_loss_both_ways);
@@ -539,5 +583,6 @@ int main(int, char**) {
   RUN_TEST(test_wrong_base_key_gets_nothing);
   RUN_TEST(test_recorded_traffic_replayed_after_base_restart);
   RUN_TEST(test_random_frames_injected);
+  RUN_TEST(test_device_queue_lost_numbering_resyncs);
   return UNITY_END();
 }

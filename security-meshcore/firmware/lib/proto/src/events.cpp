@@ -145,4 +145,21 @@ void EventQueue::ackUpTo(uint32_t evno) {
   kv_.put(kKey, b, len);
 }
 
+bool EventQueue::resyncAfter(uint32_t ack) {
+  if (ack <= last_ || ack > kLastEvno || kLastEvno - ack < count_) return false;
+  Event tmp[kMaxQueue];
+  for (size_t i = 0; i < count_; i++) {
+    tmp[i] = q_[i];
+    tmp[i].evno = ack + 1 + (uint32_t)i;
+  }
+  uint32_t last = ack + (uint32_t)count_;
+  // Как в push: RAM меняется только после успешной записи.
+  uint8_t b[kBlobMax];
+  size_t len = serialize(b, tmp, count_, last);
+  if (!kv_.put(kKey, b, len)) return false;
+  for (size_t i = 0; i < count_; i++) q_[i] = tmp[i];
+  last_ = last;
+  return true;
+}
+
 }  // namespace sm

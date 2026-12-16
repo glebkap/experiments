@@ -54,6 +54,8 @@ struct Rig {
   ObjectCore core;
   uint32_t now;
   bool answers = true;
+  uint32_t ack_once = 0;           // не 0 — следующий ACK несёт этот номер (базовый помнит больший)
+  uint32_t last_sid = 0;           // sid последнего принятого DATA
   size_t seen = 0;                 // кадры радио, уже обработанные стендом
   std::vector<uint32_t> times;     // момент отправки каждого кадра
   std::vector<Report> reports;
@@ -86,7 +88,10 @@ struct Rig {
         TEST_ASSERT_EQUAL(1234, object);
         TEST_ASSERT_TRUE(r.count > 0);
         reports.push_back(r);
-        size_t n = base.sealAck(d.sid, r.ev[r.count - 1].evno, out);
+        last_sid = d.sid;
+        uint32_t ack = ack_once != 0 ? ack_once : r.ev[r.count - 1].evno;
+        ack_once = 0;
+        size_t n = base.sealAck(d.sid, ack, out);
         TEST_ASSERT_TRUE(n > 0);
         core.onFrame(out, n, now);
       }
@@ -480,6 +485,57 @@ void test_invalid_cfg_rejected() {
   TEST_ASSERT_TRUE(validObjectCfg(c));
 }
 
+// ACK, который ничего не удаляет из непустой очереди (повтор старого): меняется только время
+// последней связи — без немедленной передачи, таймер повтора прежний.
+void test_no_progress_ack_changes_only_contact_time() {
+  Rig r;
+  r.begin();                        // E305 (evno 1) доставлен
+  r.answers = false;
+  r.button();                       // E601 (evno 2) в DATA, базовый не слышит
+  size_t n = r.radio.sent.size();
+  uint32_t t_data = r.times.back();
+  r.run(5000);
+  uint8_t ack[kMaxFrame];
+  size_t al = r.base.sealAck(r.last_sid, 1, ack);   // повтор подтверждения E305
+  TEST_ASSERT_TRUE(al > 0);
+  r.core.onFrame(ack, al, r.now);
+  r.pump();
+  TEST_ASSERT_EQUAL(n, r.radio.sent.size());
+  TEST_ASSERT_EQUAL(1, r.core.status().queued);
+  TEST_ASSERT_EQUAL_UINT32(r.now, r.core.status().last_ack_ms);
+  for (int i = 0; i < 200 && r.radio.sent.size() == n; i++) r.run(100);
+  TEST_ASSERT_EQUAL(n + 1, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kData, r.type(n));
+  uint32_t gap = r.times[n] - t_data;   // от DATA, а не от ACK
+  TEST_ASSERT_TRUE(gap >= 8000 && gap <= 10100);
+}
+
+// ACK с номером больше последнего выданного: нумерация отстала от базового. Очередь
+// перенумеровывается с ack + 1 и сразу уходит, как после обычного ACK; эфир затихает.
+void test_ack_ahead_of_numbering_resyncs_then_delivers() {
+  const Event ev[2] = {{1, QUAL_EVENT, 130, 1, 5}, {2, QUAL_EVENT, 120, 2, 7}};
+  Rig r(defaultCfg(), 1000, evqBlob(ev, 2));
+  r.ack_once = 50;                  // базовый помнит номер 50 для этого ключа
+  r.begin();                        // HS1, HS2, DATA [1, 2, 3], ACK 50, DATA [51, 52, 53], ACK 53
+  TEST_ASSERT_EQUAL(2, r.reports.size());
+  TEST_ASSERT_EQUAL_UINT32(1, r.reports[0].ev[0].evno);
+  const Report& rep = r.reports[1];
+  TEST_ASSERT_EQUAL(3, rep.count);
+  TEST_ASSERT_EQUAL_UINT32(51, rep.ev[0].evno);
+  TEST_ASSERT_EQUAL(130, rep.ev[0].code);
+  TEST_ASSERT_EQUAL(5, rep.ev[0].zone);
+  TEST_ASSERT_EQUAL_UINT32(52, rep.ev[1].evno);
+  TEST_ASSERT_EQUAL(120, rep.ev[1].code);
+  TEST_ASSERT_EQUAL_UINT32(53, rep.ev[2].evno);
+  expectEvent(rep.ev[2], QUAL_EVENT, 305);
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+  size_t n = r.radio.sent.size();
+  r.run(60000);
+  TEST_ASSERT_EQUAL(n, r.radio.sent.size());
+  r.button();
+  TEST_ASSERT_EQUAL_UINT32(54, r.reports.back().ev[0].evno);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -496,5 +552,7 @@ int main(int, char**) {
   RUN_TEST(test_poison_event_does_not_block_queue);
   RUN_TEST(test_restored_queue_sent_when_boot_push_fails);
   RUN_TEST(test_invalid_cfg_rejected);
+  RUN_TEST(test_no_progress_ack_changes_only_contact_time);
+  RUN_TEST(test_ack_ahead_of_numbering_resyncs_then_delivers);
   return UNITY_END();
 }

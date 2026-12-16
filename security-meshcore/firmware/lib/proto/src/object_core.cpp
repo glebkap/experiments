@@ -87,11 +87,19 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
         pending_ = false;
       }
       break;
-    case ObjectSession::Rx::Ack:
-      q_.ackUpTo(evno);
-      unanswered_ = 0;
+    case ObjectSession::Rx::Ack: {
       ever_acked_ = true;
       last_ack_ms_ = now_ms;
+      size_t before = q_.size();
+      bool progress;
+      if (evno > q_.lastEvno()) {
+        progress = q_.resyncAfter(evno);   // нумерация отстала от базового
+      } else {
+        q_.ackUpTo(evno);
+        progress = q_.size() < before;
+      }
+      if (!progress && before > 0) break;   // повтор старого ACK: только время связи
+      unanswered_ = 0;
       dropBadHead();
       if (q_.size() > 0) {
         sendData(now_ms);
@@ -100,6 +108,7 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
         pending_ = false;
       }
       break;
+    }
     case ObjectSession::Rx::NoSession:
       if (!have_nosess_ || now_ms - last_nosess_ms_ >= kNoSessGapMs) {
         have_nosess_ = true;

@@ -278,6 +278,71 @@ void test_evno_counter_exhausted() {
   TEST_ASSERT_EQUAL(0, q.size());
 }
 
+// Подтверждён номер больше выданного: очередь перенумеровывается с ack + 1 и записывается.
+void test_resync_renumbers_and_persists() {
+  MemKv kv;
+  EventQueue q(kv);
+  q.push(QUAL_EVENT, 130, 1, 1);
+  q.push(QUAL_RESTORE, 120, 2, 7);
+  q.push(QUAL_EVENT, 305, 0, 0);
+  q.ackUpTo(1);
+  TEST_ASSERT_EQUAL(2, q.size());
+  TEST_ASSERT_FALSE(q.resyncAfter(3));   // не больше выданного — не рассинхронизация
+  TEST_ASSERT_FALSE(q.resyncAfter(2));
+  TEST_ASSERT_TRUE(q.resyncAfter(40));
+  TEST_ASSERT_EQUAL_UINT32(42, q.lastEvno());
+  Event e[2];
+  TEST_ASSERT_EQUAL(2, q.peek(e, 2));
+  TEST_ASSERT_EQUAL_UINT32(41, e[0].evno);
+  TEST_ASSERT_EQUAL(QUAL_RESTORE, e[0].qual);
+  TEST_ASSERT_EQUAL(120, e[0].code);
+  TEST_ASSERT_EQUAL(2, e[0].part);
+  TEST_ASSERT_EQUAL(7, e[0].zone);
+  TEST_ASSERT_EQUAL_UINT32(42, e[1].evno);
+  TEST_ASSERT_EQUAL(305, e[1].code);
+  TEST_ASSERT_EQUAL_UINT32(43, q.push(QUAL_EVENT, 601, 0, 0));
+  // После перезапуска — те же номера.
+  EventQueue q2(kv);
+  TEST_ASSERT_EQUAL(3, q2.size());
+  TEST_ASSERT_EQUAL_UINT32(43, q2.lastEvno());
+  Event f[3];
+  q2.peek(f, 3);
+  TEST_ASSERT_EQUAL_UINT32(41, f[0].evno);
+  TEST_ASSERT_EQUAL_UINT32(43, f[2].evno);
+  // Обычные подтверждения дальше работают по новым номерам.
+  q2.ackUpTo(42);
+  TEST_ASSERT_EQUAL(1, q2.size());
+}
+
+void test_resync_empty_queue_adopts_number() {
+  MemKv kv;
+  EventQueue q(kv);
+  TEST_ASSERT_TRUE(q.resyncAfter(17));
+  TEST_ASSERT_EQUAL(0, q.size());
+  TEST_ASSERT_EQUAL_UINT32(17, q.lastEvno());
+  EventQueue q2(kv);
+  TEST_ASSERT_EQUAL_UINT32(18, q2.push(QUAL_EVENT, 130, 1, 1));
+}
+
+void test_resync_failure_changes_nothing() {
+  MemKv kv;
+  EventQueue q(kv);
+  q.push(QUAL_EVENT, 130, 1, 1);
+  q.push(QUAL_EVENT, 130, 1, 2);
+  kv.fail_puts = true;
+  TEST_ASSERT_FALSE(q.resyncAfter(10));
+  kv.fail_puts = false;
+  TEST_ASSERT_EQUAL_UINT32(2, q.lastEvno());
+  Event e[1];
+  q.peek(e, 1);
+  TEST_ASSERT_EQUAL_UINT32(1, e[0].evno);
+  // Новые номера не помещаются под 0xFFFFFFFE.
+  TEST_ASSERT_FALSE(q.resyncAfter(0xFFFFFFFDu));
+  TEST_ASSERT_FALSE(q.resyncAfter(0xFFFFFFFFu));
+  TEST_ASSERT_TRUE(q.resyncAfter(0xFFFFFFFCu));
+  TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFEu, q.lastEvno());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_report_roundtrip_8_events);
@@ -295,5 +360,8 @@ int main() {
   RUN_TEST(test_corrupt_blob_treated_as_missing);
   RUN_TEST(test_load_into_smaller_capacity_keeps_newest);
   RUN_TEST(test_evno_counter_exhausted);
+  RUN_TEST(test_resync_renumbers_and_persists);
+  RUN_TEST(test_resync_empty_queue_adopts_number);
+  RUN_TEST(test_resync_failure_changes_nothing);
   return UNITY_END();
 }
