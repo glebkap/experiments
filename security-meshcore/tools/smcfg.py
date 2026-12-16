@@ -4,7 +4,7 @@
   smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14
   smcfg.py info PORT
   smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1
-  smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json]
+  smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json] [--drop-queue]
   smcfg.py get PORT
   smcfg.py state PORT [--watch]
   smcfg.py erase PORT
@@ -208,8 +208,8 @@ def request(port, obj, timeout=REPLY_TIMEOUT_S):
         s.close()
 
 
-def _run(port, obj):
-    """Запрос и вывод ответа; код выхода."""
+def _run(port, obj, explain=None):
+    """Запрос и вывод ответа; код выхода. explain(ответ) — пояснение к отказу или None."""
     try:
         r = request(port, obj)
     except (serial.SerialException, OSError) as e:
@@ -220,6 +220,9 @@ def _run(port, obj):
         return 2
     if r.get("ok") is not True:
         print("ошибка: %s" % r.get("err", "?"), file=sys.stderr)
+        hint = explain(r) if explain is not None else None
+        if hint:
+            print(hint, file=sys.stderr)
         return 1
     print(json.dumps(r, indent=2, ensure_ascii=False))
     return 0
@@ -276,7 +279,21 @@ def cmd_set_object(a):
         if not isinstance(cfg, dict):
             return _fail("%s: ожидается объект cfg" % a.config)
         cfg["object"] = a.object
-    return _run(a.port, {"cmd": "set", "net": a.net, "cfg": cfg})
+    req = {"cmd": "set", "net": a.net, "cfg": cfg}
+    if a.drop_queue:
+        req["queue"] = "drop"
+    return _run(a.port, req, _explain_set)
+
+
+def _explain_set(r):
+    if r.get("err") != "queue_not_empty":
+        return None
+    return ("В очереди прибора %s недоставленных событий, поднятых от прежнего номера объекта или "
+            "прежней сети; под новыми настройками они не уйдут.\n"
+            "Варианты:\n"
+            "  1) дождаться доставки: smcfg.py state PORT, пока link.queued не станет 0, и повторить;\n"
+            "  2) повторить с --drop-queue: эти события будут удалены и до ЦО не дойдут."
+            % r.get("queued", "?"))
 
 
 def cmd_state(a):
@@ -319,6 +336,8 @@ def main(argv=None):
     s.add_argument("--net", required=True)
     s.add_argument("--object", type=int, required=True, help="номер объекта 1…9999")
     s.add_argument("--config", help="JSON-файл в форме cfg")
+    s.add_argument("--drop-queue", action="store_true",
+                   help="при смене номера объекта или сети удалить недоставленные события")
     s.set_defaults(fn=cmd_set_object)
 
     s = sub.add_parser("get", help="прочитать настройки объектового прибора")

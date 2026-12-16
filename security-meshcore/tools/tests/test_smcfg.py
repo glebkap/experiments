@@ -188,3 +188,23 @@ def test_provision_base_checks_pair_locally(device, capsys):
                            "rr": 2, "line": 3}]
     out = capsys.readouterr()
     assert secret[5:] not in out.out and secret[5:] not in out.err
+
+
+def test_set_object_drop_queue_sends_field(device):
+    net = make_net(b"\x05" * 32)
+    d = device({"ok": True, "dev_pub": "ab" * 32})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "456", "--drop-queue"])
+    assert rc == 0
+    assert d.requests == [{"cmd": "set", "net": net, "cfg": smcfg.default_cfg(456), "queue": "drop"}]
+
+
+def test_set_object_queue_not_empty_explains(device, capsys):
+    net = make_net(b"\x05" * 32)
+    d = device({"ok": False, "err": "queue_not_empty", "queued": 3})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "456"])
+    assert rc != 0
+    assert d.requests == [{"cmd": "set", "net": net, "cfg": smcfg.default_cfg(456)}]
+    err = capsys.readouterr().err
+    assert "3" in err
+    assert "--drop-queue" in err
+    assert "link.queued" in err

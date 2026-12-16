@@ -132,6 +132,12 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
   service(now_ms);
 }
 
+bool ObjectCore::dropQueue() {
+  if (!q_.clear()) return false;
+  pending_ = false;   // передавать нечего
+  return true;
+}
+
 void ObjectCore::tick(uint32_t now_ms) {
   now_ = now_ms;
   service(now_ms);

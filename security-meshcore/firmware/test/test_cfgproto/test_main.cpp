@@ -27,7 +27,12 @@ struct StubHandlers : CfgHandlers {
   NetCode prov_net;
   uint8_t prov_rr = 0, prov_line = 0;
   bool fail_store = false;
+  size_t queued = 0;                 // события в очереди прибора
+  bool fail_drop = false;
+  size_t queued_at_save = 99;        // queued в момент последнего saveObject
+  std::string log;                   // порядок drop/save
   int loads = 0, saves = 0, pubs = 0, ensures = 0, states = 0, erases = 0, provs = 0, prov_checks = 0;
+  int queries = 0, drops = 0;
 
   bool loadObject(ObjectCfg* c, NetCode* n) override {
     loads++;
@@ -37,6 +42,8 @@ struct StubHandlers : CfgHandlers {
   }
   bool saveObject(const ObjectCfg& c, const NetCode& n) override {
     saves++;
+    log += "save;";
+    queued_at_save = queued;
     if (fail_store) return false;
     cfg = c; net = n; have_obj = true;
     return true;
@@ -65,7 +72,17 @@ struct StubHandlers : CfgHandlers {
     memcpy(prov_priv, priv, 32); prov_net = n; prov_rr = rr; prov_line = line; is_prov = true;
     return true;
   }
-  int calls() const { return loads + saves + pubs + ensures + states + erases + provs + prov_checks; }
+  size_t queuedEvents() override { queries++; return queued; }
+  bool dropQueue() override {
+    drops++;
+    log += "drop;";
+    if (fail_drop) return false;
+    queued = 0;
+    return true;
+  }
+  int calls() const {
+    return loads + saves + pubs + ensures + states + erases + provs + prov_checks + queries + drops;
+  }
 };
 
 static char out[4096];
@@ -132,9 +149,11 @@ static std::string cfgJson(const std::string& object = "1234", const std::string
   return s + "]}";
 }
 
-static std::string setReq(const std::string& cfg, const std::string& net) {
-  return "{\"cmd\":\"set\",\"net\":\"" + net + "\",\"cfg\":" + cfg + "}";
+static std::string setReq(const std::string& cfg, const std::string& net, const std::string& extra = "") {
+  return "{\"cmd\":\"set\",\"net\":\"" + net + "\",\"cfg\":" + cfg + extra + "}";
 }
+
+static const std::string kDrop = ",\"queue\":\"drop\"";
 
 void test_info_object_and_base() {
   StubHandlers h;
@@ -413,6 +432,117 @@ void test_small_out_buffer() {
   TEST_ASSERT_EQUAL(0, handleLine(req, strlen(req), false, "1.2.3", h, nullptr, 0));
 }
 
+// --- смена владельца (номер объекта или сеть) при непустой очереди ---
+
+// Прибор настроен как 1234 в сети kPriv, в очереди 3 события.
+static void configured(StubHandlers& h) {
+  JsonDocument d = reply(h, setReq(cfgJson("1234"), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  h.queued = 3;
+  h.saves = 0;
+  h.drops = 0;
+  h.log.clear();
+}
+
+void test_set_owner_change_with_queue_refused() {
+  StubHandlers h;
+  configured(h);
+  ObjectCfg before = h.cfg;
+  JsonDocument d = reply(h, setReq(cfgJson("456"), netStr()));   // другой номер
+  TEST_ASSERT_FALSE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("queue_not_empty", d["err"].as<const char*>());
+  TEST_ASSERT_EQUAL(3, d["queued"].as<int>());
+  TEST_ASSERT_EQUAL(0, h.saves);
+  TEST_ASSERT_EQUAL(0, h.drops);
+  TEST_ASSERT_EQUAL(3, h.queued);
+  TEST_ASSERT_EQUAL_MEMORY(&before, &h.cfg, sizeof before);
+
+  uint8_t other[32];
+  memset(other, 7, 32);
+  d = reply(h, setReq(cfgJson("1234"), netStr(netFor(other))));   // другая сеть, тот же номер
+  TEST_ASSERT_FALSE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("queue_not_empty", d["err"].as<const char*>());
+  TEST_ASSERT_EQUAL(3, d["queued"].as<int>());
+  TEST_ASSERT_EQUAL(0, h.saves);
+  TEST_ASSERT_EQUAL(0, h.drops);
+  NetCode want = netFor(kPriv);
+  TEST_ASSERT_EQUAL_MEMORY(want.base_pub, h.net.base_pub, 32);
+}
+
+void test_set_owner_change_with_drop_accepted() {
+  StubHandlers h;
+  configured(h);
+  JsonDocument d = reply(h, setReq(cfgJson("456"), netStr(), kDrop));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());   // сначала очередь, потом настройки
+  TEST_ASSERT_EQUAL(0, h.queued_at_save);
+  TEST_ASSERT_EQUAL_UINT16(456, h.cfg.object);
+
+  // drop без смены владельца и без событий — безвредно
+  h.log.clear();
+  d = reply(h, setReq(cfgJson("456"), netStr(), kDrop));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());
+
+  // смена владельца при пустой очереди — без вопросов; пустая очередь записывается заново
+  // (во flash могли остаться подтверждённые события, если их удаление не записалось)
+  h.log.clear();
+  d = reply(h, setReq(cfgJson("789"), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());
+}
+
+void test_set_drop_failure_stores_nothing() {
+  StubHandlers h;
+  configured(h);
+  h.fail_drop = true;
+  assertErr(h, setReq(cfgJson("456"), netStr(), kDrop), "store");
+  TEST_ASSERT_EQUAL(0, h.saves);
+  TEST_ASSERT_EQUAL_UINT16(1234, h.cfg.object);
+}
+
+// Входы и радио меняются свободно: очередь остаётся.
+void test_set_inputs_or_radio_only_keeps_queue() {
+  StubHandlers h;
+  configured(h);
+  std::string in4 = "{\"purpose\":\"burglary\",\"contact\":\"no\",\"zone\":42,\"part\":2,"
+                    "\"debounce_ms\":300,\"restore\":true,\"min_s\":30}";
+  JsonDocument d = reply(h, setReq(cfgJson("1234", in4), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL(0, h.drops);
+  TEST_ASSERT_EQUAL(3, h.queued);
+  TEST_ASSERT_TRUE(h.cfg.in[4].purpose == Purpose::Burglary);
+
+  NetCode radio = netFor(kPriv);   // та же сеть (base_pub), другие параметры радио
+  radio.freq_khz = 869500; radio.sf = 11; radio.tx_dbm = 2;
+  d = reply(h, setReq(cfgJson("1234"), netStr(radio)));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL(0, h.drops);
+  TEST_ASSERT_EQUAL(3, h.queued);
+  TEST_ASSERT_EQUAL_UINT32(869500, h.net.freq_khz);
+}
+
+// Без прежних настроек очередь ничья — удаляется без вопроса.
+void test_set_first_config_drops_stale_queue() {
+  StubHandlers h;
+  h.queued = 2;
+  JsonDocument d = reply(h, setReq(cfgJson("456"), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());
+  TEST_ASSERT_EQUAL(0, h.queued_at_save);
+}
+
+void test_set_bad_queue_value() {
+  StubHandlers h;
+  configured(h);
+  assertErr(h, setReq(cfgJson("456"), netStr(), ",\"queue\":\"keep\""), "bad_cfg:queue");
+  assertErr(h, setReq(cfgJson("456"), netStr(), ",\"queue\":1"), "bad_cfg:queue");
+  assertErr(h, setReq(cfgJson("1234"), netStr(), ",\"queue\":\"\""), "bad_cfg:queue");
+  TEST_ASSERT_EQUAL(0, h.saves);
+  TEST_ASSERT_EQUAL(0, h.drops);
+  TEST_ASSERT_EQUAL(3, h.queued);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_info_object_and_base);
@@ -433,5 +563,11 @@ int main() {
   RUN_TEST(test_provision_rejected_on_object_fw);
   RUN_TEST(test_secret_never_echoed);
   RUN_TEST(test_small_out_buffer);
+  RUN_TEST(test_set_owner_change_with_queue_refused);
+  RUN_TEST(test_set_owner_change_with_drop_accepted);
+  RUN_TEST(test_set_drop_failure_stores_nothing);
+  RUN_TEST(test_set_inputs_or_radio_only_keeps_queue);
+  RUN_TEST(test_set_first_config_drops_stale_queue);
+  RUN_TEST(test_set_bad_queue_value);
   return UNITY_END();
 }

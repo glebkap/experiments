@@ -578,6 +578,68 @@ void test_begin_without_restart_event() {
   TEST_ASSERT_EQUAL_UINT32(1, q.reports.back().ev[0].evno);
 }
 
+// dropQueue: очередь пуста (и во flash), нумерация продолжается с прежнего номера, эфир молчит.
+// Отказ записи — false, очередь прежняя.
+void test_drop_queue_keeps_numbering_and_persists() {
+  Rig r;
+  r.answers = false;
+  r.begin();                        // E305 — №1
+  r.button();                       // E601 — №2
+  r.button();                       // №3
+  TEST_ASSERT_EQUAL(3, r.core.status().queued);
+
+  r.kv.fail_puts = true;
+  TEST_ASSERT_FALSE(r.core.dropQueue());
+  TEST_ASSERT_EQUAL(3, r.core.status().queued);
+  {
+    EventQueue q(r.kv);
+    TEST_ASSERT_EQUAL(3, q.size());
+  }
+  r.kv.fail_puts = false;
+
+  TEST_ASSERT_TRUE(r.core.dropQueue());
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+  {
+    EventQueue q(r.kv);             // то же хранилище после перезапуска
+    TEST_ASSERT_EQUAL(0, q.size());
+    TEST_ASSERT_EQUAL_UINT32(3, q.lastEvno());
+  }
+  size_t n = r.radio.sent.size();
+  r.run(120000);
+  TEST_ASSERT_EQUAL(n, r.radio.sent.size());   // передавать нечего
+  TEST_ASSERT_EQUAL(0, r.reports.size());
+
+  r.answers = true;
+  r.button();                       // следующий номер — 4
+  TEST_ASSERT_EQUAL(1, r.reports.size());
+  TEST_ASSERT_EQUAL(1, r.reports[0].count);
+  TEST_ASSERT_EQUAL_UINT32(4, r.reports[0].ev[0].evno);
+  TEST_ASSERT_EQUAL(601, r.reports[0].ev[0].code);
+}
+
+// Удаление подтверждённых событий не записалось (ackUpTo не откатывает RAM): в RAM очередь пуста,
+// во flash события остались. dropQueue записывает пустую очередь — после перезапуска их нет.
+void test_drop_queue_clears_stale_flash_after_failed_ack_write() {
+  Rig r;
+  r.answers = false;
+  r.begin();
+  r.button();
+  TEST_ASSERT_EQUAL(2, r.core.status().queued);
+  r.kv.fail_puts = true;
+  r.answers = true;
+  r.run(60000);                     // ACK пришёл, запись удаления не удалась
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+  {
+    EventQueue q(r.kv);
+    TEST_ASSERT_EQUAL(2, q.size());
+  }
+  r.kv.fail_puts = false;
+  TEST_ASSERT_TRUE(r.core.dropQueue());
+  EventQueue q(r.kv);
+  TEST_ASSERT_EQUAL(0, q.size());
+  TEST_ASSERT_EQUAL_UINT32(2, q.lastEvno());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -598,5 +660,7 @@ int main(int, char**) {
   RUN_TEST(test_no_progress_ack_changes_only_contact_time);
   RUN_TEST(test_ack_ahead_of_numbering_resyncs_then_delivers);
   RUN_TEST(test_begin_without_restart_event);
+  RUN_TEST(test_drop_queue_keeps_numbering_and_persists);
+  RUN_TEST(test_drop_queue_clears_stale_flash_after_failed_ack_write);
   return UNITY_END();
 }

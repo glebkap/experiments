@@ -78,6 +78,7 @@ python smcfg.py state /dev/ttyACM0 --watch # входы, мВ, батарея, l
 python -m esptool --port /dev/ttyACM0 --after hard_reset chip_id
 python smcfg.py state /dev/ttyACM0         # queued вырос на 1 (событие запуска)
 python smcfg.py set-object /dev/ttyACM0 --net "$NET" --object 0     # bad_cfg:object, код 1
+python smcfg.py set-object /dev/ttyACM0 --net "$NET" --object 456   # queue_not_empty (N), код 1; с --drop-queue — принят
 python smcfg.py erase /dev/ttyACM0         # затем info: provisioned false, без dev_pub
 ```
 

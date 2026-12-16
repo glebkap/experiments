@@ -55,6 +55,11 @@ class EventQueue {
   // помещаются (> 0xFFFFFFFE) или запись не удалась.
   bool resyncAfter(uint32_t ack);
 
+  // Удаляет все события, последний выданный номер сохраняется (как ackUpTo(lastEvno()), но
+  // с проверкой записи). Как push: RAM меняется только после успешной записи; false — запись
+  // не удалась, очередь прежняя (и в RAM, и во flash).
+  bool clear();
+
   uint32_t lastEvno() const { return last_; }
 
   size_t size() const { return count_; }

@@ -165,6 +165,11 @@ void doInfo(bool is_base, const char* ver, CfgHandlers& h, JsonObject r) {
   }
 }
 
+// Смена владельца очереди: номер объекта или сеть (ключ базового) другие. События очереди
+// подняты от имени прежнего владельца и под новым не уходят: при непустой очереди set без
+// "queue":"drop" отклоняется. Без прежних настроек очередь ничья и удаляется без вопроса.
+// Порядок: сначала удаление очереди, потом запись настроек — обрыв питания между ними
+// оставляет прежние настройки с пустой очередью, но не новые с прежними событиями.
 void doSet(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
   NetCode net;
   ObjectCfg cfg;
@@ -174,8 +179,33 @@ void doSet(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
     strncat(err, field, sizeof err - strlen(err) - 1);
     return fail(r, err);
   }
+  bool drop = false;
+  JsonVariantConst q = req["queue"];
+  if (!q.isNull()) {
+    if (!q.is<const char*>() || strcmp(q.as<const char*>(), "drop") != 0) return fail(r, "bad_cfg:queue");
+    drop = true;
+  }
+  ObjectCfg old_cfg;
+  NetCode old_net;
+  if (!h.loadObject(&old_cfg, &old_net)) {
+    drop = true;   // очередь без известного владельца
+  } else if (old_cfg.object != cfg.object ||
+             memcmp(old_net.base_pub, net.base_pub, sizeof net.base_pub) != 0) {
+    size_t queued = drop ? 0 : h.queuedEvents();
+    if (queued > 0) {
+      fail(r, "queue_not_empty");
+      r["queued"] = (uint32_t)queued;
+      return;
+    }
+    // Пустая очередь всё равно записывается пустой: подтверждённые события, чьё удаление не
+    // записалось во flash (ackUpTo не откатывает RAM), не уйдут после перезапуска под новым
+    // владельцем.
+    drop = true;
+  }
   uint8_t pub[32];
-  if (!h.ensureDeviceKey() || !h.devicePub(pub) || !h.saveObject(cfg, net)) return fail(r, "store");
+  if (!h.ensureDeviceKey() || !h.devicePub(pub)) return fail(r, "store");
+  if (drop && !h.dropQueue()) return fail(r, "store");
+  if (!h.saveObject(cfg, net)) return fail(r, "store");
   char hx[65];
   hex32(pub, hx);
   r["dev_pub"] = hx;

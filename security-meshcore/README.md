@@ -77,6 +77,7 @@ python smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14
 python smcfg.py info PORT                                   # вид прошивки, настроен ли
 python smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1
 python smcfg.py set-object PORT --net SMN1-… --object 123 [--config файл.json]
+python smcfg.py set-object PORT --net SMN1-… --object 456 --drop-queue  # смена номера/сети с недоставленными событиями
 python smcfg.py get PORT
 python smcfg.py state PORT --watch
 python smcfg.py erase PORT                                  # только объектовый

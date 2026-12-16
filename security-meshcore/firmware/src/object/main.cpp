@@ -232,6 +232,20 @@ class Handlers final : public sm::CfgHandlers {
   }
 
   bool provisionBase(const uint8_t*, const sm::NetCode&, uint8_t, uint8_t) override { return false; }
+
+  // Очередь — у работающего ObjectCore; без него (прибор не настроен) — временная
+  // EventQueue над тем же хранилищем.
+  size_t queuedEvents() override {
+    if (core != nullptr) return core->status().queued;
+    sm::EventQueue q(kv);
+    return q.size();
+  }
+
+  bool dropQueue() override {
+    if (core != nullptr) return core->dropQueue();
+    sm::EventQueue q(kv);
+    return q.clear();
+  }
 } handlers;
 
 void onRadioFrame(const uint8_t* f, size_t n, void*) {
@@ -243,6 +257,8 @@ void serveUsb() {
   if (!usb.poll(line, sizeof line, &n)) return;
   size_t k = sm::handleLine(line, n, false, kVer, handlers, out, sizeof out);
   if (k > 0) usb.reply(out);   // 0 — ответ не уместился: запрос остаётся без ответа
+  // Перезапуск — в этом же вызове: после записи set ObjectCore больше не вызывается, и событие
+  // со старыми настройками (номер объекта, сеть) в очередь уже не попадёт.
   if (restart_pending) {
     Serial.flush();
     delay(100);   // последний пакет USB уходит к хосту

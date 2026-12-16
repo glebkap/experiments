@@ -12,10 +12,14 @@
 #include <string>
 #include <vector>
 
+#include <ArduinoJson.h>
+
 #include "../support/fakes.h"
 #include "../support/sim.h"
+#include "cfgproto.h"
 #include "events.h"
 #include "frames.h"
+#include "netcode.h"
 #include "object_core.h"
 #include "surgard.h"
 
@@ -571,6 +575,125 @@ static void test_device_queue_lost_numbering_resyncs() {
   }
 }
 
+// Настройка прибора модели по USB-протоколу — тем же путём, что в прошивке: handleLine и
+// обработчики, которые берут очередь у работающего ObjectCore. После успешного set прошивка
+// перезапускается — здесь это restartDevice.
+struct SimCfg : CfgHandlers {
+  SimDevice& d;
+  bool restart = false;
+  explicit SimCfg(SimDevice& dev) : d(dev) {}
+
+  static NetCode netOf(const uint8_t pub[32]) {
+    NetCode n;
+    memcpy(n.base_pub, pub, 32);
+    n.freq_khz = 868950; n.bw_hz100 = 1250; n.sf = 9; n.cr = 5; n.tx_dbm = 14;
+    return n;
+  }
+  bool loadObject(ObjectCfg* c, NetCode* n) override {
+    *c = d.cfg;
+    *n = netOf(d.base_pub);
+    return true;
+  }
+  bool saveObject(const ObjectCfg& c, const NetCode& n) override {
+    d.cfg = c;
+    memcpy(d.base_pub, n.base_pub, 32);
+    restart = true;
+    return true;
+  }
+  bool devicePub(uint8_t pub[32]) override {
+    memcpy(pub, d.kp.pub, 32);
+    return true;
+  }
+  bool ensureDeviceKey() override { return true; }
+  void fillState(JsonObject) override {}
+  bool eraseAll() override { return false; }
+  bool provisioned() override { return true; }
+  bool provisionBase(const uint8_t*, const NetCode&, uint8_t, uint8_t) override { return false; }
+  size_t queuedEvents() override { return d.core->status().queued; }
+  bool dropQueue() override { return d.core->dropQueue(); }
+};
+
+// set с cfg как у cfgFor(object); extra — дополнительные поля запроса.
+static JsonDocument setObject(SimCfg& h, const uint8_t base_pub[32], uint16_t object,
+                              const std::string& extra = "") {
+  char net[96];
+  TEST_ASSERT_TRUE(formatNetCode(SimCfg::netOf(base_pub), net, sizeof net) > 0);
+  std::string req = std::string("{\"cmd\":\"set\",\"net\":\"") + net + "\",\"cfg\":{\"object\":" +
+                    std::to_string(object) +
+                    ",\"test_min\":15,\"retries\":4,\"batt_mv\":0,\"screen_s\":0,\"inputs\":[";
+  for (int i = 0; i < 7; i++) {
+    if (i) req += ",";
+    req += "{\"purpose\":\"panic\",\"contact\":\"nc\",\"zone\":" + std::to_string(i + 1) +
+           ",\"part\":1,\"debounce_ms\":100,\"restore\":false,\"min_s\":0}";
+  }
+  req += "]}" + extra + "}";
+  char out[1024];
+  size_t n = handleLine(req.data(), req.size(), false, "t", h, out, sizeof out);
+  TEST_ASSERT_TRUE(n > 0);
+  JsonDocument d;
+  TEST_ASSERT_TRUE(deserializeJson(d, out, n) == DeserializationError::Ok);
+  return d;
+}
+
+static void pulse(World& w, SimDevice& d, uint8_t idx) {
+  d.mv[idx] = World::alarmMv(d.cfg.in[idx]);
+  w.run(1000);
+  d.mv[idx] = World::normalMv(d.cfg.in[idx]);
+  w.run(1000);
+}
+
+// Событие, поднятое объектом 123 и не доставленное, при смене номера на 456: без решения —
+// отказ; с "queue":"drop" — событие удалено и не приходит в ЦО ни как 456, ни как 123;
+// следующее событие приходит как 456 ровно один раз, с номером больше последнего у базового.
+static void test_reconfigure_object_number_with_queued_event() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    SimDevice& d = w.addDevice(cfgFor(123), seed * 100 + 1);
+    CHECK(w.settle(10 * kMin));                 // E305 доставлено, базовый помнит номер
+    uint32_t base_last = d.seen;
+    size_t lines = w.host.events().size();
+
+    w.up.loss = 1.0;                            // прибор вне связи
+    pulse(w, d, 0);                             // тревога зоны 1 — только в очереди прибора
+    size_t queued = d.core->status().queued;
+    CHECK(queued >= 1);
+    uint32_t dropped = d.seen;
+    CHECK(dropped > base_last);
+
+    SimCfg h(d);
+    JsonDocument r = setObject(h, w.base_kp.pub, 456);
+    CHECK(!r["ok"].as<bool>());
+    CHECK(r["err"] == "queue_not_empty");
+    CHECK_EQ((int)queued, r["queued"].as<int>());
+    CHECK(!h.restart);
+    CHECK_EQ(123, (int)d.cfg.object);
+    CHECK_EQ((int)queued, (int)d.core->status().queued);
+
+    r = setObject(h, w.base_kp.pub, 456, ",\"queue\":\"drop\"");
+    CHECK(r["ok"].as<bool>());
+    CHECK(h.restart);
+    CHECK_EQ(456, (int)d.cfg.object);
+    w.restartDevice(0);                         // прошивка перезапускается после set
+    w.up.loss = 0;
+    w.run(1 * kMin);
+    pulse(w, d, 2);                             // тревога зоны 3 — уже как 456
+    CHECK(w.settle(30 * kMin));
+
+    const std::vector<std::string> ev = w.host.events();
+    size_t alarms3 = 0;
+    for (size_t i = lines; i < ev.size(); i++) {
+      CHECK_EQ(456, (int)lineObject(ev[i]));
+      CHECK(!(lineCode(ev[i]) == 120 && lineZone(ev[i]) == 1));   // удалённое событие
+      if (lineCode(ev[i]) == 120 && lineZone(ev[i]) == 3) alarms3++;
+    }
+    CHECK_EQ(1, (int)alarms3);
+    for (const std::string& s : ev) CHECK(!(lineCode(s) == 120 && lineZone(s) == 1));
+    for (const Event& e : d.emitted)
+      if (e.code == 120 && e.zone == 3) CHECK(e.evno > dropped);
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_exactly_once_with_30pct_loss_both_ways);
@@ -584,5 +707,6 @@ int main(int, char**) {
   RUN_TEST(test_recorded_traffic_replayed_after_base_restart);
   RUN_TEST(test_random_frames_injected);
   RUN_TEST(test_device_queue_lost_numbering_resyncs);
+  RUN_TEST(test_reconfigure_object_number_with_queued_event);
   return UNITY_END();
 }

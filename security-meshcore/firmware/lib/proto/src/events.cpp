@@ -162,4 +162,12 @@ bool EventQueue::resyncAfter(uint32_t ack) {
   return true;
 }
 
+bool EventQueue::clear() {
+  uint8_t b[kBlobMax];
+  size_t len = serialize(b, q_, 0, last_);
+  if (!kv_.put(kKey, b, len)) return false;
+  count_ = 0;
+  return true;
+}
+
 }  // namespace sm

@@ -97,6 +97,8 @@ class Handlers final : public sm::CfgHandlers {
   bool ensureDeviceKey() override { return false; }
   void fillState(JsonObject) override {}
   bool eraseAll() override { return false; }
+  size_t queuedEvents() override { return 0; }
+  bool dropQueue() override { return true; }
 
   bool provisioned() override {
     sm::BaseCfg c;

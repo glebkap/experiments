@@ -69,6 +69,9 @@ class ObjectCore : private EventSink {
   void onFrame(const uint8_t* f, size_t n, uint32_t now_ms);
   void tick(uint32_t now_ms);
   ObjectStatus status() const;
+  // Удаляет все события очереди (перед сменой номера объекта или сети), нумерация
+  // сохраняется. false — запись не удалась, очередь прежняя.
+  bool dropQueue();
   Loop inputState(uint8_t idx) const;
 
  private:
