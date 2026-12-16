@@ -170,6 +170,10 @@ void test_restart_event_delivered_after_handshake() {
   TEST_ASSERT_EQUAL(1, r.reports[0].count);
   expectEvent(r.reports[0].ev[0], QUAL_EVENT, 305);
   TEST_ASSERT_EQUAL(0, r.reports[0].batt_mv);  // показаний батареи ещё не было
+  // Отчёт несёт эпоху очереди прибора (ту, что записана в evq).
+  EventQueue q(r.kv, g_rng);
+  TEST_ASSERT_TRUE(q.epoch() != 0);
+  TEST_ASSERT_EQUAL_HEX32(q.epoch(), r.reports[0].epoch);
 }
 
 void test_ack_empties_queue() {
@@ -551,6 +555,9 @@ void test_ack_ahead_of_numbering_resyncs_then_delivers() {
   r.begin();                        // HS1, HS2, DATA [1, 2, 3], ACK 50, DATA [51, 52, 53], ACK 53
   TEST_ASSERT_EQUAL(2, r.reports.size());
   TEST_ASSERT_EQUAL_UINT32(1, r.reports[0].ev[0].evno);
+  // Эпоха восстановленной очереди (из блоба) — в обоих отчётах, перенумерация её не меняет.
+  TEST_ASSERT_EQUAL_HEX32(0x0E0E0E0Eu, r.reports[0].epoch);
+  TEST_ASSERT_EQUAL_HEX32(0x0E0E0E0Eu, r.reports[1].epoch);
   const Report& rep = r.reports[1];
   TEST_ASSERT_EQUAL(3, rep.count);
   TEST_ASSERT_EQUAL_UINT32(51, rep.ev[0].evno);
