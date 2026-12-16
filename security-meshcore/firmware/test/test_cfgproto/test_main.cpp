@@ -30,9 +30,13 @@ struct StubHandlers : CfgHandlers {
   size_t queued = 0;                 // события в очереди прибора
   bool fail_drop = false;
   size_t queued_at_save = 99;        // queued в момент последнего saveObject
+  bool fail_save = false;            // saveObject отвечает false (ключ прибора создаётся)
+  bool running = false;              // работает ObjectCore с настройками run_cfg/run_net (RAM)
+  ObjectCfg run_cfg;
+  NetCode run_net;
   std::string log;                   // порядок drop/save
   int loads = 0, saves = 0, pubs = 0, ensures = 0, states = 0, erases = 0, provs = 0, prov_checks = 0;
-  int queries = 0, drops = 0;
+  int queries = 0, drops = 0, restarts = 0, runs = 0;
 
   bool loadObject(ObjectCfg* c, NetCode* n) override {
     loads++;
@@ -44,7 +48,7 @@ struct StubHandlers : CfgHandlers {
     saves++;
     log += "save;";
     queued_at_save = queued;
-    if (fail_store) return false;
+    if (fail_store || fail_save) return false;
     cfg = c; net = n; have_obj = true;
     return true;
   }
@@ -80,8 +84,16 @@ struct StubHandlers : CfgHandlers {
     queued = 0;
     return true;
   }
+  bool runningObject(ObjectCfg* c, NetCode* n) override {
+    runs++;
+    if (!running) return false;
+    *c = run_cfg; *n = run_net;
+    return true;
+  }
+  void requestRestart() override { restarts++; log += "restart;"; }
   int calls() const {
-    return loads + saves + pubs + ensures + states + erases + provs + prov_checks + queries + drops;
+    return loads + saves + pubs + ensures + states + erases + provs + prov_checks + queries + drops +
+           restarts + runs;
   }
 };
 
@@ -441,6 +453,7 @@ static void configured(StubHandlers& h) {
   h.queued = 3;
   h.saves = 0;
   h.drops = 0;
+  h.restarts = 0;
   h.log.clear();
 }
 
@@ -474,7 +487,7 @@ void test_set_owner_change_with_drop_accepted() {
   configured(h);
   JsonDocument d = reply(h, setReq(cfgJson("456"), netStr(), kDrop));
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
-  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());   // сначала очередь, потом настройки
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", h.log.c_str());   // сначала очередь, потом настройки
   TEST_ASSERT_EQUAL(0, h.queued_at_save);
   TEST_ASSERT_EQUAL_UINT16(456, h.cfg.object);
 
@@ -482,14 +495,14 @@ void test_set_owner_change_with_drop_accepted() {
   h.log.clear();
   d = reply(h, setReq(cfgJson("456"), netStr(), kDrop));
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
-  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", h.log.c_str());
 
   // смена владельца при пустой очереди — без вопросов; пустая очередь записывается заново
   // (во flash могли остаться подтверждённые события, если их удаление не записалось)
   h.log.clear();
   d = reply(h, setReq(cfgJson("789"), netStr()));
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
-  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", h.log.c_str());
 }
 
 void test_set_drop_failure_stores_nothing() {
@@ -528,7 +541,7 @@ void test_set_first_config_drops_stale_queue() {
   h.queued = 2;
   JsonDocument d = reply(h, setReq(cfgJson("456"), netStr()));
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
-  TEST_ASSERT_EQUAL_STRING("drop;save;", h.log.c_str());
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", h.log.c_str());
   TEST_ASSERT_EQUAL(0, h.queued_at_save);
 }
 
@@ -541,6 +554,100 @@ void test_set_bad_queue_value() {
   TEST_ASSERT_EQUAL(0, h.saves);
   TEST_ASSERT_EQUAL(0, h.drops);
   TEST_ASSERT_EQUAL(3, h.queued);
+}
+
+// --- настройки — одна запись; владелец — по настройкам работающего ядра ---
+
+// Запись не удалась после смены владельца (очередь уже удалена): store и перезапуск, как после
+// успешного set. Без смены владельца — store без перезапуска.
+void test_set_save_failure_after_owner_change_restarts() {
+  StubHandlers h;
+  configured(h);
+  h.fail_save = true;
+  assertErr(h, setReq(cfgJson("456"), netStr(), kDrop), "store");
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", h.log.c_str());
+  TEST_ASSERT_EQUAL(1, h.restarts);
+
+  uint8_t other[32];
+  memset(other, 7, 32);
+  h.log.clear();
+  h.restarts = 0;
+  assertErr(h, setReq(cfgJson("1234"), netStr(netFor(other))), "store");   // другая сеть, очередь пуста
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", h.log.c_str());
+
+  h.queued = 3;
+  h.log.clear();
+  h.restarts = 0;
+  std::string in4 = "{\"purpose\":\"burglary\",\"contact\":\"no\",\"zone\":42,\"part\":2,"
+                    "\"debounce_ms\":300,\"restore\":true,\"min_s\":30}";
+  assertErr(h, setReq(cfgJson("1234", in4), netStr()), "store");   // тот же владелец
+  TEST_ASSERT_EQUAL_STRING("save;", h.log.c_str());
+  TEST_ASSERT_EQUAL(0, h.restarts);
+  TEST_ASSERT_EQUAL(3, h.queued);
+
+  // без прежних настроек очередь ничья (удалена) — тоже перезапуск
+  StubHandlers f;
+  f.fail_save = true;
+  assertErr(f, setReq(cfgJson("456"), netStr()), "store");
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", f.log.c_str());
+}
+
+void test_set_success_requests_restart_refusal_does_not() {
+  StubHandlers h;
+  JsonDocument d = reply(h, setReq(cfgJson("1234"), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL(1, h.restarts);
+  TEST_ASSERT_EQUAL_STRING("drop;save;restart;", h.log.c_str());
+  h.queued = 3;
+  h.restarts = 0;
+  assertErr(h, setReq(cfgJson("456"), netStr()), "queue_not_empty");
+  TEST_ASSERT_EQUAL(0, h.restarts);
+  h.fail_drop = true;
+  assertErr(h, setReq(cfgJson("456"), netStr(), kDrop), "store");   // очередь не удалена
+  TEST_ASSERT_EQUAL(0, h.restarts);
+  TEST_ASSERT_EQUAL(1, h.saves);   // только первая настройка
+}
+
+// Работает ядро — владелец берётся из его настроек (RAM), flash не читается.
+void test_set_owner_taken_from_running_settings() {
+  StubHandlers h;
+  configured(h);
+  h.running = true;
+  h.run_cfg = h.cfg;   // ядро работает как 1234
+  h.run_net = h.net;
+  h.cfg.object = 456;  // во flash — 456 (запись с ошибкой всё же записалась)
+  h.loads = 0;
+  JsonDocument d = reply(h, setReq(cfgJson("456"), netStr()));
+  TEST_ASSERT_FALSE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("queue_not_empty", d["err"].as<const char*>());
+  TEST_ASSERT_EQUAL(0, h.drops);
+  TEST_ASSERT_EQUAL(0, h.saves);
+
+  d = reply(h, setReq(cfgJson("1234"), netStr()));   // владелец ядра тот же — очередь остаётся
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL(0, h.drops);
+  TEST_ASSERT_EQUAL(3, h.queued);
+  TEST_ASSERT_EQUAL(0, h.loads);
+}
+
+// Чтение настроек не удалось, но ядро работает: очередь не ничья.
+void test_set_failed_read_with_running_core_keeps_queue() {
+  StubHandlers h;
+  configured(h);
+  h.running = true;
+  h.run_cfg = h.cfg;
+  h.run_net = h.net;
+  h.have_obj = false;   // flash не читается
+  std::string in4 = "{\"purpose\":\"burglary\",\"contact\":\"no\",\"zone\":42,\"part\":2,"
+                    "\"debounce_ms\":300,\"restore\":true,\"min_s\":30}";
+  JsonDocument d = reply(h, setReq(cfgJson("1234", in4), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL(0, h.drops);
+  TEST_ASSERT_EQUAL(3, h.queued);
+
+  h.have_obj = false;
+  assertErr(h, setReq(cfgJson("456"), netStr()), "queue_not_empty");
+  TEST_ASSERT_EQUAL(0, h.drops);
 }
 
 int main() {
@@ -569,5 +676,9 @@ int main() {
   RUN_TEST(test_set_inputs_or_radio_only_keeps_queue);
   RUN_TEST(test_set_first_config_drops_stale_queue);
   RUN_TEST(test_set_bad_queue_value);
+  RUN_TEST(test_set_save_failure_after_owner_change_restarts);
+  RUN_TEST(test_set_success_requests_restart_refusal_does_not);
+  RUN_TEST(test_set_owner_taken_from_running_settings);
+  RUN_TEST(test_set_failed_read_with_running_core_keeps_queue);
   return UNITY_END();
 }

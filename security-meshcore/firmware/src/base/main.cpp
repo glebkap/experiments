@@ -93,6 +93,8 @@ class Handlers final : public sm::CfgHandlers {
  public:
   bool loadObject(sm::ObjectCfg*, sm::NetCode*) override { return false; }
   bool saveObject(const sm::ObjectCfg&, const sm::NetCode&) override { return false; }
+  bool runningObject(sm::ObjectCfg*, sm::NetCode*) override { return false; }
+  void requestRestart() override {}
   bool devicePub(uint8_t*) override { return false; }
   bool ensureDeviceKey() override { return false; }
   void fillState(JsonObject) override {}

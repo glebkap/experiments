@@ -168,8 +168,13 @@ void doInfo(bool is_base, const char* ver, CfgHandlers& h, JsonObject r) {
 // Смена владельца очереди: номер объекта или сеть (ключ базового) другие. События очереди
 // подняты от имени прежнего владельца и под новым не уходят: при непустой очереди set без
 // "queue":"drop" отклоняется. Без прежних настроек очередь ничья и удаляется без вопроса.
+// Прежний владелец — настройки работающего ядра (RAM); flash читается, только если ядро не
+// работает: ядро ставит события в очередь от своих настроек, а не от записанных.
 // Порядок: сначала удаление очереди, потом запись настроек — обрыв питания между ними
 // оставляет прежние настройки с пустой очередью, но не новые с прежними событиями.
+// После удаления очереди при смене владельца прибор перезапускается и при ошибке записи: какие
+// бы настройки ни оказались во flash, они начинают с пустой очередью, а ядро со старыми
+// настройками больше не ставит событий.
 void doSet(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
   NetCode net;
   ObjectCfg cfg;
@@ -187,8 +192,10 @@ void doSet(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
   }
   ObjectCfg old_cfg;
   NetCode old_net;
-  if (!h.loadObject(&old_cfg, &old_net)) {
+  bool owner_change = false;
+  if (!h.runningObject(&old_cfg, &old_net) && !h.loadObject(&old_cfg, &old_net)) {
     drop = true;   // очередь без известного владельца
+    owner_change = true;
   } else if (old_cfg.object != cfg.object ||
              memcmp(old_net.base_pub, net.base_pub, sizeof net.base_pub) != 0) {
     size_t queued = drop ? 0 : h.queuedEvents();
@@ -201,11 +208,16 @@ void doSet(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
     // записалось во flash (ackUpTo не откатывает RAM), не уйдут после перезапуска под новым
     // владельцем.
     drop = true;
+    owner_change = true;
   }
   uint8_t pub[32];
   if (!h.ensureDeviceKey() || !h.devicePub(pub)) return fail(r, "store");
   if (drop && !h.dropQueue()) return fail(r, "store");
-  if (!h.saveObject(cfg, net)) return fail(r, "store");
+  if (!h.saveObject(cfg, net)) {
+    if (owner_change) h.requestRestart();
+    return fail(r, "store");
+  }
+  h.requestRestart();
   char hx[65];
   hex32(pub, hx);
   r["dev_pub"] = hx;

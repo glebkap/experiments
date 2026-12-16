@@ -16,8 +16,12 @@ constexpr size_t kCfgMaxLine = 2048;   // длиннее — too_long без р�
 
 // Действия прошивки. Методы, не относящиеся к её виду, не вызываются.
 struct CfgHandlers {
-  virtual bool loadObject(ObjectCfg* c, NetCode* n) = 0;   // false — настроек нет
+  virtual bool loadObject(ObjectCfg* c, NetCode* n) = 0;   // false — настроек нет (во flash)
+  // Настройки — одна запись (сеть и cfg), одна запись в хранилище; false — ошибка записи
+  // (что во flash после неё — неизвестно).
   virtual bool saveObject(const ObjectCfg& c, const NetCode& n) = 0;
+  virtual bool runningObject(ObjectCfg* c, NetCode* n) = 0;   // false — ядро прибора не работает
+  virtual void requestRestart() = 0;   // перезапуск прибора после отправки ответа
   virtual bool devicePub(uint8_t pub[32]) = 0;             // false — ключа прибора нет
   virtual bool ensureDeviceKey() = 0;                      // создаёт ключ, если его нет
   virtual void fillState(JsonObject out) = 0;              // поля ответа на state

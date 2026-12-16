@@ -1,7 +1,8 @@
 // Объектовый прибор (Heltec WiFi LoRa 32 V4).
 // Без настроек — только USB-протокол настройки и «не настроен» на экране; с настройками —
 // ObjectCore (входы, батарея, кнопка, радио MeshCore) и USB-протокол.
-// После успешных set и erase прибор перезапускается: новое состояние берётся из flash.
+// После успешных set и erase прибор перезапускается: новое состояние берётся из flash. После
+// неудачной записи set, сменившего владельца очереди, — тоже (см. cfgproto.cpp, doSet).
 #include <Arduino.h>
 #include <cfgproto.h>
 #include <esp_attr.h>
@@ -27,13 +28,13 @@ constexpr uint16_t kDefaultScreenS = 60;
 
 // Ключи хранилища (evq — у EventQueue).
 constexpr char kKeyDev[] = "devkey";   // 32 байта закрытого ключа прибора
-constexpr char kKeyNet[] = "net";      // код сети в двоичном виде (43 байта, как SMN1-…)
-constexpr char kKeyCfg[] = "cfg";      // ObjectCfg, версия kCfgVersion
+constexpr char kKeySet[] = "objset";   // настройки: сеть и ObjectCfg одной записью, версия kSetVersion
 
-constexpr uint8_t kCfgVersion = 1;
+constexpr uint8_t kSetVersion = 2;
 constexpr size_t kInputRec = 12;
-constexpr size_t kCfgLen = 1 + 9 + kInputRec * sm::INPUT_COUNT;
-constexpr size_t kNetLen = sm::kNetCodeBinLen;   // запись net — двоичное тело кода сети
+constexpr size_t kNetLen = sm::kNetCodeBinLen;   // двоичное тело кода сети (как SMN1-…)
+constexpr size_t kCfgOff = 1 + kNetLen;          // начало полей ObjectCfg в записи
+constexpr size_t kSetLen = kCfgOff + 9 + kInputRec * sm::INPUT_COUNT;
 
 EspRng rng;
 NvsKv kv;
@@ -54,7 +55,8 @@ uint32_t started_ms = 0;
 
 MeshTransport* radio = nullptr;
 sm::ObjectCore* core = nullptr;
-sm::ObjectCfg cfg;
+sm::ObjectCfg cfg;   // настройки работающего ядра (при core != nullptr)
+sm::NetCode net;
 bool restart_pending = false;
 
 char line[sm::kCfgMaxLine + 16];
@@ -76,18 +78,22 @@ void put16(uint8_t* p, uint16_t v) {
 }
 uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
-// version u8 | object u16 | test_min u16 | retries u8 | batt_mv u16 | screen_s u16 |
+// Настройки — одна запись, пишется одним put (сеть и номер объекта не расходятся):
+// version u8 | net (kNetLen байт, двоичное тело кода сети) |
+// object u16 | test_min u16 | retries u8 | batt_mv u16 | screen_s u16 |
 // 7 × (purpose u8, contact u8, zone u16, part u8, debounce_ms u16, restore u8, min_s u16, code u16)
-void encodeCfg(const sm::ObjectCfg& c, uint8_t b[kCfgLen]) {
-  b[0] = kCfgVersion;
-  put16(b + 1, c.object);
-  put16(b + 3, c.test_period_min);
-  b[5] = c.fast_retries;
-  put16(b + 6, c.batt_low_mv);
-  put16(b + 8, c.screen_s);
+bool encodeSettings(const sm::ObjectCfg& c, const sm::NetCode& n, uint8_t rec[kSetLen]) {
+  rec[0] = kSetVersion;
+  if (!sm::encodeNetBin(n, rec + 1)) return false;
+  uint8_t* b = rec + kCfgOff;
+  put16(b + 0, c.object);
+  put16(b + 2, c.test_period_min);
+  b[4] = c.fast_retries;
+  put16(b + 5, c.batt_low_mv);
+  put16(b + 7, c.screen_s);
   for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
     const sm::InputCfg& x = c.in[i];
-    uint8_t* p = b + 10 + i * kInputRec;
+    uint8_t* p = b + 9 + i * kInputRec;
     p[0] = (uint8_t)x.purpose;
     p[1] = (uint8_t)x.contact;
     put16(p + 2, x.zone);
@@ -97,19 +103,23 @@ void encodeCfg(const sm::ObjectCfg& c, uint8_t b[kCfgLen]) {
     put16(p + 8, x.min_interval_s);
     put16(p + 10, x.custom_code);
   }
+  return true;
 }
 
-bool decodeCfg(const uint8_t* b, size_t n, sm::ObjectCfg* c) {
-  if (n != kCfgLen || b[0] != kCfgVersion) return false;
+bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCode* n) {
+  if (len != kSetLen || rec[0] != kSetVersion) return false;
+  sm::NetCode nc;
+  if (!sm::decodeNetBin(rec + 1, kNetLen, &nc)) return false;
+  const uint8_t* b = rec + kCfgOff;
   sm::ObjectCfg r;
   memset(&r, 0, sizeof r);
-  r.object = get16(b + 1);
-  r.test_period_min = get16(b + 3);
-  r.fast_retries = b[5];
-  r.batt_low_mv = get16(b + 6);
-  r.screen_s = get16(b + 8);
+  r.object = get16(b + 0);
+  r.test_period_min = get16(b + 2);
+  r.fast_retries = b[4];
+  r.batt_low_mv = get16(b + 5);
+  r.screen_s = get16(b + 7);
   for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
-    const uint8_t* p = b + 10 + i * kInputRec;
+    const uint8_t* p = b + 9 + i * kInputRec;
     if (p[0] > (uint8_t)sm::Purpose::Custom || p[1] > (uint8_t)sm::Contact::EOL2 || p[7] > 1) return false;
     sm::InputCfg& x = r.in[i];
     x.purpose = (sm::Purpose)p[0];
@@ -123,14 +133,14 @@ bool decodeCfg(const uint8_t* b, size_t n, sm::ObjectCfg* c) {
   }
   if (!sm::validObjectCfg(r)) return false;
   *c = r;
+  *n = nc;
   return true;
 }
 
 bool loadSettings(sm::ObjectCfg* c, sm::NetCode* n) {
-  uint8_t b[kCfgLen > kNetLen ? kCfgLen : kNetLen];
+  uint8_t b[kSetLen];
   size_t len = 0;
-  if (!kv.get(kKeyNet, b, sizeof b, &len) || !sm::decodeNetBin(b, len, n)) return false;
-  return kv.get(kKeyCfg, b, sizeof b, &len) && decodeCfg(b, len, c);
+  return kv.get(kKeySet, b, sizeof b, &len) && decodeSettings(b, len, c, n);
 }
 
 bool loadDeviceKey(sm::KeyPair* kp) {
@@ -159,21 +169,19 @@ class Handlers final : public sm::CfgHandlers {
   bool loadObject(sm::ObjectCfg* c, sm::NetCode* n) override { return loadSettings(c, n); }
 
   bool saveObject(const sm::ObjectCfg& c, const sm::NetCode& n) override {
-    uint8_t nb[kNetLen], cb[kCfgLen], old[kNetLen];
-    if (!sm::encodeNetBin(n, nb)) return false;
-    encodeCfg(c, cb);
-    size_t old_len = 0;
-    bool had = kv.get(kKeyNet, old, sizeof old, &old_len);
-    if (!kv.put(kKeyNet, nb, sizeof nb)) return false;
-    if (!kv.put(kKeyCfg, cb, sizeof cb)) {
-      // net и cfg — одна запись настроек: возвращаем прежний net
-      if (had) kv.put(kKeyNet, old, old_len);
-      else kv.del(kKeyNet);
-      return false;
-    }
-    restart_pending = true;
+    uint8_t b[kSetLen];
+    return encodeSettings(c, n, b) && kv.put(kKeySet, b, sizeof b);
+  }
+
+  // Настройки, от имени которых ядро ставит события в очередь (загружены при запуске).
+  bool runningObject(sm::ObjectCfg* c, sm::NetCode* n) override {
+    if (core == nullptr) return false;
+    *c = cfg;
+    *n = net;
     return true;
   }
+
+  void requestRestart() override { restart_pending = true; }
 
   bool devicePub(uint8_t pub[32]) override {
     sm::KeyPair kp;
@@ -257,8 +265,9 @@ void serveUsb() {
   if (!usb.poll(line, sizeof line, &n)) return;
   size_t k = sm::handleLine(line, n, false, kVer, handlers, out, sizeof out);
   if (k > 0) usb.reply(out);   // 0 — ответ не уместился: запрос остаётся без ответа
-  // Перезапуск — в этом же вызове: после записи set ObjectCore больше не вызывается, и событие
-  // со старыми настройками (номер объекта, сеть) в очередь уже не попадёт.
+  // Перезапуск — в этом же вызове: после set (и после неудачной записи set, сменившего владельца)
+  // ObjectCore больше не вызывается, и событие со старыми настройками (номер объекта, сеть) в
+  // очередь уже не попадёт.
   if (restart_pending) {
     Serial.flush();
     delay(100);   // последний пакет USB уходит к хосту
@@ -293,7 +302,6 @@ void setup() {
   board.begin();
   bool fs_ok = kv.begin();
 
-  sm::NetCode net;
   sm::KeyPair kp;
   bool configured = fs_ok && loadSettings(&cfg, &net) && loadDeviceKey(&kp);
 

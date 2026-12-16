@@ -576,12 +576,14 @@ static void test_device_queue_lost_numbering_resyncs() {
 }
 
 // Настройка прибора модели по USB-протоколу — тем же путём, что в прошивке: handleLine и
-// обработчики, которые берут очередь у работающего ObjectCore. После успешного set прошивка
-// перезапускается — здесь это restartDevice.
+// обработчики, которые берут очередь у работающего ObjectCore. Запрошенный перезапуск прошивки
+// здесь — restartDevice. Работающие настройки — те, с которыми ядро запущено (снимок при создании).
 struct SimCfg : CfgHandlers {
   SimDevice& d;
   bool restart = false;
-  explicit SimCfg(SimDevice& dev) : d(dev) {}
+  ObjectCfg run_cfg;
+  uint8_t run_pub[32];
+  explicit SimCfg(SimDevice& dev) : d(dev), run_cfg(dev.cfg) { memcpy(run_pub, dev.base_pub, 32); }
 
   static NetCode netOf(const uint8_t pub[32]) {
     NetCode n;
@@ -597,9 +599,15 @@ struct SimCfg : CfgHandlers {
   bool saveObject(const ObjectCfg& c, const NetCode& n) override {
     d.cfg = c;
     memcpy(d.base_pub, n.base_pub, 32);
-    restart = true;
     return true;
   }
+  bool runningObject(ObjectCfg* c, NetCode* n) override {
+    if (!d.alive || d.core == nullptr) return false;
+    *c = run_cfg;
+    *n = netOf(run_pub);
+    return true;
+  }
+  void requestRestart() override { restart = true; }
   bool devicePub(uint8_t pub[32]) override {
     memcpy(pub, d.kp.pub, 32);
     return true;
@@ -694,6 +702,67 @@ static void test_reconfigure_object_number_with_queued_event() {
   }
 }
 
+// Событие, поднятое в сети базового A и не доставленное, при смене сети на базовый B (другой
+// ключ, тот же номер объекта): без решения — отказ, очередь цела; с "queue":"drop" событие не
+// приходит ни через B, ни через A (A снова в эфире после работы с B).
+static void test_reconfigure_network_with_queued_event() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    SimDevice& d = w.addDevice(cfgFor(123), seed * 100 + 1);
+    CHECK(w.settle(10 * kMin));
+    size_t lines = w.host.events().size();
+
+    w.up.loss = 1.0;
+    pulse(w, d, 0);                             // тревога зоны 1 — только в очереди прибора
+    size_t queued = d.core->status().queued;
+    CHECK(queued >= 1);
+
+    FakeRng other(seed * 31 + 77);
+    KeyPair kp_a = w.base_kp;
+    KeyPair kp_b = keysFromRng(other);
+    SimCfg h(d);
+    JsonDocument r = setObject(h, kp_b.pub, 123);
+    CHECK(!r["ok"].as<bool>());
+    CHECK(r["err"] == "queue_not_empty");
+    CHECK_EQ((int)queued, r["queued"].as<int>());
+    CHECK(!h.restart);
+    CHECK_EQ(0, memcmp(d.base_pub, kp_a.pub, 32));
+    CHECK_EQ((int)queued, (int)d.core->status().queued);
+
+    r = setObject(h, kp_b.pub, 123, ",\"queue\":\"drop\"");
+    CHECK(r["ok"].as<bool>());
+    CHECK(h.restart);
+    CHECK_EQ(0, memcmp(d.base_pub, kp_b.pub, 32));
+
+    // В эфире — базовый B со своим хранилищем; A выключен (его хранилище сохраняется).
+    std::unique_ptr<MemKv> kv_a(new MemKv);
+    kv_a.swap(w.base_kv);
+    w.base_kp = kp_b;
+    w.bootBase();
+    w.restartDevice(0);
+    w.up.loss = 0;
+    w.run(1 * kMin);
+    pulse(w, d, 2);                             // тревога зоны 3 — уже через B
+    CHECK(w.settle(30 * kMin));
+
+    // Снова A (прежнее хранилище); прибор ему уже не пишет.
+    w.base_kv.swap(kv_a);
+    w.base_kp = kp_a;
+    w.bootBase();
+    w.run(20 * kMin);
+
+    const std::vector<std::string> ev = w.host.events();
+    size_t alarms3 = 0;
+    for (size_t i = lines; i < ev.size(); i++) {
+      CHECK_EQ(123, (int)lineObject(ev[i]));
+      if (lineCode(ev[i]) == 120 && lineZone(ev[i]) == 3) alarms3++;
+    }
+    CHECK_EQ(1, (int)alarms3);
+    for (const std::string& s : ev) CHECK(!(lineCode(s) == 120 && lineZone(s) == 1));
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_exactly_once_with_30pct_loss_both_ways);
@@ -708,5 +777,6 @@ int main(int, char**) {
   RUN_TEST(test_random_frames_injected);
   RUN_TEST(test_device_queue_lost_numbering_resyncs);
   RUN_TEST(test_reconfigure_object_number_with_queued_event);
+  RUN_TEST(test_reconfigure_network_with_queued_event);
   return UNITY_END();
 }
