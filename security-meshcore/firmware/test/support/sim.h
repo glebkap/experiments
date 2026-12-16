@@ -193,6 +193,21 @@ struct SimDevice {
     seen = last;
   }
 
+  // В очереди прибора (evq) стоит событие E<code> зоны zone — ещё не доставлено.
+  bool queuedEvent(uint16_t code, uint16_t zone) {
+    uint8_t b[10 + 10 * EventQueue::kMaxQueue];
+    size_t len = 0;
+    if (!kv.get("evq", b, sizeof(b), &len) || len < 10) return false;
+    size_t n = b[9];
+    for (size_t i = 0; i < n && 10 + 10 * (i + 1) <= len; i++) {
+      const uint8_t* p = b + 10 + 10 * i;
+      if (p[4] == QUAL_EVENT && (uint16_t)(p[5] | (p[6] << 8)) == code &&
+          (uint16_t)(p[8] | (p[9] << 8)) == zone)
+        return true;
+    }
+    return false;
+  }
+
   // E602, которые должны были появиться к моменту now.
   uint32_t expectedTests(uint32_t now) const {
     uint32_t period = (uint32_t)cfg.test_period_min * 60000u;

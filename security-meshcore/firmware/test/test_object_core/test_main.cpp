@@ -2,6 +2,7 @@
 #include <unity.h>
 
 #include <string.h>
+#include <memory>
 #include <vector>
 
 #include "../support/fakes.h"
@@ -234,7 +235,7 @@ void test_new_event_pulls_slow_retry_forward() {
   uint32_t t0 = r.times[last];
   TEST_ASSERT_EQUAL_UINT32(r.now, t0);
   r.run(1000);
-  r.button();
+  r.battery(3200);   // E302 (новый E601 повторил бы недоставленный и не ставился бы)
   TEST_ASSERT_EQUAL(last + 1, r.radio.sent.size());  // не раньше 8 с после прошлой передачи
   r.run(8000);
   TEST_ASSERT_EQUAL(last + 2, r.radio.sent.size());
@@ -328,11 +329,15 @@ void test_battery_low_and_restore() {
   TEST_ASSERT_EQUAL(1, q.reports.size());
 }
 
+static std::vector<uint8_t> evqBlob(const Event* ev, size_t n);
+
 void test_report_carries_at_most_8_events() {
-  Rig r;
+  // 9 тревог разных зон в восстановленной очереди, затем E305.
+  Event ev[9];
+  for (uint16_t i = 0; i < 9; i++) ev[i] = {(uint32_t)(i + 1), QUAL_EVENT, 130, 1, (uint16_t)(i + 1)};
+  Rig r(defaultCfg(), 1000, evqBlob(ev, 9));
   r.answers = false;
   r.begin();
-  for (int i = 0; i < 9; i++) r.button();
   TEST_ASSERT_EQUAL(10, r.core.status().queued);
   TEST_ASSERT_EQUAL(1, r.radio.sent.size());  // только HS1
   r.answers = true;
@@ -342,8 +347,12 @@ void test_report_carries_at_most_8_events() {
   TEST_ASSERT_EQUAL(2, r.reports.size());
   TEST_ASSERT_EQUAL(8, r.reports[0].count);
   TEST_ASSERT_EQUAL(2, r.reports[1].count);
-  expectEvent(r.reports[0].ev[0], QUAL_EVENT, 305);
-  for (size_t i = 1; i < 8; i++) expectEvent(r.reports[0].ev[i], QUAL_EVENT, 601);
+  for (size_t i = 0; i < 8; i++) {
+    TEST_ASSERT_EQUAL(130, r.reports[0].ev[i].code);
+    TEST_ASSERT_EQUAL(i + 1, r.reports[0].ev[i].zone);
+  }
+  TEST_ASSERT_EQUAL(9, r.reports[1].ev[0].zone);
+  expectEvent(r.reports[1].ev[1], QUAL_EVENT, 305);
   TEST_ASSERT_TRUE(r.reports[1].ev[0].evno > r.reports[0].ev[7].evno);
   TEST_ASSERT_EQUAL(0, r.core.status().queued);
 }
@@ -589,7 +598,7 @@ void test_drop_queue_keeps_numbering_and_persists() {
   r.answers = false;
   r.begin();                        // E305 — №1
   r.button();                       // E601 — №2
-  r.button();                       // №3
+  r.battery(3200);                  // E302 — №3
   TEST_ASSERT_EQUAL(3, r.core.status().queued);
 
   r.kv.fail_puts = true;
@@ -691,6 +700,80 @@ void test_long_outage_keeps_alarms_and_one_test() {
   TEST_ASSERT_EQUAL(1, tests);
 }
 
+// Схема рецензента: у прибора отказало радио, он перезапускается каждые 10 мин, Inputs начинает
+// заново и снова поднимает стоящую тревогу зоны 2. Перед этим — отдельная тревога зоны 1.
+// После 40 перезапусков (begin(now, false), то же хранилище): тревога зоны 1 в очереди, тревога
+// зоны 2 — ровно одна, обе доставляются при возврате связи; восстановление зоны 2 ставится.
+void test_restarts_with_standing_alarm_keep_earlier_alarm() {
+  ObjectCfg c = defaultCfg();
+  for (uint8_t i = 0; i < 2; i++) {
+    c.in[i].purpose = Purpose::Panic;
+    c.in[i].contact = Contact::NO;
+    c.in[i].zone = (uint16_t)(i + 1);
+    c.in[i].part = 1;
+    c.in[i].debounce_ms = 50;
+    c.in[i].report_restore = true;
+  }
+  auto sample = [](Rig& r, uint8_t idx, uint16_t mv) {
+    for (int k = 0; k < 5; k++) {
+      r.core.onSample(idx, mv, r.now);
+      r.run(100);
+    }
+  };
+  uint32_t now = 1000;
+  std::unique_ptr<Rig> r(new Rig(c, now));
+  r->answers = false;
+  r->begin();                                  // E305
+  sample(*r, 0, 0);                            // E120 зона 1 (вход остаётся в тревоге до перезапуска)
+  sample(*r, 1, 0);                            // E120 зона 2 — стоящая
+  for (int k = 0; k < 40; k++) {
+    r->run(10 * 60000);
+    std::vector<uint8_t> evq = r->kv.data["evq"];
+    now = r->now;
+    r.reset(new Rig(c, now, evq));             // перезапуск: то же хранилище, Inputs с нуля
+    r->answers = false;
+    r->core.begin(r->now, false);
+    r->pump();
+    sample(*r, 0, 3300);                       // зона 1 в норме: Inputs нового запуска молчит
+    sample(*r, 1, 0);                          // зона 2 всё ещё в тревоге
+  }
+  {
+    EventQueue q(r->kv, g_rng);
+    Event e[EventQueue::kMaxQueue];
+    size_t n = q.peek(e, EventQueue::kMaxQueue);
+    size_t z1 = 0, z2 = 0;
+    for (size_t i = 0; i < n; i++) {
+      if (e[i].code == 120 && e[i].qual == QUAL_EVENT && e[i].zone == 1) z1++;
+      if (e[i].code == 120 && e[i].qual == QUAL_EVENT && e[i].zone == 2) z2++;
+    }
+    TEST_ASSERT_EQUAL(1, z1);
+    TEST_ASSERT_EQUAL(1, z2);
+  }
+  r->answers = true;
+  r->run(3 * 60000);
+  TEST_ASSERT_EQUAL(0, r->core.status().queued);
+  size_t z1 = 0, z2 = 0;
+  for (const Report& rep : r->reports)
+    for (size_t i = 0; i < rep.count; i++) {
+      if (rep.ev[i].code == 120 && rep.ev[i].qual == QUAL_EVENT && rep.ev[i].zone == 1) z1++;
+      if (rep.ev[i].code == 120 && rep.ev[i].qual == QUAL_EVENT && rep.ev[i].zone == 2) z2++;
+    }
+  TEST_ASSERT_EQUAL(1, z1);
+  TEST_ASSERT_EQUAL(1, z2);
+  // Зона 2 восстановилась: последнее состояние — тревога, восстановление ставится.
+  r->answers = false;
+  sample(*r, 1, 3300);
+  TEST_ASSERT_EQUAL(1, r->core.status().queued);
+  {
+    EventQueue q(r->kv, g_rng);
+    Event e[1];
+    TEST_ASSERT_EQUAL(1, q.peek(e, 1));
+    TEST_ASSERT_EQUAL(QUAL_RESTORE, e[0].qual);
+    TEST_ASSERT_EQUAL(120, e[0].code);
+    TEST_ASSERT_EQUAL(2, e[0].zone);
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -714,5 +797,6 @@ int main(int, char**) {
   RUN_TEST(test_drop_queue_keeps_numbering_and_persists);
   RUN_TEST(test_drop_queue_clears_stale_flash_after_failed_ack_write);
   RUN_TEST(test_long_outage_keeps_alarms_and_one_test);
+  RUN_TEST(test_restarts_with_standing_alarm_keep_earlier_alarm);
   return UNITY_END();
 }

@@ -9,7 +9,6 @@ namespace {
 const char kKey[] = "evq";
 const uint8_t kVersion = 2;   // 1 — раскладка без эпохи, негодна
 const uint32_t kLastEvno = 0xFFFFFFFEu;
-const uint16_t kCodeTest = 602;   // периодический тест
 
 void put16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
 void put32(uint8_t* p, uint32_t v) { put16(p, v & 0xFFFF); put16(p + 2, v >> 16); }
@@ -136,6 +135,17 @@ bool EventQueue::load() {
 
 uint32_t EventQueue::push(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
   if (last_ >= kLastEvno) return 0;
+  // Повтор последнего недоставленного состояния зоны не ставится (решение владельца от
+  // 2026-12-16): состояние зоны для ЦО не меняется. Ищется последнее событие очереди с теми же
+  // кодом, разделом и зоной; тот же квалификатор — 0 без записи. Тест E602 — частный случай.
+  for (size_t i = count_; i > 0; i--) {
+    const Event& p = q_[i - 1];
+    if (p.code == code && p.part == part && p.zone == zone) {
+      if (p.qual == qual) return 0;
+      break;
+    }
+  }
+
   Event e;
   e.evno = last_ + 1; e.qual = qual; e.code = code; e.part = part; e.zone = zone;
 
@@ -143,8 +153,7 @@ uint32_t EventQueue::push(uint8_t qual, uint16_t code, uint8_t part, uint16_t zo
   // Порядок оставшихся событий и их номера не меняются.
   Event tmp[kMaxQueue];
   size_t n = 0;
-  for (size_t i = 0; i < count_; i++)
-    if (!(code == kCodeTest && q_[i].code == kCodeTest)) tmp[n++] = q_[i];   // тест в очереди один
+  for (size_t i = 0; i < count_; i++) tmp[n++] = q_[i];
   while (n >= cap_) {
     // Переполнение: самое старое служебное; без служебных — самое старое, но только ради
     // события класса тревог (служебное тревогу не вытесняет и тогда не ставится).

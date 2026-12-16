@@ -135,7 +135,7 @@ void test_evno_not_reused_after_ack_and_restart() {
   {
     EventQueue q(kv, g_rng);
     q.push(QUAL_EVENT, 130, 1, 1);
-    q.push(QUAL_EVENT, 130, 1, 1);
+    q.push(QUAL_EVENT, 130, 1, 2);
     q.ackUpTo(2);
     TEST_ASSERT_EQUAL(0, q.size());
   }
@@ -171,7 +171,7 @@ void test_ack_put_failure_still_removes() {
   MemKv kv;
   EventQueue q(kv, g_rng);
   q.push(QUAL_EVENT, 130, 1, 1);
-  q.push(QUAL_EVENT, 130, 1, 1);
+  q.push(QUAL_EVENT, 130, 1, 2);
   kv.fail_puts = true;
   q.ackUpTo(2);
   TEST_ASSERT_EQUAL(0, q.size());
@@ -194,7 +194,7 @@ void test_overflow_drops_oldest() {
 void test_capacity_clamped_and_peek_max() {
   MemKv kv;
   EventQueue q(kv, g_rng, 1000);  // зажимается до 32
-  for (int i = 0; i < 40; i++) q.push(QUAL_EVENT, 130, 1, 1);
+  for (int i = 0; i < 40; i++) q.push(QUAL_EVENT, 130, 1, (uint16_t)(i + 1));
   TEST_ASSERT_EQUAL(32, q.size());
   Event e[3];
   TEST_ASSERT_EQUAL(3, q.peek(e, 3));
@@ -203,7 +203,7 @@ void test_capacity_clamped_and_peek_max() {
   MemKv kv2;
   EventQueue z(kv2, g_rng, 0);  // зажимается до 1
   z.push(QUAL_EVENT, 130, 1, 1);
-  z.push(QUAL_EVENT, 130, 1, 1);
+  z.push(QUAL_EVENT, 130, 1, 2);
   TEST_ASSERT_EQUAL(1, z.size());
 }
 
@@ -212,19 +212,19 @@ void test_push_fails_when_store_fails() {
   EventQueue q(kv, g_rng);
   TEST_ASSERT_EQUAL_UINT32(1, q.push(QUAL_EVENT, 130, 1, 1));
   kv.fail_puts = true;
-  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 130, 1, 1));
+  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 130, 1, 2));
   TEST_ASSERT_EQUAL(1, q.size());
   kv.fail_puts = false;
-  TEST_ASSERT_EQUAL_UINT32(2, q.push(QUAL_EVENT, 130, 1, 1));  // счётчик не потерян
+  TEST_ASSERT_EQUAL_UINT32(2, q.push(QUAL_EVENT, 130, 1, 2));  // счётчик не потерян
 }
 
 void test_push_fails_on_full_queue_keeps_state() {
   MemKv kv;
   EventQueue q(kv, g_rng, 2);
   q.push(QUAL_EVENT, 130, 1, 1);
-  q.push(QUAL_EVENT, 130, 1, 1);
+  q.push(QUAL_EVENT, 130, 1, 2);
   kv.fail_puts = true;
-  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 130, 1, 1));
+  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 130, 1, 3));
   Event e[2];
   TEST_ASSERT_EQUAL(2, q.peek(e, 2));
   TEST_ASSERT_EQUAL_UINT32(1, e[0].evno);  // старое не вытеснено
@@ -235,7 +235,7 @@ void test_corrupt_blob_treated_as_missing() {
   {
     EventQueue q(kv, g_rng);
     q.push(QUAL_EVENT, 130, 1, 1);
-    q.push(QUAL_EVENT, 130, 1, 1);
+    q.push(QUAL_EVENT, 130, 1, 2);
   }
   std::vector<uint8_t> good = kv.data["evq"];
   // неверная версия
@@ -267,14 +267,14 @@ void test_load_into_smaller_capacity_keeps_newest() {
   MemKv kv;
   {
     EventQueue q(kv, g_rng, 8);
-    for (int i = 0; i < 6; i++) q.push(QUAL_EVENT, 130, 1, 1);
+    for (int i = 0; i < 6; i++) q.push(QUAL_EVENT, 130, 1, (uint16_t)(i + 1));
   }
   EventQueue q(kv, g_rng, 4);
   TEST_ASSERT_EQUAL(4, q.size());
   Event e[4];
   q.peek(e, 4);
   TEST_ASSERT_EQUAL_UINT32(3, e[0].evno);
-  TEST_ASSERT_EQUAL_UINT32(7, q.push(QUAL_EVENT, 130, 1, 1));
+  TEST_ASSERT_EQUAL_UINT32(7, q.push(QUAL_EVENT, 130, 1, 7));
 }
 
 void test_evno_counter_exhausted() {
@@ -382,27 +382,84 @@ void test_service_class() {
     TEST_ASSERT_FALSE(isServiceEvent(c));
 }
 
-// Новый E602 заменяет стоящий в очереди: тот удаляется, новый — в конец с новым номером.
-void test_periodic_test_replaces_queued_one() {
+// --- повтор последнего недоставленного состояния зоны не ставится (решение владельца от 2026-12-16) ---
+
+// Последнее событие той же зоны (код, раздел, зона) в очереди с тем же квалификатором: новое не
+// ставится — 0, ни одной записи в kv, состояние прежнее.
+void test_repeat_of_latest_undelivered_not_queued() {
+  MemKv kv;
+  EventQueue q(kv, g_rng);
+  TEST_ASSERT_EQUAL_UINT32(1, q.push(QUAL_EVENT, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(2, q.push(QUAL_EVENT, 130, 1, 6));   // другая зона между ними
+  std::vector<uint8_t> before = kv.data["evq"];
+  size_t puts = kv.puts;
+  for (int i = 0; i < 40; i++) TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 130, 1, 5));
+  TEST_ASSERT_EQUAL(puts, kv.puts);
+  TEST_ASSERT_TRUE(before == kv.data["evq"]);
+  TEST_ASSERT_EQUAL_UINT32(2, q.lastEvno());
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 2}) == evnos(q));
+  // Прежнее состояние и после перезапуска: следующий номер — 3.
+  EventQueue q2(kv, g_rng);
+  TEST_ASSERT_EQUAL_UINT32(0, q2.push(QUAL_EVENT, 130, 1, 6));
+  TEST_ASSERT_EQUAL_UINT32(3, q2.push(QUAL_EVENT, 120, 1, 6));
+}
+
+// Тревога — восстановление — тревога одной зоны: все три в очереди; повтор восстановления — нет.
+void test_alarm_restore_alarm_all_queued() {
+  MemKv kv;
+  EventQueue q(kv, g_rng);
+  TEST_ASSERT_EQUAL_UINT32(1, q.push(QUAL_EVENT, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(2, q.push(QUAL_RESTORE, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_RESTORE, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(3, q.push(QUAL_EVENT, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(4, q.push(QUAL_RESTORE, 130, 1, 5));
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 2, 3, 4}) == evnos(q));
+}
+
+// Тот же код в другой зоне, в другом разделе, другой код в той же зоне — ставятся.
+void test_same_code_other_zone_or_partition_queued() {
+  MemKv kv;
+  EventQueue q(kv, g_rng);
+  TEST_ASSERT_EQUAL_UINT32(1, q.push(QUAL_EVENT, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(2, q.push(QUAL_EVENT, 130, 1, 6));
+  TEST_ASSERT_EQUAL_UINT32(3, q.push(QUAL_EVENT, 130, 2, 5));
+  TEST_ASSERT_EQUAL_UINT32(4, q.push(QUAL_EVENT, 120, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 130, 2, 5));
+  TEST_ASSERT_EQUAL(4, q.size());
+}
+
+// Стоявшее событие подтверждено (доставлено) — такое же ставится снова.
+void test_repeat_queued_again_after_ack() {
+  MemKv kv;
+  EventQueue q(kv, g_rng);
+  TEST_ASSERT_EQUAL_UINT32(1, q.push(QUAL_EVENT, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(2, q.push(QUAL_EVENT, 120, 1, 6));
+  q.ackUpTo(1);
+  TEST_ASSERT_EQUAL_UINT32(3, q.push(QUAL_EVENT, 130, 1, 5));
+  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 120, 1, 6));   // этот ещё не доставлен
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{2, 3}) == evnos(q));
+}
+
+// Периодический тест — частный случай: стоящий в очереди E602 остаётся, новый не ставится
+// (ничего не удаляется и не пишется); после доставки следующий ставится.
+void test_periodic_test_queued_once() {
   MemKv kv;
   EventQueue q(kv, g_rng);
   q.push(QUAL_EVENT, 130, 1, 1);   // 1
   q.push(QUAL_EVENT, 602, 0, 0);   // 2
   q.push(QUAL_EVENT, 120, 1, 2);   // 3
+  std::vector<uint8_t> before = kv.data["evq"];
   size_t puts = kv.puts;
+  for (int i = 0; i < 50; i++) TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 602, 0, 0));
+  TEST_ASSERT_EQUAL(puts, kv.puts);
+  TEST_ASSERT_TRUE(before == kv.data["evq"]);
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 2, 3}) == evnos(q));
+  TEST_ASSERT_TRUE((std::vector<uint16_t>{130, 602, 120}) == codes(q));
+  TEST_ASSERT_EQUAL_UINT32(3, q.lastEvno());
+  q.ackUpTo(2);
   TEST_ASSERT_EQUAL_UINT32(4, q.push(QUAL_EVENT, 602, 0, 0));
-  TEST_ASSERT_EQUAL(puts + 1, kv.puts);   // одна запись на push
-  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 4}) == evnos(q));
-  TEST_ASSERT_TRUE((std::vector<uint16_t>{130, 120, 602}) == codes(q));
-  for (int i = 0; i < 50; i++) q.push(QUAL_EVENT, 602, 0, 0);
-  TEST_ASSERT_TRUE((std::vector<uint16_t>{130, 120, 602}) == codes(q));
-  TEST_ASSERT_EQUAL_UINT32(54, q.lastEvno());
-  EventQueue q2(kv, g_rng);   // записано
-  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 54}) == evnos(q2));
-  // Отказ записи — прежний тест остаётся.
-  kv.fail_puts = true;
-  TEST_ASSERT_EQUAL_UINT32(0, q2.push(QUAL_EVENT, 602, 0, 0));
-  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 54}) == evnos(q2));
+  TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, 602, 0, 0));
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{3, 4}) == evnos(q));
 }
 
 // Переполнение при тревоге: вытесняется самое старое служебное событие, без них — самое старое.
@@ -563,7 +620,11 @@ int main() {
   RUN_TEST(test_resync_empty_queue_adopts_number);
   RUN_TEST(test_resync_failure_changes_nothing);
   RUN_TEST(test_service_class);
-  RUN_TEST(test_periodic_test_replaces_queued_one);
+  RUN_TEST(test_repeat_of_latest_undelivered_not_queued);
+  RUN_TEST(test_alarm_restore_alarm_all_queued);
+  RUN_TEST(test_same_code_other_zone_or_partition_queued);
+  RUN_TEST(test_repeat_queued_again_after_ack);
+  RUN_TEST(test_periodic_test_queued_once);
   RUN_TEST(test_overflow_alarm_evicts_oldest_service_first);
   RUN_TEST(test_overflow_service_evicts_oldest_service);
   RUN_TEST(test_overflow_service_not_queued_over_alarms);

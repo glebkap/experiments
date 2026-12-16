@@ -91,6 +91,12 @@ struct Stimulus {
     while (next < plan.size() && (int32_t)(w.now - plan[next].at) >= 0) {
       Alarm a = plan[next++];
       SimDevice& d = *w.devs[a.dev];
+      // Входы без восстановлений: тревога зоны, прежняя тревога которой ещё в очереди прибора,
+      // по правилу очереди не ставится (повтор недоставленного состояния). Стимул берёт
+      // следующий вход, у зоны которого недоставленной тревоги нет; за время дребезга это не
+      // меняется — тревогу этой зоны ставит только этот вход.
+      for (uint8_t k = 0; k < INPUT_COUNT && d.queuedEvent(120, (uint16_t)(a.idx + 1)); k++)
+        a.idx = (uint8_t)((a.idx + 1) % INPUT_COUNT);
       d.mv[a.idx] = World::alarmMv(d.cfg.in[a.idx]);
       zones[d.cfg.object].insert((uint16_t)(a.idx + 1));
       a.at = w.now + 1000;
@@ -429,12 +435,15 @@ static void test_wrong_base_key_gets_nothing() {
     CHECK(!s.link_ready);
     CHECK(!s.ever_acked);
     CHECK_EQ(5, (int)alarmsEmitted(w));
-    // Все события остались в очереди, из тестов E602 — только последний (новый заменяет прежний).
+    // Все поставленные события остались в очереди. Тест E602 поставлен один: следующие повторяют
+    // недоставленный и не ставятся (checkDevices с E602 по периоду здесь неприменим).
     size_t tests = 0;
     for (const Event& e : d.emitted) tests += e.code == 602;
-    CHECK(tests >= 2);
-    CHECK_EQ((int)(d.emitted.size() - tests + 1), (int)s.queued);
-    checkDevices(w);
+    CHECK(w.now - d.begun_at >= 2 * 15 * kMin);   // периодов теста прошло не меньше двух
+    CHECK_EQ(1, (int)tests);
+    CHECK_EQ((int)d.emitted.size(), (int)s.queued);
+    CHECK_EQ(0, (int)d.gaps);
+    CHECK_EQ(d.begins, (int)countCode(d, 305));
   }
 }
 
