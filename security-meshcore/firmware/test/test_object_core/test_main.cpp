@@ -485,6 +485,25 @@ void test_invalid_cfg_rejected() {
   TEST_ASSERT_TRUE(validObjectCfg(c));
 }
 
+// Два входа ArmKey в одном разделе: взятие/снятие стало бы зависеть от того, какой изменился
+// последним, — такие настройки отклоняются. В разных разделах — можно.
+void test_two_arm_keys_in_one_part_rejected() {
+  ObjectCfg c = defaultCfg();
+  for (uint8_t i : {1, 5}) {
+    c.in[i].purpose = Purpose::ArmKey;
+    c.in[i].contact = Contact::NC;
+    c.in[i].zone = (uint16_t)(i + 1);
+    c.in[i].part = 2;
+    c.in[i].debounce_ms = 300;
+  }
+  TEST_ASSERT_FALSE(validObjectCfg(c));
+  c.in[5].part = 3;
+  TEST_ASSERT_TRUE(validObjectCfg(c));
+  c.in[5].purpose = Purpose::Off;   // выключенный вход в том же разделе не мешает
+  c.in[5].part = 2;
+  TEST_ASSERT_TRUE(validObjectCfg(c));
+}
+
 // ACK, который ничего не удаляет из непустой очереди (повтор старого): меняется только время
 // последней связи — без немедленной передачи, таймер повтора прежний.
 void test_no_progress_ack_changes_only_contact_time() {
@@ -575,6 +594,7 @@ int main(int, char**) {
   RUN_TEST(test_poison_event_does_not_block_queue);
   RUN_TEST(test_restored_queue_sent_when_boot_push_fails);
   RUN_TEST(test_invalid_cfg_rejected);
+  RUN_TEST(test_two_arm_keys_in_one_part_rejected);
   RUN_TEST(test_no_progress_ack_changes_only_contact_time);
   RUN_TEST(test_ack_ahead_of_numbering_resyncs_then_delivers);
   RUN_TEST(test_begin_without_restart_event);

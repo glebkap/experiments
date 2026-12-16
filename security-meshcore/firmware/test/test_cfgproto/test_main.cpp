@@ -214,6 +214,29 @@ void test_set_then_get_roundtrip() {
   TEST_ASSERT_EQUAL_MEMORY(&saved, &h.cfg, sizeof saved);
 }
 
+// Два arm_key в одном разделе: каждый вход сам по себе верен, отказ даёт общая проверка
+// (validObjectCfg) — bad_cfg:cfg. В разных разделах настройки принимаются.
+void test_set_rejects_two_arm_keys_in_one_part() {
+  StubHandlers h;
+  auto keys = [](int part2) {
+    std::string s = cfgJson();
+    const std::string from = "{\"purpose\":\"off\",\"contact\":\"nc\",\"zone\":";
+    size_t a = s.find(from);
+    s.replace(a, from.size(), "{\"purpose\":\"arm_key\",\"contact\":\"nc\",\"zone\":");
+    size_t b = s.find(from);
+    s.replace(b, from.size(), "{\"purpose\":\"arm_key\",\"contact\":\"nc\",\"zone\":");
+    size_t p = s.find("\"part\":1", b);
+    s.replace(p, 8, "\"part\":" + std::to_string(part2));
+    return setReq(s, netStr());
+  };
+  assertErr(h, keys(1), "bad_cfg:cfg");
+  TEST_ASSERT_EQUAL(0, h.saves);
+  TEST_ASSERT_EQUAL(0, h.ensures);
+  JsonDocument d = reply(h, keys(2));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL(1, h.saves);
+}
+
 void test_get_without_config() {
   StubHandlers h;
   assertErr(h, "{\"cmd\":\"get\"}", "empty");
@@ -395,6 +418,7 @@ int main() {
   RUN_TEST(test_info_object_and_base);
   RUN_TEST(test_set_then_get_roundtrip);
   RUN_TEST(test_get_without_config);
+  RUN_TEST(test_set_rejects_two_arm_keys_in_one_part);
   RUN_TEST(test_set_rejects_object_0_and_10000);
   RUN_TEST(test_set_rejects_bad_fields);
   RUN_TEST(test_set_rejects_bad_netcode);

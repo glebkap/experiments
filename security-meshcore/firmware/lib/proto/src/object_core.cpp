@@ -30,6 +30,12 @@ bool validObjectCfg(const ObjectCfg& c) {
   if (c.fast_retries < 1 || c.fast_retries > 8) return false;
   for (size_t i = 0; i < INPUT_COUNT; i++)
     if (!validInputCfg((uint8_t)i, c.in[i])) return false;
+  // Не больше одного входа ArmKey на раздел: иначе взятие зависит от того, какой изменился последним.
+  for (size_t i = 0; i < INPUT_COUNT; i++)
+    for (size_t j = i + 1; j < INPUT_COUNT; j++)
+      if (c.in[i].purpose == Purpose::ArmKey && c.in[j].purpose == Purpose::ArmKey &&
+          c.in[i].part == c.in[j].part)
+        return false;
   return true;
 }
 

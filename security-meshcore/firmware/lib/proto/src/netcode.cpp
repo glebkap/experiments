@@ -1,5 +1,6 @@
 #include "netcode.h"
 
+#include <monocypher.h>
 #include <string.h>
 
 namespace sm {
@@ -157,7 +158,7 @@ size_t formatSecret(const uint8_t priv[32], char* out, size_t cap) {
   memcpy(b, priv, 32);
   putLe16(b + 32, crc16Ccitt(b, 32));
   size_t n = emit("SMS1-", b, sizeof b, out, cap);
-  memset(b, 0, sizeof b);   // секрет не оставляем на стеке
+  crypto_wipe(b, sizeof b);   // секрет не оставляем на стеке
   return n;
 }
 
@@ -166,7 +167,7 @@ bool parseSecret(const char* s, uint8_t priv[32]) {
   uint8_t b[kSecretBin];
   bool ok = decodeString(s, "SMS1-", b, sizeof b) && crc16Ccitt(b, 32) == getLe16(b + 32);
   if (ok) memcpy(priv, b, 32);
-  memset(b, 0, sizeof b);
+  crypto_wipe(b, sizeof b);
   return ok;
 }
 
