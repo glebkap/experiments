@@ -429,7 +429,11 @@ static void test_wrong_base_key_gets_nothing() {
     CHECK(!s.link_ready);
     CHECK(!s.ever_acked);
     CHECK_EQ(5, (int)alarmsEmitted(w));
-    CHECK_EQ((int)d.emitted.size(), (int)s.queued);   // все события остались в очереди
+    // Все события остались в очереди, из тестов E602 — только последний (новый заменяет прежний).
+    size_t tests = 0;
+    for (const Event& e : d.emitted) tests += e.code == 602;
+    CHECK(tests >= 2);
+    CHECK_EQ((int)(d.emitted.size() - tests + 1), (int)s.queued);
     checkDevices(w);
   }
 }

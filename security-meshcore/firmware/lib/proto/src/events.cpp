@@ -9,6 +9,7 @@ namespace {
 const char kKey[] = "evq";
 const uint8_t kVersion = 1;
 const uint32_t kLastEvno = 0xFFFFFFFEu;
+const uint16_t kCodeTest = 602;   // периодический тест
 
 void put16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
 void put32(uint8_t* p, uint32_t v) { put16(p, v & 0xFFFF); put16(p + 2, v >> 16); }
@@ -39,6 +40,8 @@ Event getEvent(const uint8_t* p) {
 }
 
 }  // namespace
+
+bool isServiceEvent(uint16_t code) { return (code >= 300 && code <= 399) || (code >= 600 && code <= 699); }
 
 size_t encodeReport(uint16_t object, uint16_t batt_mv, const Event* ev, size_t count, uint8_t* out) {
   if (count > REPORT_MAX_EVENTS || object < 1 || object > 9999) return 0;
@@ -111,10 +114,23 @@ uint32_t EventQueue::push(uint8_t qual, uint16_t code, uint8_t part, uint16_t zo
   e.evno = last_ + 1; e.qual = qual; e.code = code; e.part = part; e.zone = zone;
 
   // Новое состояние собирается в буфере, RAM меняется только после успешной записи.
+  // Порядок оставшихся событий и их номера не меняются.
   Event tmp[kMaxQueue];
   size_t n = 0;
-  size_t skip = count_ >= cap_ ? count_ - cap_ + 1 : 0;
-  for (size_t i = skip; i < count_; i++) tmp[n++] = q_[i];
+  for (size_t i = 0; i < count_; i++)
+    if (!(code == kCodeTest && q_[i].code == kCodeTest)) tmp[n++] = q_[i];   // тест в очереди один
+  while (n >= cap_) {
+    // Переполнение: самое старое служебное; без служебных — самое старое, но только ради
+    // события класса тревог (служебное тревогу не вытесняет и тогда не ставится).
+    size_t victim = 0;
+    while (victim < n && !isServiceEvent(tmp[victim].code)) victim++;
+    if (victim == n) {
+      if (isServiceEvent(code)) return 0;
+      victim = 0;
+    }
+    for (size_t i = victim + 1; i < n; i++) tmp[i - 1] = tmp[i];
+    n--;
+  }
   tmp[n++] = e;
 
   uint8_t b[kBlobMax];

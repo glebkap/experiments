@@ -2,6 +2,7 @@
 #include <unity.h>
 
 #include <string.h>
+#include <vector>
 
 #include "../support/fakes.h"
 #include "events.h"
@@ -343,6 +344,115 @@ void test_resync_failure_changes_nothing() {
   TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFEu, q.lastEvno());
 }
 
+// --- переполнение: тревоги вытесняются последними (решение владельца от 2026-12-16) ---
+
+static std::vector<uint16_t> codes(const EventQueue& q) {
+  Event e[EventQueue::kMaxQueue];
+  size_t n = q.peek(e, EventQueue::kMaxQueue);
+  std::vector<uint16_t> v;
+  for (size_t i = 0; i < n; i++) v.push_back(e[i].code);
+  return v;
+}
+
+static std::vector<uint32_t> evnos(const EventQueue& q) {
+  Event e[EventQueue::kMaxQueue];
+  size_t n = q.peek(e, EventQueue::kMaxQueue);
+  std::vector<uint32_t> v;
+  for (size_t i = 0; i < n; i++) v.push_back(e[i].evno);
+  return v;
+}
+
+void test_service_class() {
+  for (uint16_t c : {300, 302, 305, 333, 399, 600, 601, 602, 699}) TEST_ASSERT_TRUE(isServiceEvent(c));
+  for (uint16_t c : {100, 110, 120, 130, 299, 400, 401, 407, 499, 570, 599, 700, 999})
+    TEST_ASSERT_FALSE(isServiceEvent(c));
+}
+
+// Новый E602 заменяет стоящий в очереди: тот удаляется, новый — в конец с новым номером.
+void test_periodic_test_replaces_queued_one() {
+  MemKv kv;
+  EventQueue q(kv);
+  q.push(QUAL_EVENT, 130, 1, 1);   // 1
+  q.push(QUAL_EVENT, 602, 0, 0);   // 2
+  q.push(QUAL_EVENT, 120, 1, 2);   // 3
+  size_t puts = kv.puts;
+  TEST_ASSERT_EQUAL_UINT32(4, q.push(QUAL_EVENT, 602, 0, 0));
+  TEST_ASSERT_EQUAL(puts + 1, kv.puts);   // одна запись на push
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 4}) == evnos(q));
+  TEST_ASSERT_TRUE((std::vector<uint16_t>{130, 120, 602}) == codes(q));
+  for (int i = 0; i < 50; i++) q.push(QUAL_EVENT, 602, 0, 0);
+  TEST_ASSERT_TRUE((std::vector<uint16_t>{130, 120, 602}) == codes(q));
+  TEST_ASSERT_EQUAL_UINT32(54, q.lastEvno());
+  EventQueue q2(kv);   // записано
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 54}) == evnos(q2));
+  // Отказ записи — прежний тест остаётся.
+  kv.fail_puts = true;
+  TEST_ASSERT_EQUAL_UINT32(0, q2.push(QUAL_EVENT, 602, 0, 0));
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 54}) == evnos(q2));
+}
+
+// Переполнение при тревоге: вытесняется самое старое служебное событие, без них — самое старое.
+void test_overflow_alarm_evicts_oldest_service_first() {
+  MemKv kv;
+  EventQueue q(kv, 4);
+  q.push(QUAL_EVENT, 130, 1, 1);     // 1
+  q.push(QUAL_EVENT, 305, 0, 0);     // 2
+  q.push(QUAL_RESTORE, 130, 1, 1);   // 3
+  q.push(QUAL_EVENT, 302, 0, 0);     // 4
+  size_t puts = kv.puts;
+  TEST_ASSERT_EQUAL_UINT32(5, q.push(QUAL_EVENT, 120, 1, 2));
+  TEST_ASSERT_EQUAL(puts + 1, kv.puts);
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 4, 5}) == evnos(q));
+  TEST_ASSERT_EQUAL_UINT32(6, q.push(QUAL_EVENT, 401, 1, 0));   // снятие — класс тревог
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 5, 6}) == evnos(q));
+  TEST_ASSERT_EQUAL_UINT32(7, q.push(QUAL_EVENT, 130, 1, 3));   // служебных нет — самое старое
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{3, 5, 6, 7}) == evnos(q));
+  EventQueue q2(kv, 4);
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{3, 5, 6, 7}) == evnos(q2));
+}
+
+// Переполнение при служебном событии: вытесняется самое старое служебное.
+void test_overflow_service_evicts_oldest_service() {
+  MemKv kv;
+  EventQueue q(kv, 4);
+  q.push(QUAL_EVENT, 130, 1, 1);   // 1
+  q.push(QUAL_EVENT, 301, 0, 0);   // 2
+  q.push(QUAL_EVENT, 130, 1, 2);   // 3
+  q.push(QUAL_EVENT, 602, 0, 0);   // 4
+  TEST_ASSERT_EQUAL_UINT32(5, q.push(QUAL_EVENT, 601, 0, 0));
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 4, 5}) == evnos(q));
+  TEST_ASSERT_EQUAL_UINT32(6, q.push(QUAL_RESTORE, 302, 0, 0));
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 3, 5, 6}) == evnos(q));
+}
+
+// Служебное событие тревогу не вытесняет: при очереди из одних тревог оно не ставится.
+void test_overflow_service_not_queued_over_alarms() {
+  MemKv kv;
+  EventQueue q(kv, 3);
+  q.push(QUAL_EVENT, 130, 1, 1);
+  q.push(QUAL_RESTORE, 130, 1, 1);
+  q.push(QUAL_EVENT, 110, 1, 2);
+  std::vector<uint8_t> before = kv.data["evq"];
+  size_t puts = kv.puts;
+  for (uint16_t c : {305, 302, 602, 601, 350}) TEST_ASSERT_EQUAL_UINT32(0, q.push(QUAL_EVENT, c, 0, 0));
+  TEST_ASSERT_EQUAL(puts, kv.puts);
+  TEST_ASSERT_TRUE(before == kv.data["evq"]);
+  TEST_ASSERT_EQUAL_UINT32(3, q.lastEvno());
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{1, 2, 3}) == evnos(q));
+  TEST_ASSERT_EQUAL_UINT32(4, q.push(QUAL_EVENT, 130, 1, 3));   // тревога — как прежде
+  TEST_ASSERT_TRUE((std::vector<uint32_t>{2, 3, 4}) == evnos(q));
+}
+
+// Оставшийся предел: 40 тревог без служебных — 8 самых старых потеряны.
+void test_40_alarms_lose_oldest_8() {
+  MemKv kv;
+  EventQueue q(kv);
+  for (int i = 0; i < 40; i++) TEST_ASSERT_EQUAL_UINT32(i + 1, q.push(QUAL_EVENT, 130, 1, (uint16_t)(i + 1)));
+  std::vector<uint32_t> v = evnos(q);
+  TEST_ASSERT_EQUAL(32, v.size());
+  for (size_t i = 0; i < 32; i++) TEST_ASSERT_EQUAL_UINT32(9 + i, v[i]);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_report_roundtrip_8_events);
@@ -363,5 +473,11 @@ int main() {
   RUN_TEST(test_resync_renumbers_and_persists);
   RUN_TEST(test_resync_empty_queue_adopts_number);
   RUN_TEST(test_resync_failure_changes_nothing);
+  RUN_TEST(test_service_class);
+  RUN_TEST(test_periodic_test_replaces_queued_one);
+  RUN_TEST(test_overflow_alarm_evicts_oldest_service_first);
+  RUN_TEST(test_overflow_service_evicts_oldest_service);
+  RUN_TEST(test_overflow_service_not_queued_over_alarms);
+  RUN_TEST(test_40_alarms_lose_oldest_8);
   return UNITY_END();
 }

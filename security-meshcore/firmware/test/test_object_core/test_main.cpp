@@ -640,6 +640,53 @@ void test_drop_queue_clears_stale_flash_after_failed_ack_write() {
   TEST_ASSERT_EQUAL_UINT32(2, q.lastEvno());
 }
 
+// Прибор вне связи 100 периодов теста, перед этим 5 тревог: в очереди E305, 5 тревог и ровно
+// один E602; при возврате связи всё доставляется.
+void test_long_outage_keeps_alarms_and_one_test() {
+  ObjectCfg c = defaultCfg();
+  c.test_period_min = 1;
+  for (uint8_t i = 0; i < 5; i++) {
+    c.in[i].purpose = Purpose::Panic;
+    c.in[i].contact = Contact::NO;
+    c.in[i].zone = (uint16_t)(i + 1);
+    c.in[i].part = 1;
+    c.in[i].debounce_ms = 50;
+  }
+  Rig r(c);
+  r.answers = false;
+  r.begin();
+  for (uint16_t mv : {3300, 0})
+    for (int k = 0; k < 5; k++) {
+      for (uint8_t i = 0; i < 5; i++) r.core.onSample(i, mv, r.now);
+      r.run(100);
+    }
+  TEST_ASSERT_EQUAL(6, r.core.status().queued);
+  r.run(100 * 60000);
+  TEST_ASSERT_EQUAL(7, r.core.status().queued);
+  {
+    EventQueue q(r.kv);
+    Event e[8];
+    TEST_ASSERT_EQUAL(7, q.peek(e, 8));
+    TEST_ASSERT_EQUAL(305, e[0].code);
+    for (int i = 1; i <= 5; i++) {
+      TEST_ASSERT_EQUAL(120, e[i].code);
+      TEST_ASSERT_EQUAL(i, e[i].zone);
+    }
+    TEST_ASSERT_EQUAL(602, e[6].code);
+  }
+  r.answers = true;
+  r.run(3 * 60000);
+  TEST_ASSERT_EQUAL(0, r.core.status().queued);
+  TEST_ASSERT_EQUAL(5, r.countCode(120));
+  TEST_ASSERT_EQUAL(1, r.countCode(305));
+  // Первый отчёт после возврата связи несёт все 7 событий, тест в нём один.
+  const Report& first = r.reports[0];
+  TEST_ASSERT_EQUAL(7, first.count);
+  size_t tests = 0;
+  for (size_t i = 0; i < first.count; i++) tests += first.ev[i].code == 602;
+  TEST_ASSERT_EQUAL(1, tests);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -662,5 +709,6 @@ int main(int, char**) {
   RUN_TEST(test_begin_without_restart_event);
   RUN_TEST(test_drop_queue_keeps_numbering_and_persists);
   RUN_TEST(test_drop_queue_clears_stale_flash_after_failed_ack_write);
+  RUN_TEST(test_long_outage_keeps_alarms_and_one_test);
   return UNITY_END();
 }

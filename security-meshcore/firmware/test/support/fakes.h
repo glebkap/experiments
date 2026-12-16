@@ -48,6 +48,7 @@ struct FakeRng : Rng {
 struct MemKv : KvStore {
   std::map<std::string, std::vector<uint8_t>> data;
   bool fail_puts = false;
+  size_t puts = 0;   // вызовы put (в том числе неудачные)
 
   bool get(const char* key, uint8_t* buf, size_t cap, size_t* len) override {
     auto it = data.find(key);
@@ -58,6 +59,7 @@ struct MemKv : KvStore {
   }
 
   bool put(const char* key, const uint8_t* buf, size_t len) override {
+    puts++;
     if (fail_puts) return false;
     data[key].assign(buf, buf + len);
     return true;
