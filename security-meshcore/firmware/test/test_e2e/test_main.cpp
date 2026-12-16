@@ -767,6 +767,56 @@ static void test_reconfigure_network_with_queued_event() {
   }
 }
 
+// Хранилище базового, у которого может отказывать чтение ячеек очереди q<n> (qh читается).
+struct FlakyQKv : MemKv {
+  bool fail_q = false;
+  bool get(const char* key, uint8_t* buf, size_t cap, size_t* len) override {
+    if (fail_q && key[0] == 'q' && strcmp(key, "qh") != 0) return false;
+    return MemKv::get(key, buf, cap, len);
+  }
+};
+
+// Голова очереди базового не читается: базовый замолкает (ни строки в ЦО, ни ответа приборам),
+// прибор держит события; чтение восстановилось — все события в ЦО по порядку и по разу.
+static void test_base_stalls_on_unreadable_head_then_resumes() {
+  for (uint64_t seed : kSeeds) {
+    setCtx(__func__, seed);
+    World w(seed);
+    FlakyQKv* kv = new FlakyQKv;
+    w.base_kv.reset(kv);
+    w.bootBase();
+    SimDevice& d = w.addDevice(cfgFor(1001), seed * 100 + 1);
+    CHECK(w.settle(10 * kMin));
+    w.run(1 * kMin);
+    size_t lines = w.host.lines.size();
+
+    kv->fail_q = true;
+    pulse(w, d, 0);                          // базовый ставит событие и не может его прочитать
+    w.run(10000);
+    CHECK(w.base->stalled());
+    size_t stalled_lines = w.host.lines.size();
+    CHECK(stalled_lines <= lines + 1);       // не больше одного контроля связи до остановки
+    size_t down = w.down.n_sent;
+    pulse(w, d, 1);
+    pulse(w, d, 2);
+    w.run(3 * kMin);
+    CHECK_EQ((int)stalled_lines, (int)w.host.lines.size());   // ни события, ни контроля связи
+    CHECK(w.host.part.empty());
+    CHECK_EQ((int)down, (int)w.down.n_sent);                  // ни HS2, ни ACK
+    CHECK(d.core->status().queued >= 2);                     // прибор держит события
+
+    kv->fail_q = false;
+    CHECK(w.settle(30 * kMin));
+    CHECK(!w.base->stalled());
+    w.run(1 * kMin);
+    size_t hb = 0;
+    for (size_t i = stalled_lines; i < w.host.lines.size(); i++) hb += w.host.lines[i][0] == '1';
+    CHECK(hb >= 1);
+    checkDevices(w);
+    checkCentre(w, expectedLines(w));
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_exactly_once_with_30pct_loss_both_ways);
@@ -782,5 +832,6 @@ int main(int, char**) {
   RUN_TEST(test_device_queue_lost_numbering_resyncs);
   RUN_TEST(test_reconfigure_object_number_with_queued_event);
   RUN_TEST(test_reconfigure_network_with_queued_event);
+  RUN_TEST(test_base_stalls_on_unreadable_head_then_resumes);
   return UNITY_END();
 }

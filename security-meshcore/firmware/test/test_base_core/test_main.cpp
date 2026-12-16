@@ -32,6 +32,15 @@ static KeyPair makeKeys(FakeRng& rng) {
 struct SelKv : MemKv {
   bool fail_d = false;
   size_t dels = 0;
+  std::string fail_get;      // get этого ключа не удаётся
+  size_t failed_gets = 0;
+  bool get(const char* key, uint8_t* buf, size_t cap, size_t* len) override {
+    if (!fail_get.empty() && fail_get == key) {
+      failed_gets++;
+      return false;
+    }
+    return MemKv::get(key, buf, cap, len);
+  }
   bool put(const char* key, const uint8_t* buf, size_t len) override {
     if (fail_d && key[0] == 'd') return false;
     return MemKv::put(key, buf, len);
@@ -143,6 +152,16 @@ static std::string line(uint16_t object, const Event& e) {
   TEST_ASSERT_EQUAL(SG_LINE_LEN, formatCid(12, 3, object, e, b));
   return std::string((const char*)b, SG_LINE_LEN);
 }
+
+// Строки контроля связи (начинаются с '1'), выданные в ЦО.
+static size_t heartbeats(const MemStream& host) {
+  size_t k = 0;
+  for (size_t i = 0; i + SG_LINE_LEN <= host.out.size(); i += SG_LINE_LEN)
+    if (host.out[i] == '1') k++;
+  return k;
+}
+
+static const uint16_t kSelfObj0 = 88;   // объект событий injectForSelftest в тестах остановки
 
 static Event e531() {
   Event e = ev(0, 531, 0);
@@ -434,6 +453,102 @@ static void test_table_eviction_lru() {
   TEST_ASSERT_TRUE(l[4] == line(2, ev(1)));
 }
 
+// --- нечитаемая голова очереди останавливает базовый (решение владельца от 2026-12-16) ---
+
+// Кадр прибора в базовый; true — базовый что-то передал в ответ.
+static bool frameAnswered(Rig& r, const uint8_t* f, size_t n) {
+  size_t before = r.radio.sent.size();
+  r.core->onFrame(f, n, r.now);
+  return r.radio.sent.size() != before;
+}
+
+// Голова не читается: без пропуска, без единой записи в ЦО (ни событий, ни контроля связи)
+// больше 60 с, кадры приборов без ответа; чтение восстановилось — всё по порядку, по разу.
+static void test_unreadable_head_stalls_then_resumes_in_order() {
+  Rig r;
+  Device a(1, r.base_kp.pub, 1234);
+  r.handshake(a);
+  uint32_t acked = 0;
+  TEST_ASSERT_TRUE(r.report(a, {ev(1, 130, 1), ev(2, 130, 2), ev(3, 130, 3)}, &acked));
+  TEST_ASSERT_EQUAL(3, acked);
+  std::vector<uint8_t> qh = r.kv.data["qh"];
+  r.kv.fail_get = "q0";                 // голова — событие 1
+  r.run(65000);
+  TEST_ASSERT_TRUE(r.core->stalled());
+  TEST_ASSERT_EQUAL(0, r.host.out.size());
+  TEST_ASSERT_EQUAL(3, r.core->queued());
+  TEST_ASSERT_TRUE(qh == r.kv.data["qh"]);
+  TEST_ASSERT_TRUE(r.kv.failed_gets >= 60 && r.kv.failed_gets <= 66);   // не чаще раза в секунду
+
+  // Кадры приборов не обрабатываются: ни HS2, ни ACK, ни записи в таблицу.
+  uint8_t f[kMaxFrame];
+  uint8_t pt[REPORT_MAX_BYTES];
+  Event e4 = ev(4, 130, 4);
+  size_t pn = encodeReport(1234, 4000, &e4, 1, pt);
+  size_t fn = a.s.sealData(pt, pn, f);
+  std::map<std::string, std::vector<uint8_t>> before = r.kv.data;
+  TEST_ASSERT_FALSE(frameAnswered(r, f, fn));
+  Device b(2, r.base_kp.pub, 555);
+  fn = b.s.startHandshake(f);
+  TEST_ASSERT_FALSE(frameAnswered(r, f, fn));
+  TEST_ASSERT_TRUE(before == r.kv.data);
+  TEST_ASSERT_EQUAL(3, r.core->queued());
+  r.run(5000);
+  TEST_ASSERT_EQUAL(0, r.host.out.size());
+
+  r.kv.fail_get.clear();               // чтение восстановилось
+  r.run(1100);
+  TEST_ASSERT_FALSE(r.core->stalled());
+  r.run(40000);
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(3, c.size());
+  for (uint16_t z = 1; z <= 3; z++) TEST_ASSERT_TRUE(c[z - 1] == line(1234, ev(z, 130, z)));
+  TEST_ASSERT_TRUE(heartbeats(r.host) >= 1);   // контроль связи снова идёт
+  TEST_ASSERT_EQUAL(0, r.core->queued());
+  // Прибор повторяет событие 4 — теперь оно принимается.
+  TEST_ASSERT_TRUE(r.report(a, {e4}, &acked));
+  TEST_ASSERT_EQUAL(4, acked);
+  r.run(5000);
+  TEST_ASSERT_EQUAL(4, r.cid().size());
+}
+
+// Запись головы неверной длины — то же самое.
+static void test_wrong_length_head_stalls() {
+  Rig r(512, 4);
+  for (uint16_t z = 1; z <= 2; z++) r.core->injectForSelftest(kSelfObj0, ev(z, 130, z));
+  std::vector<uint8_t> good = r.kv.data["q0"];
+  r.kv.data["q0"].pop_back();
+  r.run(61000);
+  TEST_ASSERT_TRUE(r.core->stalled());
+  TEST_ASSERT_EQUAL(0, r.host.out.size());
+  TEST_ASSERT_EQUAL(2, r.core->queued());
+  r.kv.data["q0"] = good;
+  r.run(10000);
+  TEST_ASSERT_FALSE(r.core->stalled());
+  std::vector<std::string> c = r.cid();
+  TEST_ASSERT_EQUAL(2, c.size());
+  TEST_ASSERT_TRUE(c[0] == line(kSelfObj0, ev(1, 130, 1)));
+  TEST_ASSERT_TRUE(c[1] == line(kSelfObj0, ev(2, 130, 2)));
+}
+
+// Голова не читается и не восстанавливается; перезапуск базового — по-прежнему остановлен
+// (с первого tick), qh не меняется, в ЦО ничего.
+static void test_stall_survives_restart() {
+  Rig r;
+  for (uint16_t z = 1; z <= 3; z++) r.core->injectForSelftest(kSelfObj0, ev(z, 130, z));
+  r.kv.fail_get = "q0";
+  std::vector<uint8_t> qh = r.kv.data["qh"];
+  r.boot();                             // остановка найдена при запуске
+  TEST_ASSERT_TRUE(r.core->stalled());
+  r.run(30000);
+  r.boot();
+  r.run(61000);
+  TEST_ASSERT_TRUE(r.core->stalled());
+  TEST_ASSERT_EQUAL(3, r.core->queued());
+  TEST_ASSERT_TRUE(qh == r.kv.data["qh"]);
+  TEST_ASSERT_EQUAL(0, r.host.out.size());
+}
+
 static void test_bad_report_plaintext_ignored() {
   Rig r;
   Device a(1, r.base_kp.pub, 1234);
@@ -469,5 +584,8 @@ int main(int, char**) {
   RUN_TEST(test_ring_many_laps_in_order_exactly_once);
   RUN_TEST(test_ring_full_refuses_and_keeps_head_slot);
   RUN_TEST(test_ring_restart_across_wrap);
+  RUN_TEST(test_unreadable_head_stalls_then_resumes_in_order);
+  RUN_TEST(test_wrong_length_head_stalls);
+  RUN_TEST(test_stall_survives_restart);
   return UNITY_END();
 }

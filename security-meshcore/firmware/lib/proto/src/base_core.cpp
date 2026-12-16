@@ -13,6 +13,7 @@ constexpr size_t kEvRec = 2 + 4 + 1 + 2 + 1 + 2;
 constexpr size_t kHeadRec = 8;
 constexpr size_t kKeyLen = 12;  // 'q' + 10 цифр + '\0'
 constexpr uint16_t kCodeNewDevice = 531;
+constexpr uint32_t kStallRetryMs = 1000;   // голова при остановке перечитывается не чаще
 
 void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -74,10 +75,32 @@ void BaseCore::load() {
     any = true;
   }
   seen_ctr_ = any ? max_seen + 1 : 0;
+  uint16_t object;
+  Event e;
+  stalled_ = queued() > 0 && !readHead(&object, &e);
+}
+
+bool BaseCore::readHead(uint16_t* object, Event* e) {
+  uint8_t b[kEvRec];
+  size_t len = 0;
+  char key[kKeyLen];
+  makeKey(key, 'q', slot(head_));
+  // «Нет ключа», «ошибка чтения» и «неверная длина» неразличимы и значат одно.
+  if (!kv_.get(key, b, sizeof(b), &len) || len != kEvRec) return false;
+  *object = get16(b);
+  e->evno = getU32(b + 2);
+  e->qual = b[6];
+  e->code = get16(b + 7);
+  e->part = b[9];
+  e->zone = get16(b + 10);
+  return true;
 }
 
 void BaseCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
   (void)now_ms;
+  // Остановлен: кадры приборов не обрабатываются вовсе — приборы держат события и повторяют,
+  // их может принять запасной базовый.
+  if (stalled_) return;
   uint8_t out[kMaxFrame];
   uint8_t pt[kMaxPlain];
   size_t out_len = 0;
@@ -224,30 +247,40 @@ bool BaseCore::enqueue(uint16_t object, const Event* ev, size_t n) {
 void BaseCore::injectForSelftest(uint16_t object, const Event& e) { enqueue(object, &e, 1); }
 
 void BaseCore::tick(uint32_t now_ms) {
+  uint16_t object;
+  Event e;
+  if (stalled_) {
+    // Остановлен: в ЦО ничего (ни событий, ни контроля связи — link_.tick не вызывается),
+    // голова перечитывается не чаще раза в секунду; прочиталась — работа продолжается.
+    if (retry_armed_ && now_ms - retry_ms_ < kStallRetryMs) return;
+    retry_armed_ = true;
+    retry_ms_ = now_ms;
+    if (!readHead(&object, &e)) return;
+    stalled_ = false;
+  } else if (link_.idle() && queued() > 0 && !readHead(&object, &e)) {
+    stall(now_ms);   // до link_.tick: в ЦО не уходит даже контроль связи
+    return;
+  }
   if (link_.tick(now_ms) && queued() > 0) {
     // Подтверждено или отброшено: голова сдвигается записью qh; ячейка остаётся и будет
     // перезаписана. При отказе записи qh событие уйдёт снова.
     if (saveHead(head_ + 1, tail_)) head_++;
   }
-  while (link_.idle() && queued() > 0) {
-    uint8_t b[kEvRec];
-    size_t len = 0;
-    char key[kKeyLen];
-    makeKey(key, 'q', slot(head_));
-    if (kv_.get(key, b, sizeof(b), &len) && len == kEvRec) {
-      Event e;
-      e.evno = getU32(b + 2);
-      e.qual = b[6];
-      e.code = get16(b + 7);
-      e.part = b[9];
-      e.zone = get16(b + 10);
-      link_.send(get16(b), e);
-      break;
+  if (link_.idle() && queued() > 0) {
+    if (readHead(&object, &e)) {
+      link_.send(object, e);
+    } else {
+      stall(now_ms);
     }
-    // Голова отсутствует или испорчена — пропустить, чтобы очередь не встала.
-    head_++;
-    saveHead(head_, tail_);
   }
+}
+
+// Голова не читается: не пропускается никогда (решение владельца от 2026-12-16) — базовый
+// замолкает, ЦО видит потерю приёмника, события ждут вмешательства.
+void BaseCore::stall(uint32_t now_ms) {
+  stalled_ = true;
+  retry_armed_ = true;
+  retry_ms_ = now_ms;
 }
 
 }  // namespace sm

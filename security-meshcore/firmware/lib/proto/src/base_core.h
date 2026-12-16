@@ -19,6 +19,7 @@
 //
 // Выдача в ЦО по одному событию через SurgardLink; событие снимается с очереди (запись qh) только
 // после подтверждения; del не вызывается. После перезапуска головное событие отправляется снова (at-least-once).
+// Голова, которую нельзя прочитать, не пропускается: базовый останавливается (stalled()).
 #pragma once
 
 #include <stddef.h>
@@ -51,6 +52,12 @@ class BaseCore {
   void tick(uint32_t now_ms);
   void injectForSelftest(uint16_t object, const Event& e);  // только для сборки SM_SELFTEST и тестов
   size_t queued() const { return (size_t)(tail_ - head_); }
+  // Голова непустой очереди не читается (нет ключа, ошибка чтения, неверная длина): голова не
+  // пропускается, qh не меняется. Пока остановлен — в ЦО ничего (ни событий, ни контроля
+  // связи), кадры приборов не обрабатываются (ни HS2, ни таблицы, ни ACK); голова
+  // перечитывается не чаще раза в секунду, прочиталась — работа продолжается по порядку.
+  // Остановка, найденная при запуске (load), действует так же.
+  bool stalled() const { return stalled_; }
 
  private:
   struct Dev {
@@ -68,6 +75,8 @@ class BaseCore {
   bool saveDev(size_t i);                  // пишет d<i>, снимает dirty при успехе
   bool enqueue(uint16_t object, const Event* ev, size_t n);
   bool saveHead(uint32_t head, uint32_t tail);
+  bool readHead(uint16_t* object, Event* e);   // false — голова не читается или неверной длины
+  void stall(uint32_t now_ms);
   uint32_t slot(uint32_t n) const;        // ячейка кольца очереди: n % queue_cap_
   void sendAck(uint32_t sid, uint32_t evno);
   void load();
@@ -82,6 +91,9 @@ class BaseCore {
   uint32_t head_ = 0;
   uint32_t tail_ = 0;
   uint32_t seen_ctr_ = 0;
+  bool stalled_ = false;
+  bool retry_armed_ = false;   // retry_ms_ задан (остановка при load — первая попытка на первом tick)
+  uint32_t retry_ms_ = 0;
   Dev devs_[kMaxTable];
 };
 
