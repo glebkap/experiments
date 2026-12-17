@@ -950,6 +950,12 @@ async function provisionBaseDevice() {
     showBaseError(`Ошибка настройки базового: ${e.message || e}`);
   } finally {
     appState.baseBusy = false;
+    if (appState.baseSerial.isOpen && appState.baseInfo) {
+      updateBaseUI(`Базовый v${appState.baseInfo.ver} (${appState.baseInfo.provisioned ? "настроен" : "чистый"})`, "badge-ok");
+    } else if (!appState.baseSerial.isOpen && !appState.baseInfo) {
+      // уже выставлено «Настроен (режим Sur-Gard)» или «Не подключено»
+      $("btn-base-provision").disabled = true;
+    }
   }
 }
 
