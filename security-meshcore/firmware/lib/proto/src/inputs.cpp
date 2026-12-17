@@ -58,6 +58,29 @@ Loop Inputs::state(uint8_t idx) const {
 
 bool Inputs::armed(uint8_t part) const { return !has_key_[part] || part_armed_[part]; }
 
+bool Inputs::needsFastPoll() const {
+  for (size_t i = 0; i < INPUT_COUNT; i++) {
+    if (cfg_[i].purpose == Purpose::Off) continue;
+    if (!st_[i].have_stable || st_[i].cand_active) return true;
+  }
+  return false;
+}
+
+uint32_t Inputs::nextDeadlineMs(uint32_t now_ms) const {
+  if (needsFastPoll()) return 0;
+  uint32_t best = UINT32_MAX;
+  for (size_t i = 0; i < INPUT_COUNT; i++) {
+    if (cfg_[i].purpose == Purpose::Off) continue;
+    const St& s = st_[i];
+    if (!s.have_prev || !s.deferred) continue;
+    uint32_t wait = static_cast<uint32_t>(cfg_[i].min_interval_s) * 1000u;
+    uint32_t el = now_ms - s.prev_ms;
+    uint32_t rem = el >= wait ? 0 : wait - el;
+    if (rem < best) best = rem;
+  }
+  return best;
+}
+
 void Inputs::out(uint8_t qual, uint16_t code, uint8_t idx) {
   sink_.emit(qual, code, cfg_[idx].part, cfg_[idx].zone);
 }

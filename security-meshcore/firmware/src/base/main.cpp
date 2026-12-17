@@ -12,10 +12,13 @@
 #include <monocypher.h>
 #include <netcode.h>
 #include <noise_ik.h>
+#include <optional>
+#include <sealing_kv.h>
 #include <string.h>
 #include <target.h>
 
 #include "../common/esp_rng.h"
+#include "../common/hw_security.h"
 #include "../common/nvs_kv.h"
 #include "../common/mesh_transport.h"
 #include "../common/usb_lines.h"
@@ -47,7 +50,10 @@ constexpr uint16_t kSelftestMaxZone = 999;
 #endif
 
 EspRng rng;
-NvsKv kv;
+NvsKv raw_kv;
+std::optional<sm::SealingKv> sealed_kv;
+sm::KvStore* kv_store = &raw_kv;
+sm::SecurityStatus sec_status;
 UsbLines usb;
 
 char line[sm::kCfgMaxLine + 16];
@@ -59,13 +65,13 @@ bool restart_pending = false;
 bool loadNet(sm::NetCode* n) {
   uint8_t b[kNetLen];
   size_t len = 0;
-  return kv.get(kKeyNet, b, sizeof b, &len) && sm::decodeNetBin(b, len, n);
+  return kv_store->get(kKeyNet, b, sizeof b, &len) && sm::decodeNetBin(b, len, n);
 }
 
 bool loadCfg(sm::BaseCfg* c) {
   uint8_t b[kCfgLen];
   size_t len = 0;
-  if (!kv.get(kKeyCfg, b, sizeof b, &len) || len != kCfgLen || b[0] != kCfgVersion) return false;
+  if (!kv_store->get(kKeyCfg, b, sizeof b, &len) || len != kCfgLen || b[0] != kCfgVersion) return false;
   if (b[1] > 99 || b[2] > 9) return false;
   c->rr = b[1];
   c->line = b[2];
@@ -77,7 +83,7 @@ bool loadSettings(sm::BaseCfg* c, sm::NetCode* n, sm::KeyPair* kp) {
   if (!loadNet(n) || !loadCfg(c)) return false;
   uint8_t priv[32];
   size_t len = 0;
-  bool ok = kv.get(kKeyBase, priv, sizeof priv, &len) && len == sizeof priv;
+  bool ok = kv_store->get(kKeyBase, priv, sizeof priv, &len) && len == sizeof priv;
   if (ok) {
     sm::keypairFromPriv(priv, kp);
     ok = memcmp(kp->pub, n->base_pub, sizeof kp->pub) == 0;
@@ -111,20 +117,22 @@ class Handlers final : public sm::CfgHandlers {
     return ok;
   }
 
+  sm::SecurityStatus security() const override { return sec_status; }
+
   // Настройка — только на хранилище без очереди: qh читается (очередь прежней настройки) —
   // not_empty, ничего не пишется; выход — erase_flash. Иначе пустой qh (BaseCore::initStore),
   // затем net, bcfg и последним basekey: без годного basekey прибор считается ненастроенным.
   sm::ProvisionResult provisionBase(const uint8_t priv[32], const sm::NetCode& n, uint8_t rr,
                                     uint8_t ln) override {
-    switch (sm::BaseCore::initStore(kv)) {
+    switch (sm::BaseCore::initStore(*kv_store)) {
       case sm::BaseCore::InitStore::NotEmpty: return sm::ProvisionResult::NotEmpty;
       case sm::BaseCore::InitStore::Failed: return sm::ProvisionResult::Store;
       case sm::BaseCore::InitStore::Ok: break;
     }
     uint8_t nb[kNetLen];
-    if (!sm::encodeNetBin(n, nb) || !kv.put(kKeyNet, nb, sizeof nb)) return sm::ProvisionResult::Store;
+    if (!sm::encodeNetBin(n, nb) || !kv_store->put(kKeyNet, nb, sizeof nb)) return sm::ProvisionResult::Store;
     const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln};
-    if (!kv.put(kKeyCfg, cb, sizeof cb) || !kv.put(kKeyBase, priv, 32)) return sm::ProvisionResult::Store;
+    if (!kv_store->put(kKeyCfg, cb, sizeof cb) || !kv_store->put(kKeyBase, priv, 32)) return sm::ProvisionResult::Store;
     restart_pending = true;
     return sm::ProvisionResult::Ok;
   }
@@ -214,7 +222,14 @@ void setup() {
   // board.begin() включает Vext (на этой плате — низким уровнем, см. docs/stand.md);
   // экран базовому не нужен.
   digitalWrite(PIN_VEXT_EN, HIGH);
-  bool fs_ok = kv.begin();
+  uint8_t kek[32];
+  bool sec_ok = hwSecurityInit(&sec_status, kek);
+  bool fs_ok = sec_ok && raw_kv.begin();
+  if (fs_ok && sec_status.kv_enc) {
+    sealed_kv.emplace(raw_kv, rng, kek);
+    kv_store = &*sealed_kv;
+  }
+  crypto_wipe(kek, sizeof kek);
 
   sm::BaseCfg cfg;
   sm::NetCode net;
@@ -238,7 +253,7 @@ void setup() {
   Serial.setTxTimeoutMs(kTxTimeoutMs);
   if (!provisioned_mode) return;
 
-  static sm::BaseCore base(cfg, kp, *radio, rng, kv, host);
+  static sm::BaseCore base(cfg, kp, *radio, rng, *kv_store, host);
   crypto_wipe(&kp, sizeof kp);
   core = &base;
   radio->onFrame(onRadioFrame, nullptr);

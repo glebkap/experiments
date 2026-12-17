@@ -257,7 +257,11 @@ async function probeObjectDevice() {
       updateObjectButtons();
       return;
     }
-    $("obj-fw-info").textContent = `${info.fw} v${info.ver} (${info.provisioned ? "настроен" : "не настроен"})`;
+    const secTags = [];
+    if (info.kv_enc) secTags.push("NVS шифр.");
+    if (info.flash_enc) secTags.push("Flash шифр.");
+    const secSuffix = secTags.length ? ` · ${secTags.join(", ")}` : "";
+    $("obj-fw-info").textContent = `${info.fw} v${info.ver} (${info.provisioned ? "настроен" : "не настроен"})${secSuffix}`;
     $("obj-dev-pub").textContent = info.dev_pub ? `${info.dev_pub.slice(0, 12)}…` : "создастся при записи";
 
     if (info.fw !== "object") {

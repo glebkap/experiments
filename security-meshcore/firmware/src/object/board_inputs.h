@@ -19,14 +19,26 @@ class BoardInputs {
 
   // true раз в kSampleMs: прочитаны все входы, mv() обновлены.
   bool sample(uint32_t now_ms);
+  // Принудительный немедленный опрос (после пробуждения из сна).
+  void sampleNow(uint32_t now_ms);
   uint16_t mv(uint8_t idx) const { return idx < sm::INPUT_COUNT ? mv_[idx] : 0; }
 
   // true при первом вызове и затем раз в kBatteryMs: battMv() обновлено.
   bool battery(uint32_t now_ms);
+  uint32_t nextBatteryMs(uint32_t now_ms) const;
   uint16_t battMv() const { return batt_mv_; }
 
   // true при отпускании кнопки после короткого (< 1 с) нажатия.
   bool buttonShort(uint32_t now_ms);
+  // true, если кнопка нажата или идёт её антидребезг (засыпать нельзя).
+  bool buttonBusy() const { return btn_raw_ || btn_stable_; }
+
+  // true, если хотя бы один включённый вход использует аналоговые пороги (EOL / EOL2).
+  static bool hasAnalogActive(const sm::InputCfg in[sm::INPUT_COUNT]);
+  // Настраивает пробуждение ESP32-S3 из light sleep по кнопке и цифровым входам NO/NC.
+  // false — кнопка нажата или цифровой вход уже изменился относительно последнего mv() (не спать).
+  bool prepareLightSleepWakeup(const sm::InputCfg in[sm::INPUT_COUNT]);
+  void clearLightSleepWakeup(const sm::InputCfg in[sm::INPUT_COUNT]);
 
  private:
   bool pull_[sm::INPUT_COUNT] = {};

@@ -30,6 +30,7 @@ class Ui {
   bool begin(uint16_t screen_s, uint32_t now_ms);
   // Нажатие кнопки: включает экран. true — экран уже был включён (нажатие — для прибора).
   bool press(uint32_t now_ms);
+  bool isOn() const { return ok_ && on_; }
   void loop(uint32_t now_ms, const UiView& v);
 
  private:

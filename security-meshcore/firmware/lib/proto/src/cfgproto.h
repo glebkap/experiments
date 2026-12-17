@@ -18,6 +18,11 @@ constexpr size_t kCfgMaxLine = 2048;   // длиннее — too_long без р�
 // прежней настройки, ничего не записано (ответ not_empty).
 enum class ProvisionResult : uint8_t { Ok, Store, NotEmpty };
 
+struct SecurityStatus {
+  bool flash_enc = false;   // аппаратное шифрование flash (SPI_BOOT_CRYPT_CNT)
+  bool kv_enc = false;      // шифрование хранилища smkv аппаратным ключом (eFuse HMAC + SealingKv)
+};
+
 // Действия прошивки. Методы, не относящиеся к её виду, не вызываются.
 struct CfgHandlers {
   virtual bool loadObject(ObjectCfg* c, NetCode* n) = 0;   // false — настроек нет (во flash)
@@ -35,6 +40,7 @@ struct CfgHandlers {
                                         uint8_t line) = 0;
   virtual size_t queuedEvents() = 0;   // недоставленные события в очереди прибора (во flash)
   virtual bool dropQueue() = 0;        // удаляет их, нумерация сохраняется; false — ошибка записи
+  virtual SecurityStatus security() const { return SecurityStatus{}; }
 
  protected:
   ~CfgHandlers() = default;

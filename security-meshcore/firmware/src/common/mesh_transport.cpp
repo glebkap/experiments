@@ -26,12 +26,15 @@ constexpr uint32_t kRttMarginMs = 2000;
 
 // Объекты MeshCore, нужные Mesh. Глобальные, чтобы быть готовыми к вызову конструктора
 // MeshTransport (Dispatcher читает часы уже в конструкторе).
+constexpr int kPoolSize = 16;
 ArduinoMillis ms_clock;
 StdRNG mesh_rng;   // только задержки MeshCore; Arduino random() = esp_random()
 SimpleMeshTables tables;
-StaticPoolPacketManager pool(16);
+StaticPoolPacketManager pool(kPoolSize);
 
 }  // namespace
+
+extern RADIO_CLASS radio;
 
 MeshTransport::MeshTransport() : mesh::Mesh(radio_driver, ms_clock, mesh_rng, rtc_clock, pool, tables) {
   memset(&ch_, 0, sizeof ch_);
@@ -63,6 +66,7 @@ bool MeshTransport::begin(const sm::NetCode& net) {
 
 bool MeshTransport::send(const uint8_t* frame, size_t n) {
   if (frame == nullptr || n == 0 || n > MAX_GROUP_DATA_LENGTH) return false;
+  if (asleep_) setSleep(false);
   uint8_t padded[16];
   if (frame[0] == sm::kNoSess && n == sm::kHdrLen + sm::kNoSessBody) {
     // NOSESS без счётчика: соль в хвосте того же блока AES не меняет длину пакета в эфире
@@ -80,7 +84,35 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
   return true;
 }
 
-void MeshTransport::loop() { mesh::Mesh::loop(); }
+void MeshTransport::loop() {
+  if (asleep_) return;
+  mesh::Mesh::loop();
+}
+
+bool MeshTransport::isBusy() const {
+  if (asleep_) return false;
+  if (pool.getFreeCount() != kPoolSize) return true;
+  if (!radio_driver.isInRecvMode()) return true;
+  if (radio_driver.isReceiving()) return true;
+  return false;
+}
+
+bool MeshTransport::setSleep(bool sleep) {
+  if (sleep == asleep_) return true;
+  if (sleep) {
+    if (isBusy()) return false;
+    radio.sleep(true);   // warm sleep: сохраняет частоту, полосу, SF, CR и мощность
+    board.loRaFEMControl.setSleepModeEnable();
+    asleep_ = true;
+    return true;
+  }
+  board.loRaFEMControl.setRxModeEnable();
+  radio.standby();
+  delay(2);   // стабилизация FEM и TCXO перед переходом в RX/TX
+  radio.startReceive();
+  asleep_ = false;
+  return true;
+}
 
 void MeshTransport::onFrame(void (*cb)(const uint8_t* f, size_t n, void* ctx), void* ctx) {
   cb_ = cb;

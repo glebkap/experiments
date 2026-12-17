@@ -1,7 +1,9 @@
 #include "board_inputs.h"
 
 #include <Arduino.h>
+#include <driver/gpio.h>
 #include <driver/rtc_io.h>
+#include <esp_sleep.h>
 #include <target.h>
 
 namespace {
@@ -41,6 +43,11 @@ bool BoardInputs::sample(uint32_t now) {
   return true;
 }
 
+void BoardInputs::sampleNow(uint32_t now) {
+  sampled_ = false;
+  sample(now);
+}
+
 bool BoardInputs::battery(uint32_t now) {
   if (batt_read_ && now - batt_ms_ < kBatteryMs) return false;
   batt_read_ = true;
@@ -50,6 +57,55 @@ bool BoardInputs::battery(uint32_t now) {
   // АЦП2 (GPIO15/16) в этом ядре пересчитывает в него и ошибся бы вчетверо.
   analogReadResolution(12);
   return true;
+}
+
+uint32_t BoardInputs::nextBatteryMs(uint32_t now) const {
+  if (!batt_read_) return 0;
+  uint32_t el = now - batt_ms_;
+  return el >= kBatteryMs ? 0 : kBatteryMs - el;
+}
+
+bool BoardInputs::hasAnalogActive(const sm::InputCfg in[sm::INPUT_COUNT]) {
+  for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
+    if (in[i].purpose == sm::Purpose::Off) continue;
+    if (in[i].contact == sm::Contact::EOL || in[i].contact == sm::Contact::EOL2) return true;
+  }
+  return false;
+}
+
+bool BoardInputs::prepareLightSleepWakeup(const sm::InputCfg in[sm::INPUT_COUNT]) {
+  if (digitalRead(kButton) == LOW) return false;
+  gpio_wakeup_enable((gpio_num_t)kButton, GPIO_INTR_LOW_LEVEL);
+  for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
+    if (in[i].purpose == sm::Purpose::Off) continue;
+    if (in[i].contact == sm::Contact::EOL || in[i].contact == sm::Contact::EOL2) continue;
+    uint8_t pin = kPins[i];
+    if (i < kAnalog) {
+      // После analogReadMilliVolts цифровой входной буфер отключён — возвращаем INPUT_PULLUP.
+      pinMode(pin, INPUT_PULLUP);
+      delayMicroseconds(20);
+    }
+    bool high = digitalRead(pin) == HIGH;
+    bool was_high = mv_[i] >= 1650;
+    if (high != was_high) {
+      clearLightSleepWakeup(in);
+      return false;
+    }
+    gpio_wakeup_enable((gpio_num_t)pin, high ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+  }
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  esp_sleep_enable_gpio_wakeup();
+  return true;
+}
+
+void BoardInputs::clearLightSleepWakeup(const sm::InputCfg in[sm::INPUT_COUNT]) {
+  gpio_wakeup_disable((gpio_num_t)kButton);
+  for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
+    if (in[i].purpose == sm::Purpose::Off) continue;
+    if (in[i].contact == sm::Contact::EOL || in[i].contact == sm::Contact::EOL2) continue;
+    gpio_wakeup_disable((gpio_num_t)kPins[i]);
+  }
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 }
 
 bool BoardInputs::buttonShort(uint32_t now) {

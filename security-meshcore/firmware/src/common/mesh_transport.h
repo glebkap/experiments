@@ -31,6 +31,12 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   void onFrame(void (*cb)(const uint8_t* f, size_t n, void* ctx), void* ctx);
   int16_t lastRssi() const;       // дБм, последнего принятого кадра канала
   uint32_t fastRetryMs() const;   // минимальный интервал повтора с учётом времени в эфире
+  // true, если есть передаваемый/ожидающий пакет или идёт приём кадра.
+  bool isBusy() const;
+  bool isAsleep() const { return asleep_; }
+  // Усыпляет/будит SX1262 (warm sleep с сохранением настроек) и внешний усилитель (FEM).
+  // При send() радио просыпается само. sleep=true возвращает false, если радио занято.
+  bool setSleep(bool sleep);
 
  private:
   bool allowPacketForward(const mesh::Packet* packet) override;
@@ -45,4 +51,5 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   int16_t rssi_ = 0;
   uint32_t fast_retry_ms_ = 0;
   uint32_t nosess_seq_ = 0;
+  bool asleep_ = false;
 };

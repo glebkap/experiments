@@ -80,6 +80,10 @@ class ObjectCore : private EventSink {
   Loop inputState(uint8_t idx) const;
   // Раздел на охране (раздел без входа-ключа — всегда; ключ без первого значения — нет).
   bool armed(uint8_t part) const;
+  // Через сколько мс ядру потребуется следующий вызов tick()/onSample(): 0 — спать нельзя
+  // (идёт антидребезг, ожидается ответ HS2/ACK или срок уже наступил); > 0 — безопасно
+  // усыпить радио и МК на это время (с пробуждением по изменению входов и кнопке).
+  uint32_t nextWakeMs(uint32_t now_ms) const;
 
  private:
   void emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) override;

@@ -157,6 +157,9 @@ void doInfo(bool is_base, const char* ver, CfgHandlers& h, JsonObject r) {
   r["fw"] = is_base ? "base" : "object";
   r["ver"] = ver;
   r["provisioned"] = h.provisioned();
+  SecurityStatus sec = h.security();
+  r["flash_enc"] = sec.flash_enc;
+  r["kv_enc"] = sec.kv_enc;
   uint8_t pub[32];
   char hx[65];
   if (!is_base && h.devicePub(pub)) {

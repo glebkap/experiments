@@ -6,15 +6,20 @@
 #include <Arduino.h>
 #include <cfgproto.h>
 #include <esp_attr.h>
+#include <esp_sleep.h>
 #include <esp_system.h>
 #include <monocypher.h>
 #include <netcode.h>
 #include <noise_ik.h>
 #include <object_core.h>
+#include <optional>
+#include <sealing_kv.h>
+#include <soc/usb_serial_jtag_struct.h>
 #include <string.h>
 #include <target.h>
 
 #include "../common/esp_rng.h"
+#include "../common/hw_security.h"
 #include "../common/nvs_kv.h"
 #include "../common/mesh_transport.h"
 #include "../common/usb_lines.h"
@@ -37,10 +42,24 @@ constexpr size_t kCfgOff = 1 + kNetLen;          // начало полей Obje
 constexpr size_t kSetLen = kCfgOff + 9 + kInputRec * sm::INPUT_COUNT;
 
 EspRng rng;
-NvsKv kv;
+NvsKv raw_kv;
+std::optional<sm::SealingKv> sealed_kv;
+sm::KvStore* kv_store = &raw_kv;
+sm::SecurityStatus sec_status;
 UsbLines usb;
 BoardInputs io;
 Ui ui;
+
+// Параметры энергосбережения (light sleep).
+constexpr uint32_t kUsbGraceMs = 5000;      // задержка после загрузки / последней активности USB
+constexpr uint32_t kMinLightSleepMs = 50;   // короче — не тратим время на вход/выход из сна
+constexpr uint32_t kEolSleepMs = 250;       // период опроса аналоговых шлейфов EOL/EOL2 во сне
+constexpr uint32_t kMaxSleepMs = 60000;     // не дольше интервала проверки батареи
+
+uint32_t last_sof_idx = 0;
+uint32_t last_usb_ms = 0;
+uint32_t sleep_count = 0;
+uint32_t sleep_total_ms = 0;
 
 // Радио, если модуль не запустился: прибор копит события, связи нет.
 struct NoRadio : sm::Radio {
@@ -140,16 +159,44 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
 bool loadSettings(sm::ObjectCfg* c, sm::NetCode* n) {
   uint8_t b[kSetLen];
   size_t len = 0;
-  return kv.get(kKeySet, b, sizeof b, &len) && decodeSettings(b, len, c, n);
+  return kv_store->get(kKeySet, b, sizeof b, &len) && decodeSettings(b, len, c, n);
 }
 
 bool loadDeviceKey(sm::KeyPair* kp) {
   uint8_t priv[32];
   size_t len = 0;
-  bool ok = kv.get(kKeyDev, priv, sizeof priv, &len) && len == sizeof priv;
+  bool ok = kv_store->get(kKeyDev, priv, sizeof priv, &len) && len == sizeof priv;
   if (ok) sm::keypairFromPriv(priv, kp);
   crypto_wipe(priv, sizeof priv);
   return ok;
+}
+
+// Активен ли USB-хост: подключённый ПК шлёт SOF каждые 1 мс, меняя sof_frame_index.
+// На батарее или сетевом БП без USB-хоста счётчик стоит.
+bool usbActive(uint32_t now) {
+  uint32_t sof = USB_SERIAL_JTAG.fram_num.sof_frame_index;
+  if (sof != last_sof_idx || Serial.available() > 0) {
+    last_sof_idx = sof;
+    last_usb_ms = now;
+  }
+  return (uint32_t)(now - last_usb_ms) < kUsbGraceMs;
+}
+
+uint32_t computeSleepMs(uint32_t now) {
+  if (core == nullptr || ui.isOn() || io.buttonBusy()) return 0;
+  if (radio != nullptr && radio->isBusy()) return 0;
+  uint32_t dt = core->nextWakeMs(now);
+  if (dt < kMinLightSleepMs) return 0;
+  uint32_t batt = io.nextBatteryMs(now);
+  if (batt < dt) dt = batt;
+  if (dt > kMaxSleepMs) dt = kMaxSleepMs;
+  if (BoardInputs::hasAnalogActive(cfg.in) && dt > kEolSleepMs) dt = kEolSleepMs;
+  if (radio == nullptr) {
+    uint32_t el = now - started_ms;
+    uint32_t retry = el >= kRadioRetryMs ? 0 : kRadioRetryMs - el;
+    if (retry < dt) dt = retry;
+  }
+  return dt < kMinLightSleepMs ? 0 : dt;
 }
 
 const char* loopName(sm::Loop l) {
@@ -170,7 +217,7 @@ class Handlers final : public sm::CfgHandlers {
 
   bool saveObject(const sm::ObjectCfg& c, const sm::NetCode& n) override {
     uint8_t b[kSetLen];
-    return encodeSettings(c, n, b) && kv.put(kKeySet, b, sizeof b);
+    return encodeSettings(c, n, b) && kv_store->put(kKeySet, b, sizeof b);
   }
 
   // Настройки, от имени которых ядро ставит события в очередь (загружены при запуске).
@@ -194,11 +241,11 @@ class Handlers final : public sm::CfgHandlers {
   bool ensureDeviceKey() override {
     uint8_t priv[32];
     size_t len = 0;
-    bool have = kv.get(kKeyDev, priv, sizeof priv, &len) && len == sizeof priv;
+    bool have = kv_store->get(kKeyDev, priv, sizeof priv, &len) && len == sizeof priv;
     if (!have) {
       rng.reseed();   // свежая затравка от шума АЦП; АЦП перенастраивается при чтении
       rng.fill(priv, sizeof priv);
-      have = kv.put(kKeyDev, priv, sizeof priv);
+      have = kv_store->put(kKeyDev, priv, sizeof priv);
     }
     crypto_wipe(priv, sizeof priv);
     return have;
@@ -224,23 +271,30 @@ class Handlers final : public sm::CfgHandlers {
       }
     }
     JsonObject link = o["link"].to<JsonObject>();
+    uint32_t now = millis();
     if (core == nullptr) {
       link["ready"] = false;
       link["last_ack_s"] = nullptr;
       link["queued"] = 0;
       link["radio"] = radio != nullptr;
-      return;
+    } else {
+      sm::ObjectStatus st = core->status();
+      link["ready"] = st.link_ready;
+      if (st.ever_acked) link["last_ack_s"] = (uint32_t)(now - st.last_ack_ms) / 1000;
+      else link["last_ack_s"] = nullptr;
+      link["queued"] = st.queued;
+      link["radio"] = radio != nullptr;
     }
-    sm::ObjectStatus st = core->status();
-    link["ready"] = st.link_ready;
-    if (st.ever_acked) link["last_ack_s"] = (uint32_t)(millis() - st.last_ack_ms) / 1000;
-    else link["last_ack_s"] = nullptr;
-    link["queued"] = st.queued;
-    link["radio"] = radio != nullptr;
+    JsonObject pwr = o["power"].to<JsonObject>();
+    pwr["usb"] = usbActive(now);
+    pwr["radio_asleep"] = radio != nullptr && radio->isAsleep();
+    pwr["sleep_ready"] = computeSleepMs(now) > 0;
+    pwr["sleeps"] = sleep_count;
+    pwr["sleep_ms"] = sleep_total_ms;
   }
 
   bool eraseAll() override {
-    if (!kv.wipe()) return false;
+    if (!raw_kv.wipe()) return false;
     restart_pending = true;
     return true;
   }
@@ -251,6 +305,8 @@ class Handlers final : public sm::CfgHandlers {
     return loadSettings(&c, &n);
   }
 
+  sm::SecurityStatus security() const override { return sec_status; }
+
   sm::ProvisionResult provisionBase(const uint8_t*, const sm::NetCode&, uint8_t, uint8_t) override {
     return sm::ProvisionResult::Store;
   }
@@ -259,13 +315,13 @@ class Handlers final : public sm::CfgHandlers {
   // EventQueue над тем же хранилищем.
   size_t queuedEvents() override {
     if (core != nullptr) return core->status().queued;
-    sm::EventQueue q(kv, rng);
+    sm::EventQueue q(*kv_store, rng);
     return q.size();
   }
 
   bool dropQueue() override {
     if (core != nullptr) return core->dropQueue();
-    sm::EventQueue q(kv, rng);
+    sm::EventQueue q(*kv_store, rng);
     return q.clear();
   }
 } handlers;
@@ -318,7 +374,14 @@ void setup() {
   radio_retry_mark = 0;
   rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
   board.begin();
-  bool fs_ok = kv.begin();
+  uint8_t kek[32];
+  bool sec_ok = hwSecurityInit(&sec_status, kek);
+  bool fs_ok = sec_ok && raw_kv.begin();
+  if (fs_ok && sec_status.kv_enc) {
+    sealed_kv.emplace(raw_kv, rng, kek);
+    kv_store = &*sealed_kv;
+  }
+  crypto_wipe(kek, sizeof kek);
 
   sm::KeyPair kp;
   bool configured = fs_ok && loadSettings(&cfg, &net) && loadDeviceKey(&kp);
@@ -341,9 +404,11 @@ void setup() {
     r = &transport;
   }
   usb.begin();
+  last_sof_idx = USB_SERIAL_JTAG.fram_num.sof_frame_index;
+  last_usb_ms = millis();
   if (!configured) return;
 
-  static sm::ObjectCore object(cfg, kp, net.base_pub, *r, rng, kv,
+  static sm::ObjectCore object(cfg, kp, net.base_pub, *r, rng, *kv_store,
                                radio != nullptr ? radio->fastRetryMs() : sm::ObjectCore::kFastMs);
   crypto_wipe(&kp, sizeof kp);
   core = &object;
@@ -368,5 +433,31 @@ void loop() {
   if (core != nullptr && radio == nullptr && (uint32_t)(now - started_ms) >= kRadioRetryMs) {
     radio_retry_mark = kRadioRetryMark;
     ESP.restart();
+  }
+  if (core == nullptr) return;
+
+  // Усыпляем радио (SX1262 + FEM), когда ядро не ждёт ответа из эфира; при передаче
+  // нового события MeshTransport::send() разбудит его автоматически.
+  if (radio != nullptr && !radio->isAsleep() && core->nextWakeMs(now) > 0) {
+    radio->setSleep(true);
+  }
+
+  // Лёгкий сон МК: только без подключённого USB-хоста, при погашенном экране и спящем радио.
+  bool usb_on = usbActive(now);
+  uint32_t sleep_ms = usb_on ? 0 : computeSleepMs(now);
+  if (sleep_ms >= kMinLightSleepMs && (radio == nullptr || radio->isAsleep())) {
+    if (io.prepareLightSleepWakeup(cfg.in)) {
+      esp_sleep_enable_timer_wakeup((uint64_t)sleep_ms * 1000ULL);
+      uint32_t t0 = millis();
+      esp_light_sleep_start();
+      io.clearLightSleepWakeup(cfg.in);
+      uint32_t t1 = millis();
+      sleep_count++;
+      sleep_total_ms += (uint32_t)(t1 - t0);
+      // После сна сразу считываем входы и кнопку, чтобы не терять фронт пробуждения.
+      io.sampleNow(t1);
+      for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) core->onSample(i, io.mv(i), t1);
+      if (io.buttonShort(t1) && ui.press(t1)) core->onButton(t1);
+    }
   }
 }

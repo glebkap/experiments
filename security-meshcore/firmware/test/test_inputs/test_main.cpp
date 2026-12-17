@@ -505,6 +505,43 @@ void test_valid_input_cfg() {
   TEST_ASSERT_FALSE(validInputCfg(0, c));
 }
 
+void test_sleep_deadline_and_fast_poll() {
+  Fix f;
+  // Все входы выключены — сроков нет.
+  {
+    Inputs off_in(f.cfg, f.rec);
+    TEST_ASSERT_FALSE(off_in.needsFastPoll());
+    TEST_ASSERT_EQUAL(UINT32_MAX, off_in.nextDeadlineMs(1000));
+  }
+  f.cfg[0] = mk(Purpose::Panic, Contact::NO, 1, 1, true, 10);
+  Inputs in(f.cfg, f.rec);
+  // До первого устойчивого значения — нужен частый опрос.
+  TEST_ASSERT_TRUE(in.needsFastPoll());
+  TEST_ASSERT_EQUAL(0, in.nextDeadlineMs(0));
+
+  settle(in, 0, NO_NORM, 100);
+  TEST_ASSERT_FALSE(in.needsFastPoll());
+  TEST_ASSERT_EQUAL(UINT32_MAX, in.nextDeadlineMs(500));
+
+  // Начался антидребезг тревоги — спать нельзя.
+  in.sample(0, NO_ALM, 1000);
+  TEST_ASSERT_TRUE(in.needsFastPoll());
+  TEST_ASSERT_EQUAL(0, in.nextDeadlineMs(1100));
+
+  // После фиксации тревоги: min_interval идёт, но отложенной тревоги нет -> UINT32_MAX.
+  in.sample(0, NO_ALM, 1300);
+  TEST_ASSERT_FALSE(in.needsFastPoll());
+  TEST_ASSERT_EQUAL(UINT32_MAX, in.nextDeadlineMs(1400));
+
+  // Восстановление и повторная тревога внутри min_interval=10 с -> отложенная тревога
+  // ограничивает сон моментом 1300 + 10000 = 11300.
+  settle(in, 0, NO_NORM, 2000);
+  settle(in, 0, NO_ALM, 3000);
+  TEST_ASSERT_FALSE(in.needsFastPoll());
+  TEST_ASSERT_EQUAL(8000, in.nextDeadlineMs(3300));
+  TEST_ASSERT_EQUAL(0, in.nextDeadlineMs(11300));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_classify_table);
@@ -534,5 +571,6 @@ int main(int, char**) {
   RUN_TEST(test_time_wraparound);
   RUN_TEST(test_code_for);
   RUN_TEST(test_valid_input_cfg);
+  RUN_TEST(test_sleep_deadline_and_fast_poll);
   return UNITY_END();
 }

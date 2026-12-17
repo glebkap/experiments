@@ -168,6 +168,35 @@ Loop ObjectCore::inputState(uint8_t idx) const { return in_.state(idx); }
 
 bool ObjectCore::armed(uint8_t part) const { return in_.armed(part); }
 
+uint32_t ObjectCore::nextWakeMs(uint32_t now_ms) const {
+  if (!begun_) return 0;
+  uint32_t best = in_.nextDeadlineMs(now_ms);
+  if (best == 0) return 0;
+
+  uint32_t period = (uint32_t)cfg_.test_period_min * 60000u;
+  if (period != 0) {
+    uint32_t el = now_ms - test_from_;
+    uint32_t rem = el >= period ? 0 : period - el;
+    if (rem < best) best = rem;
+    if (best == 0) return 0;
+  }
+
+  // После HS1 без сеанса (напр., на NOSESS при пустой очереди) держим RX открытым fast_ms_.
+  if (!sess_.ready() && have_tx_ && (uint32_t)(now_ms - last_tx_ms_) < fast_ms_) return 0;
+
+  if (pending_) {
+    uint32_t el = now_ms - arm_ms_;
+    if (el >= wait_ms_) return 0;
+    // В быстрых повторах радио слушает ответ непрерывно; в редких (базовый недоступен) —
+    // держим RX в окне fast_ms_ после передачи, затем можно спать до следующей попытки.
+    if (unanswered_ <= cfg_.fast_retries) return 0;
+    if (have_tx_ && (uint32_t)(now_ms - last_tx_ms_) < fast_ms_) return 0;
+    uint32_t rem = wait_ms_ - el;
+    if (rem < best) best = rem;
+  }
+  return best;
+}
+
 // Событие в очередь; негодное или не записанное теряется.
 void ObjectCore::emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
   Event e;

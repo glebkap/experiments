@@ -93,6 +93,8 @@ struct StubHandlers : CfgHandlers {
     *c = run_cfg; *n = run_net;
     return true;
   }
+  SecurityStatus sec;
+  SecurityStatus security() const override { return sec; }
   void requestRestart() override { restarts++; log += "restart;"; }
   int calls() const {
     return loads + saves + pubs + ensures + states + erases + provs + prov_checks + queries + drops +
@@ -665,9 +667,25 @@ void test_set_failed_read_with_running_core_keeps_queue() {
   TEST_ASSERT_EQUAL(0, h.drops);
 }
 
+void test_info_reports_security_flags() {
+  StubHandlers h;
+  JsonDocument d = reply(h, "{\"cmd\":\"info\"}");
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_FALSE(d["flash_enc"].as<bool>());
+  TEST_ASSERT_FALSE(d["kv_enc"].as<bool>());
+
+  h.sec.flash_enc = true;
+  h.sec.kv_enc = true;
+  d = reply(h, "{\"cmd\":\"info\"}", true);
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_TRUE(d["flash_enc"].as<bool>());
+  TEST_ASSERT_TRUE(d["kv_enc"].as<bool>());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_info_object_and_base);
+  RUN_TEST(test_info_reports_security_flags);
   RUN_TEST(test_set_then_get_roundtrip);
   RUN_TEST(test_get_without_config);
   RUN_TEST(test_set_rejects_two_arm_keys_in_one_part);

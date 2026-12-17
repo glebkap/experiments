@@ -879,6 +879,47 @@ void test_custom_fast_ms_slow_profile() {
   TEST_ASSERT_TRUE(hi.times[1] - hi.times[0] >= 60000 && hi.times[1] - hi.times[0] <= 62100);
 }
 
+// Окно сна ObjectCore::nextWakeMs: покой ограничен тестом, в быстрых повторах сна нет,
+// в редких — спит после окна приёма fast_ms до следующей попытки.
+void test_next_wake_ms_sleep_windows() {
+  ObjectCfg c = defaultCfg();
+  c.test_period_min = 10;   // 600000 мс
+  c.in[0].purpose = Purpose::Panic;
+  c.in[0].contact = Contact::NO;
+  c.in[0].zone = 1;
+  c.in[0].part = 1;
+  c.in[0].debounce_ms = 300;
+  c.in[0].report_restore = true;
+  c.in[0].min_interval_s = 0;
+  Rig r(c, 1000);
+
+  // До begin() — спать нельзя.
+  TEST_ASSERT_EQUAL(0, r.core.nextWakeMs(r.now));
+  r.begin();
+  // Вход 0 ещё не устоялся -> 0.
+  TEST_ASSERT_EQUAL(0, r.core.nextWakeMs(r.now));
+  r.core.onSample(0, 3300, r.now);
+  r.now += 300;
+  r.core.onSample(0, 3300, r.now);
+  r.pump();
+  // Очередь пуста, сеанс установлен, входы устоялись -> сон до следующего теста (~600000 - 300).
+  TEST_ASSERT_EQUAL(600000u - 300u, r.core.nextWakeMs(r.now));
+
+  // При пропадании базового: быстрые повторы держат RX (nextWakeMs == 0).
+  r.answers = false;
+  r.button();
+  TEST_ASSERT_EQUAL(0, r.core.nextWakeMs(r.now));
+
+  // После fast_retries=4 переходим в редкий режим (60…70 с): сразу после TX ждём fast_ms (8 с),
+  // затем можно спать до следующей попытки.
+  for (int i = 0; i < 600 && r.radio.sent.size() < 7; i++) r.run(100);
+  // К этому моменту unanswered > fast_retries; прокручиваем чуть меньше fast_ms после последней TX.
+  uint32_t last_tx = r.times.back();
+  TEST_ASSERT_EQUAL(0, r.core.nextWakeMs(last_tx + 7900));
+  uint32_t w = r.core.nextWakeMs(last_tx + ObjectCore::kFastMs);
+  TEST_ASSERT_TRUE(w > 40000 && w <= 63000);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -905,5 +946,6 @@ int main(int, char**) {
   RUN_TEST(test_restarts_with_standing_alarm_keep_earlier_alarm);
   RUN_TEST(test_arm_state_after_restart_not_duplicated_while_undelivered);
   RUN_TEST(test_custom_fast_ms_slow_profile);
+  RUN_TEST(test_next_wake_ms_sleep_windows);
   return UNITY_END();
 }
