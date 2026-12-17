@@ -223,4 +223,11 @@ size_t BaseSessions::sealAck(uint32_t sid, uint32_t evno, uint8_t* out) {
   return len;
 }
 
+void BaseSessions::debugSetActr(uint32_t sid, uint32_t v) {
+  uint8_t sid_b[4];
+  putU32(sid_b, sid);
+  int idx = find(sid_b);
+  if (idx >= 0) slots_[idx].actr = v;
+}
+
 }  // namespace sm

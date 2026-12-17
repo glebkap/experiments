@@ -120,7 +120,10 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
       unanswered_ = 0;
       dropBadHead();
       if (q_.size() > 0) {
-        sendData(now_ms);
+        if (sess_.exhausted())
+          sendHs1(now_ms);
+        else
+          sendData(now_ms);
         armNext(now_ms);    // unanswered == 0 — быстрый интервал
       } else {
         pending_ = false;
@@ -181,8 +184,9 @@ uint32_t ObjectCore::nextWakeMs(uint32_t now_ms) const {
     if (best == 0) return 0;
   }
 
-  // После HS1 без сеанса (напр., на NOSESS при пустой очереди) держим RX открытым fast_ms_.
-  if (!sess_.ready() && have_tx_ && (uint32_t)(now_ms - last_tx_ms_) < fast_ms_) return 0;
+  // После HS1 без сеанса или при идущем знакомстве (напр., на NOSESS при пустой очереди)
+  // держим RX открытым fast_ms_.
+  if ((!sess_.ready() || sess_.handshaking()) && have_tx_ && (uint32_t)(now_ms - last_tx_ms_) < fast_ms_) return 0;
 
   if (pending_) {
     uint32_t el = now_ms - arm_ms_;

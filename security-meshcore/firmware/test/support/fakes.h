@@ -46,6 +46,7 @@ struct FakeRng : Rng {
 
 // Хранилище в памяти; при fail_puts запись не удаётся и данные не меняются.
 struct MemKv : KvStore {
+  virtual ~MemKv() = default;
   std::map<std::string, std::vector<uint8_t>> data;
   bool fail_puts = false;
   size_t puts = 0;   // вызовы put (в том числе неудачные)

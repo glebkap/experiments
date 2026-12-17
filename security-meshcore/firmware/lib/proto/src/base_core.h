@@ -72,6 +72,7 @@ class BaseCore {
   // неизвестна, qh перечитывается раз в секунду; пока он неизвестен, enqueue и
   // injectForSelftest отказывают без записи в хранилище.
   bool stalled() const { return stalled_; }
+  void debugSetSessionActr(uint32_t sid, uint32_t v) { sessions_.debugSetActr(sid, v); }  // только для тестов
 
  private:
   struct Dev {

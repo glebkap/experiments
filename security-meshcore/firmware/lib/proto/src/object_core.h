@@ -84,6 +84,7 @@ class ObjectCore : private EventSink {
   // (идёт антидребезг, ожидается ответ HS2/ACK или срок уже наступил); > 0 — безопасно
   // усыпить радио и МК на это время (с пробуждением по изменению входов и кнопке).
   uint32_t nextWakeMs(uint32_t now_ms) const;
+  void debugSetSessionCtr(uint32_t v) { sess_.debugSetCtr(v); }  // только для тестов
 
  private:
   void emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) override;
