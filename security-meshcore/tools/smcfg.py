@@ -4,7 +4,8 @@
   smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14
   smcfg.py info PORT
   smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1
-  smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json] [--drop-queue]
+  smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json]
+                        [--arm-input N --arm-level high|low] [--drop-queue]
   smcfg.py get PORT
   smcfg.py state PORT [--watch]
   smcfg.py erase PORT
@@ -273,7 +274,26 @@ def _explain_provision(r):
             "(esptool erase_flash, затем прошивка) — эта очередь будет потеряна, — и повторите.")
 
 
+def _apply_arm_key(cfg, n, level):
+    """Вход n (1…7) — ключ взятия/снятия: high — контакт nc, low — no. Текст отказа или None."""
+    ins = cfg.get("inputs")
+    if not isinstance(ins, list) or len(ins) != 7 or not all(isinstance(x, dict) for x in ins):
+        return "cfg: inputs должен быть списком из 7 объектов"
+    x = ins[n - 1]
+    x["purpose"] = "arm_key"
+    x["contact"] = "nc" if level == "high" else "no"
+    parts = [y.get("part") for y in ins if y.get("purpose") == "arm_key"]
+    for p in parts:
+        if parts.count(p) > 1:
+            return "в разделе %s больше одного входа-ключа взятия/снятия" % p
+    return None
+
+
 def cmd_set_object(a):
+    if (a.arm_input is None) != (a.arm_level is None):
+        return _fail("--arm-input и --arm-level задаются только вместе")
+    if a.arm_input is not None and not 1 <= a.arm_input <= 7:
+        return _fail("--arm-input: номер входа 1…7")
     try:
         parse_netcode(a.net)
     except ValueError as e:
@@ -289,6 +309,10 @@ def cmd_set_object(a):
         if not isinstance(cfg, dict):
             return _fail("%s: ожидается объект cfg" % a.config)
         cfg["object"] = a.object
+    if a.arm_input is not None:
+        err = _apply_arm_key(cfg, a.arm_input, a.arm_level)
+        if err:
+            return _fail(err)
     req = {"cmd": "set", "net": a.net, "cfg": cfg}
     if a.drop_queue:
         req["queue"] = "drop"
@@ -346,6 +370,10 @@ def main(argv=None):
     s.add_argument("--net", required=True)
     s.add_argument("--object", type=int, required=True, help="номер объекта 1…9999")
     s.add_argument("--config", help="JSON-файл в форме cfg")
+    s.add_argument("--arm-input", type=int, help="вход-ключ взятия/снятия, 1…7 (только вместе с --arm-level)")
+    s.add_argument("--arm-level", choices=["high", "low"],
+                   help="high — на охране при разомкнутом контакте (высокий уровень), low — при замкнутом "
+                        "на GND; без ключей — как в файле настроек, по умолчанию всегда под охраной")
     s.add_argument("--drop-queue", action="store_true",
                    help="при смене номера объекта или сети удалить недоставленные события")
     s.set_defaults(fn=cmd_set_object)

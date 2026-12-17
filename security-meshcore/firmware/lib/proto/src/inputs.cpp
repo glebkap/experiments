@@ -133,7 +133,8 @@ void Inputs::commit(uint8_t idx, Loop v, uint32_t now) {
     const bool known = s.key_known;
     s.key_known = true;
     part_armed_[c.part] = now_armed;
-    if (known && was != now_armed) out(now_armed ? QUAL_RESTORE : QUAL_EVENT, 409, idx);
+    // Первое значение после старта — тоже событие: ЦО узнаёт состояние после перезапуска.
+    if (!known || was != now_armed) out(now_armed ? QUAL_RESTORE : QUAL_EVENT, 409, idx);
     if (now_armed && !was) arm(c.part, now);
     return;
   }

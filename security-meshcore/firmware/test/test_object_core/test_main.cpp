@@ -781,6 +781,61 @@ void test_restarts_with_standing_alarm_keep_earlier_alarm() {
   }
 }
 
+// Ключ «на охране» после каждого перезапуска даёт R409; пока прежний не доставлен, одинаковые
+// события не копятся (EventQueue::push). Раздел без ключа всегда на охране.
+void test_arm_state_after_restart_not_duplicated_while_undelivered() {
+  ObjectCfg c = defaultCfg();
+  c.in[0].purpose = Purpose::ArmKey;
+  c.in[0].contact = Contact::NO;
+  c.in[0].zone = 9;
+  c.in[0].part = 1;
+  c.in[0].debounce_ms = 50;
+  c.in[0].report_restore = true;
+  auto sample = [](Rig& r, uint16_t mv) {
+    for (int k = 0; k < 5; k++) {
+      r.core.onSample(0, mv, r.now);
+      r.run(100);
+    }
+  };
+  auto count409 = [](Rig& r) {
+    EventQueue q(r.kv, g_rng);
+    Event e[EventQueue::kMaxQueue];
+    size_t n = q.peek(e, EventQueue::kMaxQueue);
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+      if (e[i].code == 409) {
+        k++;
+        TEST_ASSERT_EQUAL(QUAL_RESTORE, e[i].qual);
+        TEST_ASSERT_EQUAL(1, e[i].part);
+        TEST_ASSERT_EQUAL(9, e[i].zone);
+      }
+    }
+    return k;
+  };
+  std::unique_ptr<Rig> r(new Rig(c, 1000));
+  r->answers = false;
+  r->begin();
+  TEST_ASSERT_FALSE(r->core.armed(1));         // ключ ещё не дал значения
+  TEST_ASSERT_TRUE(r->core.armed(2));          // раздел без ключа — всегда
+  sample(*r, 0);                               // низкий уровень, контакт no: на охране
+  TEST_ASSERT_TRUE(r->core.armed(1));
+  TEST_ASSERT_TRUE(r->core.armed(2));
+  TEST_ASSERT_EQUAL(1, count409(*r));
+  for (int k = 0; k < 3; k++) {
+    r->run(10 * 60000);
+    std::vector<uint8_t> evq = r->kv.data["evq"];
+    uint32_t now = r->now;
+    r.reset(new Rig(c, now, evq));             // перезапуск: то же хранилище
+    r->answers = false;
+    r->core.begin(r->now, false);
+    r->pump();
+    TEST_ASSERT_FALSE(r->core.armed(1));
+    sample(*r, 0);
+    TEST_ASSERT_TRUE(r->core.armed(1));
+    TEST_ASSERT_EQUAL(1, count409(*r));
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -805,5 +860,6 @@ int main(int, char**) {
   RUN_TEST(test_drop_queue_clears_stale_flash_after_failed_ack_write);
   RUN_TEST(test_long_outage_keeps_alarms_and_one_test);
   RUN_TEST(test_restarts_with_standing_alarm_keep_earlier_alarm);
+  RUN_TEST(test_arm_state_after_restart_not_duplicated_while_undelivered);
   return UNITY_END();
 }

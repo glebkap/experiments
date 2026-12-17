@@ -163,6 +163,15 @@ void Ui::compose(const UiView& v) {
   }
   snprintf(s, sizeof s, "объект %u", (unsigned)v.object);
   text(0, 0, s);
+  // Справа в верхней строке (правый край 128, шаг 6): «взят»/«снят» — x = 104, «взят K/N» — x = 80;
+  // «объект 9999» занимает x 0…65, наложения нет.
+  if (v.keys == 1) {
+    const char* k = v.keys_armed != 0 ? "взят" : "снят";
+    text(kW - 4 * 6, 0, k);
+  } else if (v.keys > 1) {
+    snprintf(s, sizeof s, "взят %u/%u", (unsigned)v.keys_armed, (unsigned)v.keys);
+    text(kW - 8 * 6, 0, s);
+  }
   for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) icon(1 + i * 18, 13, i, v.in[i], v.off[i]);
   if (!v.radio_ok) {
     snprintf(s, sizeof s, "радио: отказ");

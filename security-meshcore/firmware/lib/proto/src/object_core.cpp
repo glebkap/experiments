@@ -156,6 +156,8 @@ ObjectStatus ObjectCore::status() const {
 
 Loop ObjectCore::inputState(uint8_t idx) const { return in_.state(idx); }
 
+bool ObjectCore::armed(uint8_t part) const { return in_.armed(part); }
+
 // Событие в очередь; негодное или не записанное теряется.
 void ObjectCore::emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
   Event e;

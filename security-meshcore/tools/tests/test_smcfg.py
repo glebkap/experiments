@@ -150,6 +150,93 @@ def test_set_object_with_config_file(device, tmp_path):
     assert d.requests == [{"cmd": "set", "net": net, "cfg": cfg}]
 
 
+def _set_object_cfg(d):
+    assert len(d.requests) == 1
+    return d.requests[0]["cfg"]
+
+
+def test_set_object_arm_high_sets_key_nc(device):
+    net = make_net(b"\x06" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "5",
+                     "--arm-input", "3", "--arm-level", "high"])
+    assert rc == 0
+    ins = _set_object_cfg(d)["inputs"]
+    assert (ins[2]["purpose"], ins[2]["contact"], ins[2]["zone"], ins[2]["part"]) == ("arm_key", "nc", 3, 1)
+    assert [x["purpose"] for i, x in enumerate(ins) if i != 2] == ["off"] * 6
+
+
+def test_set_object_arm_low_sets_key_no(device):
+    net = make_net(b"\x06" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "5",
+                     "--arm-input", "3", "--arm-level", "low"])
+    assert rc == 0
+    ins = _set_object_cfg(d)["inputs"]
+    assert (ins[2]["purpose"], ins[2]["contact"]) == ("arm_key", "no")
+
+
+def test_set_object_arm_applies_over_config_file(device, tmp_path):
+    cfg = smcfg.default_cfg(7)
+    cfg["inputs"][2].update({"purpose": "burglary", "zone": 77, "part": 2})
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps(cfg))
+    net = make_net(b"\x06" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "8", "--config", str(path),
+                     "--arm-input", "3", "--arm-level", "high"])
+    assert rc == 0
+    x = _set_object_cfg(d)["inputs"][2]
+    assert (x["purpose"], x["contact"], x["zone"], x["part"]) == ("arm_key", "nc", 77, 2)
+
+
+@pytest.mark.parametrize("extra", [["--arm-input", "3"], ["--arm-level", "high"]])
+def test_set_object_arm_flags_need_each_other(device, capsys, extra):
+    net = make_net(b"\x06" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "5"] + extra)
+    assert rc != 0
+    assert d.requests == []
+    assert "--arm-input" in capsys.readouterr().err
+
+
+def test_set_object_arm_conflicts_with_other_key_in_partition(device, tmp_path, capsys):
+    cfg = smcfg.default_cfg(7)
+    cfg["inputs"][0]["purpose"] = "arm_key"
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps(cfg))
+    net = make_net(b"\x06" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "8", "--config", str(path),
+                     "--arm-input", "3", "--arm-level", "high"])
+    assert rc != 0
+    assert d.requests == []
+    assert "ключ" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("n", ["0", "8"])
+def test_set_object_arm_input_out_of_range(device, capsys, n):
+    net = make_net(b"\x06" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "5",
+                     "--arm-input", n, "--arm-level", "high"])
+    assert rc != 0
+    assert d.requests == []
+    assert "1" in capsys.readouterr().err
+
+
+def test_set_object_arm_bad_inputs_shape_in_config(device, tmp_path, capsys):
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps({"inputs": [1, 2]}))
+    net = make_net(b"\x06" * 32)
+    d = device({"ok": True})
+    rc = smcfg.main(["set-object", d.port, "--net", net, "--object", "8", "--config", str(path),
+                     "--arm-input", "3", "--arm-level", "high"])
+    assert rc != 0
+    assert d.requests == []
+    assert "inputs" in capsys.readouterr().err
+
+
 def test_info_sends_info_and_prints_reply(device, capsys):
     reply = {"ok": True, "fw": "object", "ver": "0.1.0", "provisioned": False}
     d = device(reply)

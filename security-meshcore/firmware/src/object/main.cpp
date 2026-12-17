@@ -211,6 +211,18 @@ class Handlers final : public sm::CfgHandlers {
     JsonArray mv = o["mv"].to<JsonArray>();
     for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) mv.add(io.mv(i));
     o["batt_mv"] = io.battMv();
+    // Ключи взятия/снятия: по входам arm_key в порядке входов; без настройки — пусто.
+    // Не длиннее ~37 знаков на ключ, до 7 ключей — с остальным ответом далеко от out[1536].
+    JsonArray arm = o["arm"].to<JsonArray>();
+    if (core != nullptr) {
+      for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) {
+        if (cfg.in[i].purpose != sm::Purpose::ArmKey) continue;
+        JsonObject k = arm.add<JsonObject>();
+        k["input"] = i + 1;
+        k["part"] = cfg.in[i].part;
+        k["armed"] = core->armed(cfg.in[i].part);
+      }
+    }
     JsonObject link = o["link"].to<JsonObject>();
     if (core == nullptr) {
       link["ready"] = false;
@@ -286,6 +298,10 @@ UiView view(uint32_t now) {
   for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) {
     v.in[i] = core->inputState(i);
     v.off[i] = cfg.in[i].purpose == sm::Purpose::Off;
+    if (cfg.in[i].purpose == sm::Purpose::ArmKey) {
+      v.keys++;
+      if (core->armed(cfg.in[i].part)) v.keys_armed++;
+    }
   }
   sm::ObjectStatus st = core->status();
   v.ever_acked = st.ever_acked;

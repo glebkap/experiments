@@ -189,17 +189,17 @@ void test_min_interval_deferred_dropped_when_disarmed() {
   f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1, true, 30);
   f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
   Inputs in(f.cfg, f.rec);
-  settle(in, 1, NO_NORM, 0);
+  settle(in, 1, NO_NORM, 0);       // первое значение: снят, E409
   settle(in, 0, NO_NORM, 0);
   settle(in, 1, NO_ALM, 500);      // взят: R409
   settle(in, 0, NO_ALM, 1000);     // E130 в 1300
   settle(in, 0, NO_NORM, 2000);    // R130
   hold(in, 0, NO_ALM, 10000, 15000);   // подавлена
   settle(in, 1, NO_NORM, 15000);   // снят: E409
-  TEST_ASSERT_EQUAL(4, f.rec.n);
+  TEST_ASSERT_EQUAL(5, f.rec.n);
   hold(in, 0, NO_ALM, 15000, 60000);
-  TEST_ASSERT_EQUAL(4, f.rec.n);
-  f.rec.expect(3, QUAL_EVENT, 409, 1, 9);
+  TEST_ASSERT_EQUAL(5, f.rec.n);
+  f.rec.expect(4, QUAL_EVENT, 409, 1, 9);
 }
 
 // Путь взятия: нарушенный охранный шлейф при взятии внутри интервала — тревога откладывается
@@ -209,7 +209,7 @@ void test_min_interval_deferred_on_arming() {
   f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1, true, 30);
   f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
   Inputs in(f.cfg, f.rec);
-  settle(in, 1, NO_NORM, 0);
+  settle(in, 1, NO_NORM, 0);       // первое значение: снят, E409
   settle(in, 0, NO_NORM, 0);
   settle(in, 1, NO_ALM, 500);      // взят: R409
   settle(in, 0, NO_ALM, 1000);     // E130 в 1300
@@ -217,15 +217,15 @@ void test_min_interval_deferred_on_arming() {
   settle(in, 1, NO_NORM, 3000);    // снят: E409
   settle(in, 0, NO_ALM, 4000);     // снят — тревоги нет
   settle(in, 1, NO_ALM, 5000);     // взят при нарушенном шлейфе: R409, тревога подавлена
-  TEST_ASSERT_EQUAL(5, f.rec.n);
+  TEST_ASSERT_EQUAL(6, f.rec.n);
   for (uint32_t t = 5300; t < 31300; t += 100) {
     in.sample(1, NO_ALM, t);
     in.sample(0, NO_ALM, t);
   }
-  TEST_ASSERT_EQUAL(5, f.rec.n);
-  in.sample(0, NO_ALM, 31300);
   TEST_ASSERT_EQUAL(6, f.rec.n);
-  f.rec.expect(5, QUAL_EVENT, 130, 1, 2);
+  in.sample(0, NO_ALM, 31300);
+  TEST_ASSERT_EQUAL(7, f.rec.n);
+  f.rec.expect(6, QUAL_EVENT, 130, 1, 2);
 }
 
 // Интервал через переход счётчика миллисекунд через ноль.
@@ -284,48 +284,110 @@ void test_burglary_only_when_armed() {
   f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1);
   f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
   Inputs in(f.cfg, f.rec);
-  settle(in, 1, NO_NORM, 0);
+  settle(in, 1, NO_NORM, 0);   // первое значение: снят, E409
   settle(in, 0, NO_NORM, 0);
   TEST_ASSERT_FALSE(in.armed(1));
   settle(in, 0, NO_ALM, 1000);
   settle(in, 0, NO_NORM, 2000);
-  TEST_ASSERT_EQUAL(0, f.rec.n);
+  TEST_ASSERT_EQUAL(1, f.rec.n);  // только E409
   settle(in, 1, NO_ALM, 3000);  // взятие
   TEST_ASSERT_TRUE(in.armed(1));
-  TEST_ASSERT_EQUAL(1, f.rec.n);  // только R409
+  TEST_ASSERT_EQUAL(2, f.rec.n);  // и R409
   settle(in, 0, NO_ALM, 4000);
-  TEST_ASSERT_EQUAL(2, f.rec.n);
-  f.rec.expect(1, QUAL_EVENT, 130, 1, 2);
+  TEST_ASSERT_EQUAL(3, f.rec.n);
+  f.rec.expect(2, QUAL_EVENT, 130, 1, 2);
   settle(in, 0, NO_NORM, 5000);
-  f.rec.expect(2, QUAL_RESTORE, 130, 1, 2);
+  f.rec.expect(3, QUAL_RESTORE, 130, 1, 2);
 }
 
 void test_arm_key_events_and_qualifiers() {
   Fix f;
   f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 3);
   Inputs in(f.cfg, f.rec);
-  settle(in, 1, NO_NORM, 0);  // первое значение: без события
-  TEST_ASSERT_EQUAL(0, f.rec.n);
+  settle(in, 1, NO_NORM, 0);  // первое значение: снят, E409
+  TEST_ASSERT_EQUAL(1, f.rec.n);
+  f.rec.expect(0, QUAL_EVENT, 409, 3, 9);
   TEST_ASSERT_FALSE(in.armed(3));
   settle(in, 1, NO_ALM, 1000);
   TEST_ASSERT_TRUE(in.armed(3));
-  TEST_ASSERT_EQUAL(1, f.rec.n);
-  f.rec.expect(0, QUAL_RESTORE, 409, 3, 9);
+  TEST_ASSERT_EQUAL(2, f.rec.n);
+  f.rec.expect(1, QUAL_RESTORE, 409, 3, 9);
   settle(in, 1, NO_NORM, 2000);
   TEST_ASSERT_FALSE(in.armed(3));
-  TEST_ASSERT_EQUAL(2, f.rec.n);
+  TEST_ASSERT_EQUAL(3, f.rec.n);
+  f.rec.expect(2, QUAL_EVENT, 409, 3, 9);
+}
+
+void test_arm_key_first_value_reported() {
+  Fix f;
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 3);
+  Inputs in(f.cfg, f.rec);
+  TEST_ASSERT_FALSE(in.armed(3));            // ключ ещё не дал значения
+  settle(in, 1, NO_ALM, 0);
+  TEST_ASSERT_TRUE(in.armed(3));
+  TEST_ASSERT_EQUAL(1, f.rec.n);
+  f.rec.expect(0, QUAL_RESTORE, 409, 3, 9);  // после перезапуска: взят
+}
+
+void test_arm_key_first_value_disarmed_reported() {
+  Fix f;
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 3);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 1, NO_NORM, 0);
+  TEST_ASSERT_FALSE(in.armed(3));
+  TEST_ASSERT_EQUAL(1, f.rec.n);
+  f.rec.expect(0, QUAL_EVENT, 409, 3, 9);    // после перезапуска: снят
+  settle(in, 1, NO_NORM, 5000);              // то же значение — без повтора
+  TEST_ASSERT_EQUAL(1, f.rec.n);
+}
+
+void test_arm_key_nc_high_level_is_armed() {
+  Fix f;
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::NC, 9, 3);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 1, 3300, 0);                    // высокий уровень
+  TEST_ASSERT_TRUE(in.armed(3));
+  f.rec.expect(0, QUAL_RESTORE, 409, 3, 9);
+  settle(in, 1, 0, 1000);                    // низкий уровень
+  TEST_ASSERT_FALSE(in.armed(3));
   f.rec.expect(1, QUAL_EVENT, 409, 3, 9);
 }
 
-void test_arm_key_first_value_armed_silent() {
+// Перезапуск «на охране» с нарушенным охранным шлейфом: оба порядка первого значения.
+void test_start_armed_with_violated_zone_key_first() {
   Fix f;
-  f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 3);
-  f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 3);
+  f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1);
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
   Inputs in(f.cfg, f.rec);
-  TEST_ASSERT_FALSE(in.armed(3));  // ключ ещё не дал значения
   settle(in, 1, NO_ALM, 0);
-  TEST_ASSERT_TRUE(in.armed(3));
+  settle(in, 0, NO_ALM, 0);
+  TEST_ASSERT_EQUAL(2, f.rec.n);
+  f.rec.expect(0, QUAL_RESTORE, 409, 1, 9);
+  f.rec.expect(1, QUAL_EVENT, 130, 1, 2);
+}
+
+void test_start_armed_with_violated_zone_zone_first() {
+  Fix f;
+  f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1);
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 0, NO_ALM, 0);
   TEST_ASSERT_EQUAL(0, f.rec.n);
+  settle(in, 1, NO_ALM, 0);
+  TEST_ASSERT_EQUAL(2, f.rec.n);
+  f.rec.expect(0, QUAL_RESTORE, 409, 1, 9);
+  f.rec.expect(1, QUAL_EVENT, 130, 1, 2);
+}
+
+// Ключ на EOL2 в обрыве при старте: 371, события 409 нет, раздел не на охране.
+void test_arm_key_open_at_start_no_arm_event() {
+  Fix f;
+  f.cfg[1] = mk(Purpose::ArmKey, Contact::EOL2, 9, 3);
+  Inputs in(f.cfg, f.rec);
+  settle(in, 1, 3300, 0);
+  TEST_ASSERT_FALSE(in.armed(3));
+  TEST_ASSERT_EQUAL(1, f.rec.n);
+  f.rec.expect(0, QUAL_EVENT, 371, 3, 9);
 }
 
 void test_violated_zone_alarms_at_arming() {
@@ -333,15 +395,16 @@ void test_violated_zone_alarms_at_arming() {
   f.cfg[0] = mk(Purpose::Burglary, Contact::NO, 2, 1);
   f.cfg[1] = mk(Purpose::ArmKey, Contact::NO, 9, 1);
   Inputs in(f.cfg, f.rec);
-  settle(in, 1, NO_NORM, 0);
+  settle(in, 1, NO_NORM, 0);  // первое значение: снят, E409
   settle(in, 0, NO_ALM, 0);  // нарушена до взятия
-  TEST_ASSERT_EQUAL(0, f.rec.n);
+  TEST_ASSERT_EQUAL(1, f.rec.n);
   settle(in, 1, NO_ALM, 1000);
-  TEST_ASSERT_EQUAL(2, f.rec.n);
-  f.rec.expect(0, QUAL_RESTORE, 409, 1, 9);
-  f.rec.expect(1, QUAL_EVENT, 130, 1, 2);
+  TEST_ASSERT_EQUAL(3, f.rec.n);
+  f.rec.expect(0, QUAL_EVENT, 409, 1, 9);
+  f.rec.expect(1, QUAL_RESTORE, 409, 1, 9);
+  f.rec.expect(2, QUAL_EVENT, 130, 1, 2);
   settle(in, 0, NO_NORM, 2000);
-  f.rec.expect(2, QUAL_RESTORE, 130, 1, 2);
+  f.rec.expect(3, QUAL_RESTORE, 130, 1, 2);
 }
 
 void test_partition_without_key_always_armed() {
@@ -459,7 +522,12 @@ int main(int, char**) {
   RUN_TEST(test_alarm_not_repeated_via_trouble);
   RUN_TEST(test_burglary_only_when_armed);
   RUN_TEST(test_arm_key_events_and_qualifiers);
-  RUN_TEST(test_arm_key_first_value_armed_silent);
+  RUN_TEST(test_arm_key_first_value_reported);
+  RUN_TEST(test_arm_key_first_value_disarmed_reported);
+  RUN_TEST(test_arm_key_nc_high_level_is_armed);
+  RUN_TEST(test_start_armed_with_violated_zone_key_first);
+  RUN_TEST(test_start_armed_with_violated_zone_zone_first);
+  RUN_TEST(test_arm_key_open_at_start_no_arm_event);
   RUN_TEST(test_violated_zone_alarms_at_arming);
   RUN_TEST(test_partition_without_key_always_armed);
   RUN_TEST(test_off_input_silent);

@@ -73,6 +73,8 @@ class ObjectCore : private EventSink {
   // сохраняется. false — запись не удалась, очередь прежняя.
   bool dropQueue();
   Loop inputState(uint8_t idx) const;
+  // Раздел на охране (раздел без входа-ключа — всегда; ключ без первого значения — нет).
+  bool armed(uint8_t part) const;
 
  private:
   void emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) override;
