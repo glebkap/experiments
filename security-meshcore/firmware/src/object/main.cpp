@@ -343,7 +343,8 @@ void setup() {
   usb.begin();
   if (!configured) return;
 
-  static sm::ObjectCore object(cfg, kp, net.base_pub, *r, rng, kv);
+  static sm::ObjectCore object(cfg, kp, net.base_pub, *r, rng, kv,
+                               radio != nullptr ? radio->fastRetryMs() : sm::ObjectCore::kFastMs);
   crypto_wipe(&kp, sizeof kp);
   core = &object;
   if (radio != nullptr) radio->onFrame(onRadioFrame, nullptr);

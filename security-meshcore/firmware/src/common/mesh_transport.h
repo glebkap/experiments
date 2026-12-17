@@ -29,10 +29,12 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   bool send(const uint8_t* frame, size_t n) override;
   void loop();
   void onFrame(void (*cb)(const uint8_t* f, size_t n, void* ctx), void* ctx);
-  int16_t lastRssi() const;   // дБм, последнего принятого кадра канала
+  int16_t lastRssi() const;       // дБм, последнего принятого кадра канала
+  uint32_t fastRetryMs() const;   // минимальный интервал повтора с учётом времени в эфире
 
  private:
   bool allowPacketForward(const mesh::Packet* packet) override;
+  int calcRxDelay(float score, uint32_t air_time) const override;
   int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) override;
   void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel,
                        uint8_t* data, size_t len) override;
@@ -41,4 +43,6 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   void (*cb_)(const uint8_t*, size_t, void*) = nullptr;
   void* ctx_ = nullptr;
   int16_t rssi_ = 0;
+  uint32_t fast_retry_ms_ = 0;
+  uint32_t nosess_seq_ = 0;
 };

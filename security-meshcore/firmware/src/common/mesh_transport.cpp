@@ -1,5 +1,7 @@
 #include "mesh_transport.h"
 
+#include <esp_system.h>
+#include <frames.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StaticPoolPacketManager.h>
@@ -11,6 +13,16 @@ namespace {
 
 constexpr char kChannelLabel[] = "SM1 channel";
 constexpr size_t kChannelSecret = 16;
+constexpr int8_t kMinTxDbm = -9;
+#ifdef MAX_LORA_TX_POWER
+constexpr int8_t kMaxTxDbm = MAX_LORA_TX_POWER;
+#else
+constexpr int8_t kMaxTxDbm = 22;
+#endif
+// Наибольший запрос (DATA 115 Б -> 128 Б AES + 5 Б MeshCore) и ответ (HS2 58 Б -> 64 + 5 Б).
+constexpr int kMaxReqRaw = 136;
+constexpr int kMaxRespRaw = 72;
+constexpr uint32_t kRttMarginMs = 2000;
 
 // Объекты MeshCore, нужные Mesh. Глобальные, чтобы быть готовыми к вызову конструктора
 // MeshTransport (Dispatcher читает часы уже в конструкторе).
@@ -40,12 +52,28 @@ bool MeshTransport::begin(const sm::NetCode& net) {
   if (!radio_init()) return false;
   mesh::Mesh::begin();
   radio_driver.setParams(net.freq_khz / 1000.0f, net.bw_hz100 / 10.0f, net.sf, net.cr);
-  radio_driver.setTxPower(net.tx_dbm);
+  int8_t tx_dbm = net.tx_dbm;
+  if (tx_dbm < kMinTxDbm) tx_dbm = kMinTxDbm;
+  if (tx_dbm > kMaxTxDbm) tx_dbm = kMaxTxDbm;
+  radio_driver.setTxPower(tx_dbm);
+  uint32_t rtt = radio_driver.getEstAirtimeFor(kMaxReqRaw) + radio_driver.getEstAirtimeFor(kMaxRespRaw);
+  fast_retry_ms_ = rtt + rtt / 2 + kRttMarginMs;
   return true;
 }
 
 bool MeshTransport::send(const uint8_t* frame, size_t n) {
   if (frame == nullptr || n == 0 || n > MAX_GROUP_DATA_LENGTH) return false;
+  uint8_t padded[16];
+  if (frame[0] == sm::kNoSess && n == sm::kHdrLen + sm::kNoSessBody) {
+    // NOSESS без счётчика: соль в хвосте того же блока AES не меняет длину пакета в эфире
+    // и не даёт SimpleMeshTables::wasSeen() отбросить повторный NOSESS на тот же sid.
+    static_assert(sm::kHdrLen + sm::kNoSessBody + 4 <= sizeof(padded), "NOSESS + seq помещаются в блок");
+    memcpy(padded, frame, n);
+    sm::putU32(padded + n, ++nosess_seq_);
+    esp_fill_random(padded + n + 4, sizeof(padded) - n - 4);
+    frame = padded;
+    n = sizeof(padded);
+  }
   mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_DATA, ch_, frame, n);
   if (pkt == nullptr) return false;
   sendFlood(pkt);
@@ -61,7 +89,12 @@ void MeshTransport::onFrame(void (*cb)(const uint8_t* f, size_t n, void* ctx), v
 
 int16_t MeshTransport::lastRssi() const { return rssi_; }
 
+uint32_t MeshTransport::fastRetryMs() const { return fast_retry_ms_; }
+
 bool MeshTransport::allowPacketForward(const mesh::Packet*) { return false; }
+
+// Оконечный прибор, не ретранслятор: задержка приёма MeshCore (до 6× airtime на слабом SNR) не нужна.
+int MeshTransport::calcRxDelay(float, uint32_t) const { return 0; }
 
 int MeshTransport::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[],
                                         int max_matches) {

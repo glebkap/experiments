@@ -8,9 +8,7 @@ namespace sm {
 static_assert(REPORT_MAX_BYTES <= kMaxPlain, "полный отчёт помещается в кадр DATA");
 
 namespace {
-constexpr uint32_t kFastMs = 8000;
 constexpr uint32_t kFastJitterMs = 2000;
-constexpr uint32_t kSlowMs = 60000;
 constexpr uint32_t kSlowJitterMs = 10000;
 constexpr uint32_t kNoSessGapMs = 60000;   // NOSESS запускает знакомство не чаще
 constexpr uint32_t kBattHystMv = 200;
@@ -18,6 +16,12 @@ constexpr uint16_t kCodeBattLow = 302;
 constexpr uint16_t kCodeRestart = 305;
 constexpr uint16_t kCodeButton = 601;
 constexpr uint16_t kCodeTest = 602;
+
+uint32_t clampFastMs(uint32_t ms) {
+  if (ms < ObjectCore::kFastMs) return ObjectCore::kFastMs;
+  if (ms > ObjectCore::kSlowMs) return ObjectCore::kSlowMs;
+  return ms;
+}
 
 // Событие, которое отчёт может нести (поля в пределах decodeReport).
 bool encodable(const Event& e) {
@@ -42,8 +46,14 @@ bool validObjectCfg(const ObjectCfg& c) {
 }
 
 ObjectCore::ObjectCore(const ObjectCfg& cfg, const KeyPair& dev, const uint8_t base_pub[32],
-                       Radio& radio, Rng& rng, KvStore& kv)
-    : cfg_(cfg), radio_(radio), rng_(rng), sess_(dev, base_pub, rng), q_(kv, rng), in_(cfg.in, *this) {}
+                       Radio& radio, Rng& rng, KvStore& kv, uint32_t fast_ms)
+    : cfg_(cfg),
+      radio_(radio),
+      rng_(rng),
+      fast_ms_(clampFastMs(fast_ms)),
+      sess_(dev, base_pub, rng),
+      q_(kv, rng),
+      in_(cfg.in, *this) {}
 
 void ObjectCore::begin(uint32_t now_ms, bool queue_restart) {
   now_ = now_ms;
@@ -169,11 +179,11 @@ void ObjectCore::emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) 
     return;
   }
   if (unanswered_ <= cfg_.fast_retries) return;   // быстрый режим: событие уйдёт с ближайшей попыткой
-  // Редкий режим: «сейчас, но не раньше kFastMs после прошлой передачи».
+  // Редкий режим: «сейчас, но не раньше fast_ms_ после прошлой передачи».
   uint32_t wait = 0;
   if (have_tx_) {
     uint32_t since = now_ - last_tx_ms_;
-    if (since < kFastMs) wait = kFastMs - since;
+    if (since < fast_ms_) wait = fast_ms_ - since;
   }
   uint32_t el = now_ - arm_ms_;
   uint32_t left = el >= wait_ms_ ? 0 : wait_ms_ - el;
@@ -252,7 +262,7 @@ void ObjectCore::arm(uint32_t now, uint32_t wait) {
 
 void ObjectCore::armNext(uint32_t now) {
   if (unanswered_ <= cfg_.fast_retries)
-    arm(now, kFastMs + jitter(kFastJitterMs));
+    arm(now, fast_ms_ + jitter(kFastJitterMs));
   else
     arm(now, kSlowMs + jitter(kSlowJitterMs));
 }

@@ -65,12 +65,13 @@ struct Rig {
   std::vector<Report> reports;
 
   explicit Rig(const ObjectCfg& cfg = defaultCfg(), uint32_t start = 1000,
-               const std::vector<uint8_t>& evq = std::vector<uint8_t>())
+               const std::vector<uint8_t>& evq = std::vector<uint8_t>(),
+               uint32_t fast_ms = ObjectCore::kFastMs)
       : base_kp(makeKeys(key_rng)),
         dev_kp(makeKeys(dev_rng)),
         base(base_kp, base_rng),
         seeded(!evq.empty() && kv.put("evq", evq.data(), evq.size())),
-        core(cfg, dev_kp, base_kp.pub, radio, dev_rng, kv),
+        core(cfg, dev_kp, base_kp.pub, radio, dev_rng, kv, fast_ms),
         now(start) {}
 
   // Новые кадры прибора: отметить время, при answers передать базовому и вернуть ответ.
@@ -836,6 +837,48 @@ void test_arm_state_after_restart_not_duplicated_while_undelivered() {
   }
 }
 
+// Медленный профиль LoRa: увеличенный fast_ms держит быстрые повторы и раннее событие в редком режиме;
+// значения вне [kFastMs, kSlowMs] приводятся к границам.
+void test_custom_fast_ms_slow_profile() {
+  Rig r(defaultCfg(), 1000, std::vector<uint8_t>(), 25000);
+  r.answers = false;
+  r.begin();
+  r.run(115000);   // 4 быстрых интервала по 25…27 с (100…108 с) -> 5 кадров
+  TEST_ASSERT_EQUAL(5, r.radio.sent.size());
+  for (size_t i = 1; i < 5; i++) {
+    uint32_t gap = r.times[i] - r.times[i - 1];
+    TEST_ASSERT_TRUE(gap >= 25000 && gap <= 27100);
+  }
+  // Редкий режим: новое событие приближает попытку не раньше fast_ms (25 с) после прошлой передачи.
+  size_t last = r.radio.sent.size();
+  for (int i = 0; i < 800 && r.radio.sent.size() == last; i++) r.run(100);
+  TEST_ASSERT_EQUAL(last + 1, r.radio.sent.size());
+  uint32_t t0 = r.times[last];
+  r.run(1000);
+  r.battery(3200);
+  r.run(23500);
+  TEST_ASSERT_EQUAL(last + 1, r.radio.sent.size());
+  r.run(1000);
+  TEST_ASSERT_EQUAL(last + 2, r.radio.sent.size());
+  uint32_t gap = r.times[last + 1] - t0;
+  TEST_ASSERT_TRUE(gap >= 25000 && gap <= 25100);
+
+  // Нижняя и верхняя границы приведения.
+  Rig lo(defaultCfg(), 1000, std::vector<uint8_t>(), 100);
+  lo.answers = false;
+  lo.begin();
+  lo.run(11000);
+  TEST_ASSERT_EQUAL(2, lo.radio.sent.size());
+  TEST_ASSERT_TRUE(lo.times[1] - lo.times[0] >= 8000 && lo.times[1] - lo.times[0] <= 10100);
+
+  Rig hi(defaultCfg(), 1000, std::vector<uint8_t>(), 200000);
+  hi.answers = false;
+  hi.begin();
+  hi.run(63000);
+  TEST_ASSERT_EQUAL(2, hi.radio.sent.size());
+  TEST_ASSERT_TRUE(hi.times[1] - hi.times[0] >= 60000 && hi.times[1] - hi.times[0] <= 62100);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -861,5 +904,6 @@ int main(int, char**) {
   RUN_TEST(test_long_outage_keeps_alarms_and_one_test);
   RUN_TEST(test_restarts_with_standing_alarm_keep_earlier_alarm);
   RUN_TEST(test_arm_state_after_restart_not_duplicated_while_undelivered);
+  RUN_TEST(test_custom_fast_ms_slow_profile);
   return UNITY_END();
 }

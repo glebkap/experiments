@@ -54,9 +54,14 @@ struct ObjectStatus {
 
 class ObjectCore : private EventSink {
  public:
+  static constexpr uint32_t kFastMs = 8000;
+  static constexpr uint32_t kSlowMs = 60000;
+
   // Копирует cfg и ключи (cfg уже проверен); хранит ссылки на radio, rng, kv.
+  // fast_ms — нижняя граница быстрого интервала повтора (для медленных профилей LoRa
+  // больше kFastMs); приводится к [kFastMs, kSlowMs].
   ObjectCore(const ObjectCfg& cfg, const KeyPair& dev, const uint8_t base_pub[32], Radio& radio,
-             Rng& rng, KvStore& kv);
+             Rng& rng, KvStore& kv, uint32_t fast_ms = kFastMs);
   ObjectCore(const ObjectCore&) = delete;
   ObjectCore& operator=(const ObjectCore&) = delete;
 
@@ -91,6 +96,7 @@ class ObjectCore : private EventSink {
   ObjectCfg cfg_;
   Radio& radio_;
   Rng& rng_;
+  uint32_t fast_ms_;
   ObjectSession sess_;
   EventQueue q_;
   Inputs in_;
