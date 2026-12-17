@@ -24,7 +24,7 @@ fi
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-tar -C "$PROJECT_DIR" --exclude=.pio -cf - . |
+tar -C "$PROJECT_DIR" --exclude=.pio --exclude=configurator/firmware -cf - . |
   "${SSH[@]}" "$HOST" "mkdir -p $REMOTE_DIR && cd $REMOTE_DIR &&
     find . -mindepth 1 -depth -not -path './firmware' \
       -not -path './firmware/.pio' -not -path './firmware/.pio/*' -delete &&

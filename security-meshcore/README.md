@@ -20,6 +20,7 @@
 
 ```
 docs/                     проект, план, протокол, стенд
+configurator/             веб-конфигуратор с прошивкой (Chrome/Edge, macOS/Linux/Windows, офлайн)
 tools/smcfg.py            создание сети, настройка приборов по USB
 tools/sc_sim.py           имитатор ЦО: приём строк Sur-Gard, ответы 0x06/0x15
 tools/remote.sh           запуск команды на хосте стенда (см. ниже)
@@ -119,9 +120,25 @@ tools/remote.sh python ../tools/sc_sim.py /dev/ttyACM0 --duration 70 --json
 
 Подробности стенда и результаты проверок — в [docs/stand.md](docs/stand.md).
 
-## Чего нет в этапе 1
+## Веб-конфигуратор (macOS / Linux / Windows)
 
-- Веб-страницы настройки (этап 2).
+Каталог `configurator/` — статическая веб-страница без серверной части (Web Serial API +
+локальный `esptool-js`, работает в Google Chrome и Microsoft Edge без интернета): создание сети,
+прошивка `object`/`base`, настройка режимов охраны и 7 входов с колонкой «Сейчас» в реальном
+времени.
+
+```
+cd configurator
+./build_fw.sh             # собрать образы object/base и firmware/manifest.json
+python3 serve.py          # открыть http://127.0.0.1:8765 в Chrome/Edge
+node --test tests/*.test.mjs
+```
+
+Для раздачи по сети каталог `configurator/` (вместе с собранным `firmware/`) можно выложить
+на любой HTTPS-сервер или передать папкой для запуска `python3 serve.py`.
+
+## Чего нет в этапе 1–2
+
 - Сна и работы от батареи (этап 3).
 - Шифрования flash (этап 3): ключи приборов и сети лежат во flash открыто.
 - Шифрования NVS: раздел `smkv` с закрытыми ключами не зашифрован (вместе с
