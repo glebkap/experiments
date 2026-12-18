@@ -18,6 +18,8 @@
 
 class EspRng : public sm::Rng {
  public:
+  ~EspRng() { crypto_wipe(state_, sizeof state_); }
+
   void begin() { reseed(); }
 
   // Новая затравка от источника шума АЦП, подмешивается к состоянию.
@@ -28,11 +30,14 @@ class EspRng : public sm::Rng {
     bootloader_random_disable();
     uint8_t h[64];
     block(seed, h);
+    seeded_ = true;
     crypto_wipe(seed, sizeof seed);
     crypto_wipe(h, sizeof h);
   }
 
   void fill(uint8_t* buf, size_t n) override {
+    if (buf == nullptr || n == 0) return;
+    if (!seeded_) reseed();
     uint8_t fresh[32];
     uint8_t h[64];
     while (n > 0) {
@@ -64,4 +69,5 @@ class EspRng : public sm::Rng {
 
   uint8_t state_[32] = {};
   uint64_t ctr_ = 0;
+  bool seeded_ = false;
 };

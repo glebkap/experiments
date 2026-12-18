@@ -41,12 +41,15 @@ const appState = {
   objCfg: defaultCfg(123),
   objState: null,
   objPollTimer: null,
+  objPollGen: 0,
   objBusy: false,
   // Пультовой (базовый) прибор
   basePort: null,
   baseSerial: new DeviceSerial(),
   baseInfo: null,
   baseBusy: false,
+  baseBadgeClass: "badge-muted",
+  baseNetEdited: false,
 };
 
 // -------------------- Инициализация --------------------
@@ -70,19 +73,46 @@ async function init() {
   updateFirmwareBadges();
 }
 
+function formatFwInfo(info) {
+  const secTags = [];
+  if (info.kv_enc) secTags.push("NVS шифр.");
+  if (info.flash_enc) secTags.push("Flash шифр.");
+  const secSuffix = secTags.length ? ` · ${secTags.join(", ")}` : "";
+  return `${info.fw} v${info.ver} (${info.provisioned ? "настроен" : "не настроен"})${secSuffix}`;
+}
+
+function parseHexAddress(raw) {
+  const s = String(raw || "").trim();
+  if (!/^(0x)?[0-9a-f]+$/i.test(s)) return NaN;
+  return parseInt(s, 16);
+}
+
 function setupTabs() {
-  const buttons = document.querySelectorAll(".tab");
-  buttons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      buttons.forEach((b) => {
-        const active = b.dataset.tab === target;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", String(active));
-      });
-      document.querySelectorAll(".tab-panel").forEach((p) => {
-        p.classList.toggle("hidden", p.id !== `tab-${target}`);
-      });
+  const buttons = Array.from(document.querySelectorAll(".tab"));
+  const activate = (target, focusBtn = false) => {
+    buttons.forEach((b) => {
+      const active = b.dataset.tab === target;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+      b.tabIndex = active ? 0 : -1;
+      if (active && focusBtn) b.focus();
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      p.classList.toggle("hidden", p.id !== `tab-${target}`);
+    });
+  };
+  buttons.forEach((btn, idx) => {
+    btn.tabIndex = btn.classList.contains("active") ? 0 : -1;
+    btn.addEventListener("click", () => activate(btn.dataset.tab));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") return;
+      e.preventDefault();
+      let nextIdx = idx;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % buttons.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + buttons.length) % buttons.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = buttons.length - 1;
+      activate(buttons[nextIdx].dataset.tab, true);
     });
   });
 }
@@ -114,7 +144,7 @@ function applyNetcode(raw, persist = true) {
   badge.textContent = "Код сети сохранён";
   badge.className = "badge badge-ok";
   $("net-summary").textContent = formatNetSummary(parsed);
-  if (!$("base-net").value.trim()) {
+  if (!appState.baseNetEdited || !$("base-net").value.trim()) {
     $("base-net").value = trimmed;
   }
   updateObjectButtons();
@@ -170,8 +200,11 @@ function updateFirmwareBadges() {
 function setupObjectTab() {
   appState.objSerial.setOnDisconnect(() => {
     stopObjectPolling();
+    appState.objPort = null;
     appState.objInfo = null;
     appState.objState = null;
+    clearLiveCells();
+    $("obj-wrong-fw").classList.add("hidden");
     updateObjectConnectionUI("Отключено (USB отсоединён)", "badge-warn");
   });
 
@@ -211,14 +244,21 @@ function updateObjectConnectionUI(text, badgeClass) {
 }
 
 function updateObjectButtons() {
+  const busy = appState.objBusy;
   const readyObject =
-    appState.objSerial.isOpen && !appState.objBusy && appState.objInfo && appState.objInfo.fw === "object";
+    appState.objSerial.isOpen && !busy && appState.objInfo && appState.objInfo.fw === "object";
+  $("btn-obj-connect").disabled = busy;
+  $("btn-obj-connect-all").disabled = busy;
+  $("btn-obj-disconnect").disabled = busy;
+  $("btn-obj-flash").disabled = busy;
+  $("btn-obj-flash-manual").disabled = busy;
   $("btn-obj-read").disabled = !readyObject || !appState.objInfo.provisioned;
   $("btn-obj-save").disabled = !readyObject;
   $("btn-obj-erase").disabled = !readyObject;
 }
 
 async function connectObject(allPorts) {
+  if (appState.objBusy) return;
   clearObjectAlerts();
   try {
     const port = await requestBoardPort({ allPorts });
@@ -237,8 +277,10 @@ async function connectObject(allPorts) {
 }
 
 async function disconnectObject() {
+  if (appState.objBusy) return;
   stopObjectPolling();
   await appState.objSerial.close();
+  appState.objPort = null;
   appState.objInfo = null;
   appState.objState = null;
   clearLiveCells();
@@ -257,11 +299,7 @@ async function probeObjectDevice() {
       updateObjectButtons();
       return;
     }
-    const secTags = [];
-    if (info.kv_enc) secTags.push("NVS шифр.");
-    if (info.flash_enc) secTags.push("Flash шифр.");
-    const secSuffix = secTags.length ? ` · ${secTags.join(", ")}` : "";
-    $("obj-fw-info").textContent = `${info.fw} v${info.ver} (${info.provisioned ? "настроен" : "не настроен"})${secSuffix}`;
+    $("obj-fw-info").textContent = formatFwInfo(info);
     $("obj-dev-pub").textContent = info.dev_pub ? `${info.dev_pub.slice(0, 12)}…` : "создастся при записи";
 
     if (info.fw !== "object") {
@@ -292,23 +330,31 @@ async function probeObjectDevice() {
 
 function startObjectPolling() {
   stopObjectPolling();
-  pollObjectStateOnce();
-  appState.objPollTimer = setInterval(pollObjectStateOnce, STATE_POLL_MS);
+  const gen = ++appState.objPollGen;
+  const step = async () => {
+    await pollObjectStateOnce(gen);
+    if (gen !== appState.objPollGen) return;
+    if (!appState.objSerial.isOpen || appState.objBusy || appState.objInfo?.fw !== "object") return;
+    appState.objPollTimer = setTimeout(step, STATE_POLL_MS);
+  };
+  step();
 }
 
 function stopObjectPolling() {
+  appState.objPollGen++;
   if (appState.objPollTimer) {
-    clearInterval(appState.objPollTimer);
+    clearTimeout(appState.objPollTimer);
     appState.objPollTimer = null;
   }
 }
 
-async function pollObjectStateOnce() {
+async function pollObjectStateOnce(gen = appState.objPollGen) {
   if (!appState.objSerial.isOpen || appState.objBusy || !appState.objInfo || appState.objInfo.fw !== "object") {
     return;
   }
   try {
     const st = await appState.objSerial.request({ cmd: "state" }, 2000);
+    if (gen !== appState.objPollGen || !appState.objSerial.isOpen) return;
     if (st && st.ok === true) {
       appState.objState = st;
       renderObjectLiveState(st);
@@ -384,27 +430,40 @@ function clearLiveCells() {
 }
 
 async function readObjectConfig() {
+  if (appState.objBusy) return;
   clearObjectAlerts();
+  appState.objBusy = true;
+  stopObjectPolling();
+  updateObjectButtons();
   try {
     const r = await appState.objSerial.request({ cmd: "get" }, 3000);
     if (!r || r.ok !== true) {
       showObjError(explainError(r?.err, r));
       return;
     }
+    let netDiffNote = "";
     if (r.net && !appState.netcode) {
       try {
         applyNetcode(r.net, true);
       } catch {
         // игнорируем
       }
+    } else if (r.net && appState.netcode && r.net.trim() !== appState.netcode.trim()) {
+      netDiffNote = " Внимание: прибор настроен на другую сеть (при записи переведётся в текущую сеть из верхней панели).";
     }
     if (r.cfg) {
       appState.objCfg = cloneCfg(r.cfg);
       syncFormFromCfg();
-      showObjOk(`Настройки объекта ${r.cfg.object} прочитаны с прибора.`);
+      showObjOk(`Настройки объекта ${r.cfg.object} прочитаны с прибора.${netDiffNote}`);
     }
   } catch (e) {
     showObjError(`Ошибка чтения настроек: ${e.message || e}`);
+  } finally {
+    appState.objBusy = false;
+    updateObjectButtons();
+    if (appState.objSerial.isOpen && appState.objInfo?.fw === "object") {
+      startObjectPolling();
+    }
   }
 }
 
@@ -425,14 +484,14 @@ function renderInputsTable() {
 
     tr.innerHTML = `
       <td><strong>${pin.num}</strong><div class="muted small">GPIO${pin.gpio}</div></td>
-      <td><select id="in-purpose-${i}">${purposeOpts}</select></td>
-      <td><select id="in-contact-${i}">${contactOpts}</select></td>
-      <td><input type="number" id="in-zone-${i}" min="1" max="999" value="${pin.num}"></td>
-      <td><input type="number" id="in-part-${i}" min="0" max="99" value="1"></td>
-      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="number" id="in-deb-${i}" min="50" max="5000" value="300"></td>
-      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="number" id="in-mins-${i}" min="0" max="3600" value="30"></td>
-      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="checkbox" id="in-rest-${i}" checked></td>
-      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="number" id="in-code-${i}" min="0" max="999" value="0"></td>
+      <td><select id="in-purpose-${i}" aria-label="Вход ${pin.num}: назначение">${purposeOpts}</select></td>
+      <td><select id="in-contact-${i}" aria-label="Вход ${pin.num}: контакт">${contactOpts}</select></td>
+      <td><input type="number" id="in-zone-${i}" min="1" max="999" value="${pin.num}" aria-label="Вход ${pin.num}: зона"></td>
+      <td><input type="number" id="in-part-${i}" min="0" max="99" value="1" aria-label="Вход ${pin.num}: раздел"></td>
+      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="number" id="in-deb-${i}" min="50" max="5000" value="300" aria-label="Вход ${pin.num}: антидребезг, мс"></td>
+      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="number" id="in-mins-${i}" min="0" max="3600" value="30" aria-label="Вход ${pin.num}: мин. интервал, с"></td>
+      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="checkbox" id="in-rest-${i}" checked aria-label="Вход ${pin.num}: восстановление"></td>
+      <td class="adv-col ${showAdv ? "" : "hidden"}"><input type="number" id="in-code-${i}" min="0" max="999" value="0" aria-label="Вход ${pin.num}: код CID"></td>
       <td class="live-cell" id="live-${i}"><span class="badge badge-muted">—</span></td>
     `;
     tbody.appendChild(tr);
@@ -502,14 +561,20 @@ function readFormIntoCfg() {
   };
   for (let i = 0; i < INPUT_COUNT; i++) {
     const purpose = $(`in-purpose-${i}`).value;
+    const isOff = purpose === "off";
+    const safeInt = (id, fallback, min, max) => {
+      const v = parseInt($(id).value, 10);
+      if (isOff && (!Number.isInteger(v) || v < min || v > max)) return fallback;
+      return v;
+    };
     c.inputs.push({
       purpose,
       contact: $(`in-contact-${i}`).value,
-      zone: parseInt($(`in-zone-${i}`).value, 10),
-      part: parseInt($(`in-part-${i}`).value, 10),
-      debounce_ms: parseInt($(`in-deb-${i}`).value, 10),
+      zone: safeInt(`in-zone-${i}`, i + 1, 0, 65535),
+      part: safeInt(`in-part-${i}`, 1, 0, 255),
+      debounce_ms: safeInt(`in-deb-${i}`, 300, 0, 65535),
       restore: Boolean($(`in-rest-${i}`).checked),
-      min_s: parseInt($(`in-mins-${i}`).value, 10),
+      min_s: safeInt(`in-mins-${i}`, 30, 0, 65535),
       code: purpose === "custom" ? parseInt($(`in-code-${i}`).value, 10) : 0,
     });
   }
@@ -575,7 +640,7 @@ async function saveObjectConfig(dropQueue) {
     await new Promise((res) => setTimeout(res, 1200));
     try {
       appState.objInfo = await appState.objSerial.waitForInfo(15000);
-      $("obj-fw-info").textContent = `${appState.objInfo.fw} v${appState.objInfo.ver} (настроен)`;
+      $("obj-fw-info").textContent = formatFwInfo(appState.objInfo);
       $("obj-dev-pub").textContent = appState.objInfo.dev_pub ? `${appState.objInfo.dev_pub.slice(0, 12)}…` : "—";
       showObjOk(`Прибор ${String(cfg.object).padStart(4, "0")} готов. Отправьте тест кнопкой на плате или проверьте входы.`);
     } catch {
@@ -593,6 +658,7 @@ async function saveObjectConfig(dropQueue) {
 }
 
 async function eraseObjectDevice() {
+  if (appState.objBusy) return;
   if (!confirm("Стереть ключ прибора, настройки и очередь событий?")) return;
   clearObjectAlerts();
   appState.objBusy = true;
@@ -606,10 +672,14 @@ async function eraseObjectDevice() {
     }
     showObjOk("Прибор стёрт, ожидание перезапуска…");
     await new Promise((res) => setTimeout(res, 1200));
-    appState.objInfo = await appState.objSerial.waitForInfo(15000);
-    $("obj-fw-info").textContent = `${appState.objInfo.fw} v${appState.objInfo.ver} (не настроен)`;
-    $("obj-dev-pub").textContent = "создастся при записи";
-    showObjOk("Ключ, настройки и очередь прибора стерты.");
+    try {
+      appState.objInfo = await appState.objSerial.waitForInfo(15000);
+      $("obj-fw-info").textContent = formatFwInfo(appState.objInfo);
+      $("obj-dev-pub").textContent = "создастся при записи";
+      showObjOk("Ключ, настройки и очередь прибора стерты.");
+    } catch {
+      showObjOk("Ключ, настройки и очередь прибора стерты. Прибор перезапустился.");
+    }
   } catch (e) {
     showObjError(`Ошибка стирания: ${e.message || e}`);
   } finally {
@@ -622,6 +692,7 @@ async function eraseObjectDevice() {
 }
 
 async function flashObjectFromBundle() {
+  if (appState.objBusy) return;
   clearObjectAlerts();
   if (!appState.manifest?.object) {
     showObjError("В папке configurator/firmware/ нет собранного образа object. Запустите ./build_fw.sh или выберите .bin вручную.");
@@ -636,22 +707,32 @@ async function flashObjectFromBundle() {
 }
 
 async function flashObjectManual() {
+  if (appState.objBusy) return;
   clearObjectAlerts();
   const file = $("obj-manual-bin").files?.[0];
   if (!file) {
     showObjError("Выберите .bin файл прошивки.");
     return;
   }
-  const addr = parseInt($("obj-manual-addr").value, 16);
+  const addr = parseHexAddress($("obj-manual-addr").value);
   if (!Number.isFinite(addr) || addr < 0) {
     showObjError("Неверный адрес flash (например 0x10000).");
     return;
   }
+  const eraseAll = $("obj-flash-erase").checked;
+  if (eraseAll && addr !== 0) {
+    showObjError(
+      "Полная очистка flash при записи одного файла по адресу != 0x0 сотрёт загрузчик и таблицу разделов. " +
+      "Снимите флажок очистки или укажите объединённый образ по адресу 0x0."
+    );
+    return;
+  }
   const data = new Uint8Array(await file.arrayBuffer());
-  await runObjectFlash([{ address: addr, data, name: file.name }], $("obj-flash-erase").checked);
+  await runObjectFlash([{ address: addr, data, name: file.name }], eraseAll);
 }
 
 async function runObjectFlash(segments, eraseAll) {
+  if (appState.objBusy) return;
   let port = appState.objPort;
   if (!port) {
     try {
@@ -670,20 +751,24 @@ async function runObjectFlash(segments, eraseAll) {
 
   const wrap = $("obj-flash-progress-wrap");
   const fill = $("obj-flash-progress");
+  const bar = fill.parentElement;
   const status = $("obj-flash-status");
   const logEl = $("obj-flash-log");
   wrap.classList.remove("hidden");
   logEl.classList.remove("hidden");
   logEl.textContent = "";
   fill.style.width = "0%";
+  if (bar) bar.setAttribute("aria-valuenow", "0");
   status.textContent = "Подготовка…";
 
   try {
     if (appState.objSerial.isOpen) await appState.objSerial.close();
+    if (appState.baseSerial.isOpen && appState.basePort === port) await disconnectBase();
     await flashEsp32S3(port, segments, {
       eraseAll,
       onProgress(pct, text) {
         fill.style.width = `${pct}%`;
+        if (bar) bar.setAttribute("aria-valuenow", String(pct));
         status.textContent = `${pct}% — ${text}`;
       },
       onLog(chunk) {
@@ -695,6 +780,11 @@ async function runObjectFlash(segments, eraseAll) {
     await new Promise((res) => setTimeout(res, 1500));
     await appState.objSerial.open(port);
     updateObjectConnectionUI("Подключено", "badge-ok");
+    try {
+      await appState.objSerial.waitForInfo(10000);
+    } catch {
+      // probeObjectDevice покажет статус, если прошивка не ответила
+    }
     await probeObjectDevice();
     showObjOk("Объектовая прошивка успешно записана.");
   } catch (e) {
@@ -725,6 +815,7 @@ function showObjOk(msg) {
 
 function setupBaseTab() {
   appState.baseSerial.setOnDisconnect(() => {
+    appState.basePort = null;
     appState.baseInfo = null;
     updateBaseUI("Отключено", "badge-warn");
   });
@@ -736,6 +827,9 @@ function setupBaseTab() {
   $("btn-base-flash").addEventListener("click", flashBaseFromBundle);
   $("btn-base-flash-manual").addEventListener("click", flashBaseManual);
   $("btn-base-provision").addEventListener("click", provisionBaseDevice);
+  $("base-net").addEventListener("input", () => {
+    appState.baseNetEdited = true;
+  });
 
   $("btn-toggle-secret").addEventListener("click", () => {
     const inp = $("base-secret");
@@ -749,10 +843,17 @@ function updateBaseUI(text, badgeClass) {
   const badge = $("base-conn-badge");
   badge.textContent = text;
   badge.className = `badge ${badgeClass}`;
+  appState.baseBadgeClass = badgeClass;
+  const busy = appState.baseBusy;
   $("btn-base-disconnect").classList.toggle("hidden", !appState.baseSerial.isOpen);
+  $("btn-base-connect").disabled = busy;
+  $("btn-base-connect-all").disabled = busy;
+  $("btn-base-disconnect").disabled = busy;
+  $("btn-base-flash").disabled = busy;
+  $("btn-base-flash-manual").disabled = busy;
   const canProvision =
     appState.baseSerial.isOpen &&
-    !appState.baseBusy &&
+    !busy &&
     appState.baseInfo &&
     appState.baseInfo.fw === "base" &&
     appState.baseInfo.provisioned === false;
@@ -760,6 +861,7 @@ function updateBaseUI(text, badgeClass) {
 }
 
 async function connectBase(allPorts) {
+  if (appState.baseBusy) return;
   clearBaseAlerts();
   try {
     const port = await requestBoardPort({ allPorts });
@@ -777,7 +879,9 @@ async function connectBase(allPorts) {
 }
 
 async function disconnectBase() {
+  if (appState.baseBusy) return;
   await appState.baseSerial.close();
+  appState.basePort = null;
   appState.baseInfo = null;
   updateBaseUI("Не подключено", "badge-muted");
 }
@@ -787,10 +891,14 @@ async function probeBaseDevice() {
     const info = await appState.baseSerial.request({ cmd: "info" }, 3000);
     appState.baseInfo = info;
     if (info && info.ok === true && info.fw === "base" && !info.provisioned) {
-      updateBaseUI(`Базовый v${info.ver} (чистый)`, "badge-ok");
+      const secTags = [];
+      if (info.kv_enc) secTags.push("NVS шифр.");
+      if (info.flash_enc) secTags.push("Flash шифр.");
+      const secSuffix = secTags.length ? ` · ${secTags.join(", ")}` : "";
+      updateBaseUI(`Базовый v${info.ver} (чистый)${secSuffix}`, "badge-ok");
       showBaseOk("Плата готова к однократной настройке базового прибора.");
     } else if (info && info.ok === true) {
-      updateBaseUI(`${info.fw} v${info.ver}`, "badge-warn");
+      updateBaseUI(formatFwInfo(info), "badge-warn");
       showBaseError(
         `На плате прошивка «${info.fw}» (${info.provisioned ? "настроен" : "не настроен"}). ` +
         `Для настройки базового нажмите «Стереть flash и прошить базовый».`
@@ -807,6 +915,7 @@ async function probeBaseDevice() {
 }
 
 async function flashBaseFromBundle() {
+  if (appState.baseBusy) return;
   clearBaseAlerts();
   if (!appState.manifest?.base) {
     showBaseError("В папке configurator/firmware/ нет собранного образа base. Запустите ./build_fw.sh или выберите .bin вручную.");
@@ -821,22 +930,25 @@ async function flashBaseFromBundle() {
 }
 
 async function flashBaseManual() {
+  if (appState.baseBusy) return;
   clearBaseAlerts();
   const file = $("base-manual-bin").files?.[0];
   if (!file) {
     showBaseError("Выберите .bin файл прошивки базового прибора.");
     return;
   }
-  const addr = parseInt($("base-manual-addr").value, 16);
+  const addr = parseHexAddress($("base-manual-addr").value);
   if (!Number.isFinite(addr) || addr < 0) {
     showBaseError("Неверный адрес flash (например 0x0 для объединённого образа или 0x10000 для firmware.bin).");
     return;
   }
   const data = new Uint8Array(await file.arrayBuffer());
+  // Полная очистка безопасна только для объединённого образа с адреса 0x0; для 0x10000 пишем без очистки.
   await runBaseFlash([{ address: addr, data, name: file.name }], addr === 0);
 }
 
 async function runBaseFlash(segments, eraseAll = true) {
+  if (appState.baseBusy) return;
   let port = appState.basePort;
   if (!port) {
     try {
@@ -854,21 +966,25 @@ async function runBaseFlash(segments, eraseAll = true) {
 
   const wrap = $("base-flash-progress-wrap");
   const fill = $("base-flash-progress");
+  const bar = fill.parentElement;
   const status = $("base-flash-status");
   const logEl = $("base-flash-log");
   wrap.classList.remove("hidden");
   logEl.classList.remove("hidden");
   logEl.textContent = "";
   fill.style.width = "0%";
-  status.textContent = "Очистка flash и запись…";
+  if (bar) bar.setAttribute("aria-valuenow", "0");
+  status.textContent = eraseAll ? "Очистка flash и запись…" : "Запись файла без очистки flash…";
 
   try {
     if (appState.baseSerial.isOpen) await appState.baseSerial.close();
+    if (appState.objSerial.isOpen && appState.objPort === port) await disconnectObject();
     // Для полного комплекта сегментов базового всегда eraseAll: true (чистый раздел smkv).
     await flashEsp32S3(port, segments, {
       eraseAll,
       onProgress(pct, text) {
         fill.style.width = `${pct}%`;
+        if (bar) bar.setAttribute("aria-valuenow", String(pct));
         status.textContent = `${pct}% — ${text}`;
       },
       onLog(chunk) {
@@ -879,14 +995,21 @@ async function runBaseFlash(segments, eraseAll = true) {
     status.textContent = "Готово! Ожидание запуска базовой прошивки…";
     await new Promise((res) => setTimeout(res, 1500));
     await appState.baseSerial.open(port);
+    try {
+      await appState.baseSerial.waitForInfo(10000);
+    } catch {
+      // probeBaseDevice покажет статус
+    }
     await probeBaseDevice();
   } catch (e) {
     showBaseError(`Ошибка прошивки базового: ${e.message || e}`);
     status.textContent = "Ошибка прошивки";
   } finally {
     appState.baseBusy = false;
-    updateBaseUI(appState.baseSerial.isOpen ? $("base-conn-badge").textContent : "Не подключено",
-                 appState.baseSerial.isOpen ? "badge-ok" : "badge-muted");
+    updateBaseUI(
+      appState.baseSerial.isOpen ? $("base-conn-badge").textContent : "Не подключено",
+      appState.baseSerial.isOpen ? appState.baseBadgeClass : "badge-muted"
+    );
   }
 }
 
@@ -1023,10 +1146,14 @@ function setupNewNetTab() {
   $("btn-use-net").addEventListener("click", () => {
     const net = $("nn-out-net").value.trim();
     if (!net) return;
+    appState.baseNetEdited = false;
     applyNetcode(net, true);
     $("base-net").value = net;
-    $("btn-use-net").textContent = "Сохранено ✔";
-    setTimeout(() => ($("btn-use-net").textContent = "Использовать здесь"), 2000);
+    const btn = $("btn-use-net");
+    if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+    btn.textContent = "Сохранено ✔";
+    clearTimeout(btn._resetTimer);
+    btn._resetTimer = setTimeout(() => (btn.textContent = btn.dataset.origLabel), 2000);
   });
 }
 
@@ -1040,9 +1167,10 @@ async function copyField(inputId, btnId) {
     document.execCommand("copy");
   }
   const btn = $(btnId);
-  const old = btn.textContent;
+  if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
   btn.textContent = "Скопировано ✔";
-  setTimeout(() => (btn.textContent = old), 1800);
+  clearTimeout(btn._resetTimer);
+  btn._resetTimer = setTimeout(() => (btn.textContent = btn.dataset.origLabel), 1800);
 }
 
 init();

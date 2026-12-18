@@ -70,29 +70,49 @@ bool BaseCore::loadHeader() {
   return true;
 }
 
-void BaseCore::load() {
+void BaseCore::loadDevs() {
+  memset(devs_, 0, sizeof(devs_));
   uint8_t b[kDevRec];
   size_t len = 0;
-  // Заголовок нет или негоден — остановка (как нечитаемая голова): qh не создаётся из ничего,
-  // его пишет только initStore при настройке.
-  hdr_ok_ = loadHeader();
   uint32_t max_seen = 0;
   bool any = false;
   for (size_t i = 0; i < table_cap_; i++) {
     char key[kKeyLen];
     makeKey(key, 'd', (uint32_t)i);
     if (!kv_.get(key, b, sizeof(b), &len) || len != kDevRec) continue;
-    Dev& d = devs_[i];
-    d.used = true;
-    memcpy(d.pub, b, 32);
-    d.object = get16(b + 32);
-    d.last_evno = getU32(b + 34);
-    d.seen = getU32(b + 38);
-    d.epoch = getU32(b + 42);
-    if (!any || d.seen > max_seen) max_seen = d.seen;
+    Dev cand;
+    memset(&cand, 0, sizeof(cand));
+    cand.used = true;
+    memcpy(cand.pub, b, 32);
+    cand.object = get16(b + 32);
+    cand.last_evno = getU32(b + 34);
+    cand.seen = getU32(b + 38);
+    cand.epoch = getU32(b + 42);
+    // Дубликат ключа (если прежняя запись d при вытеснении не удалась): оставляем более свежую.
+    int prev = findDev(cand.pub);
+    if (prev >= 0) {
+      if ((int32_t)(cand.seen - devs_[prev].seen) > 0) {
+        memset(&devs_[prev], 0, sizeof(devs_[prev]));
+        devs_[i] = cand;
+      }
+    } else {
+      devs_[i] = cand;
+    }
+  }
+  for (size_t i = 0; i < table_cap_; i++) {
+    if (!devs_[i].used) continue;
+    if (!any || devs_[i].seen > max_seen) max_seen = devs_[i].seen;
     any = true;
   }
   seen_ctr_ = any ? max_seen + 1 : 0;
+  if (any && max_seen >= 0xFFFFFF00u) compactSeen();
+}
+
+void BaseCore::load() {
+  // Заголовок нет или негоден — остановка (как нечитаемая голова): qh не создаётся из ничего,
+  // его пишет только initStore при настройке.
+  hdr_ok_ = loadHeader();
+  if (hdr_ok_) loadDevs();
   uint16_t object;
   Event e;
   stalled_ = !hdr_ok_ || (queued() > 0 && !readHead(&object, &e));
@@ -141,9 +161,28 @@ size_t BaseCore::pickSlot() const {
   size_t best = 0;
   for (size_t i = 0; i < table_cap_; i++) {
     if (!devs_[i].used) return i;
-    if (devs_[i].seen < devs_[best].seen) best = i;
+    if ((int32_t)(devs_[i].seen - devs_[best].seen) < 0) best = i;
   }
   return best;
+}
+
+void BaseCore::compactSeen() {
+  // Сжимаем seen всех занятых записей в 0..k-1 с сохранением порядка LRU.
+  size_t order[kMaxTable];
+  size_t n = 0;
+  for (size_t i = 0; i < table_cap_; i++)
+    if (devs_[i].used) order[n++] = i;
+  for (size_t i = 1; i < n; i++) {
+    size_t key = order[i];
+    size_t j = i;
+    while (j > 0 && (int32_t)(devs_[key].seen - devs_[order[j - 1]].seen) < 0) {
+      order[j] = order[j - 1];
+      j--;
+    }
+    order[j] = key;
+  }
+  for (size_t i = 0; i < n; i++) devs_[order[i]].seen = (uint32_t)i;
+  seen_ctr_ = (uint32_t)n;
 }
 
 bool BaseCore::saveDev(size_t i) {
@@ -228,6 +267,7 @@ void BaseCore::onReport(const RxData& rd, const uint8_t* pt) {
     d.used = true;
     memcpy(d.pub, rd.dev_pub, 32);
   }
+  if (seen_ctr_ >= 0xFFFFFF00u) compactSeen();
   d.object = object;
   d.epoch = epoch;
   d.last_evno = prev;
@@ -274,7 +314,10 @@ bool BaseCore::enqueue(uint16_t object, const Event* ev, size_t n) {
   return true;
 }
 
-void BaseCore::injectForSelftest(uint16_t object, const Event& e) { enqueue(object, &e, 1); }
+bool BaseCore::injectForSelftest(uint16_t object, const Event& e) {
+  if (stalled_) return false;
+  return enqueue(object, &e, 1);
+}
 
 void BaseCore::tick(uint32_t now_ms) {
   uint16_t object;
@@ -289,6 +332,7 @@ void BaseCore::tick(uint32_t now_ms) {
     if (!hdr_ok_) {
       if (!loadHeader()) return;
       hdr_ok_ = true;
+      loadDevs();
     }
     if (queued() > 0 && !readHead(&object, &e)) return;
     stalled_ = false;

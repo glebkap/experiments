@@ -10,7 +10,7 @@
 | Тип | Тело | `N` |
 |---|---|---|
 | `0x11` HS1 | `hs_id[4]` · `noise_msg1[96]` | 100 |
-| `0x12` HS2 | `hs_id[4]` · `sid[4]` · `noise_msg2[48]` | 56 |
+| `0x12` HS2 | `hs_id[4]` · `noise_msg2(sid[4])[52]` | 56 |
 | `0x13` DATA | `sid[4]` · `ctr` · шифротекст (0…139 + 16) | 24…163 |
 | `0x14` ACK | `sid[4]` · `actr` · шифротекст (`evno` + 16) | 28 |
 | `0x15` NOSESS | `sid[4]` | 4 |
@@ -20,8 +20,9 @@
 
 ## Шифрование
 
-- Рукопожатие: `Noise_IK_25519_ChaChaPoly_BLAKE2b`, пролог — 3 байта `"SM1"`, полезная
-  нагрузка обоих сообщений пустая (msg1 — 96 байт, msg2 — 48).
+- Рукопожатие: `Noise_IK_25519_ChaChaPoly_BLAKE2b`, пролог — 7 байт `"SM1" ‖ hs_id[4]`, полезная
+  нагрузка msg1 пустая (96 байт), полезная нагрузка msg2 — 4 байта `sid` (52 байта; `sid` и `hs_id`
+  криптографически аутентифицированы, длина HS2 — прежние 56 байт).
 - После `split`: ключ `i2r` (прибор → базовый) шифрует DATA, ключ `r2i` (базовый → прибор) — ACK.
 - AEAD — ChaCha20-Poly1305, nonce — `ctr` для DATA и `actr` для ACK, AD — первые 10 байт кадра
   (тип, `N`, `sid`, счётчик). Любое изменение заголовка или тела ломает метку.
@@ -52,7 +53,8 @@
 ```
 
 - Прибор держит одно знакомство «в полёте»: HS2 принимается, только пока оно идёт и `hs_id`
-  совпадает. После успеха или неудачи `readMsg2` оно закончено; повторный HS2 игнорируется.
+  совпадает. Неудача `readMsg2` (поддельный HS2) состояние знакомства и прежний сеанс не портит;
+  после успешного `readMsg2` знакомство закончено и повторный HS2 игнорируется.
   Новый `startHandshake` заменяет незавершённое знакомство; рабочий сеанс живёт до верного HS2.
 - Базовый на DATA с неизвестным `sid` отвечает NOSESS с этим `sid`. Прибор реагирует на NOSESS
   только со `sid` своего рабочего сеанса и лишь сообщает об этом (`Rx::NoSession`); сеанс не
@@ -196,10 +198,10 @@ ACK, который ничего не удалил, меняет только в
 
 | Запрос | Прошивка | Ответ / действие |
 |---|---|---|
-| `{"cmd":"info"}` | обе | `fw` (`"object"`/`"base"`), `ver`, `provisioned`; у объектовой — `dev_pub` (64 hex), если ключ прибора создан |
+| `{"cmd":"info"}` | обе | `fw` (`"object"`/`"base"`), `ver`, `provisioned`, `flash_enc`, `kv_enc`; у объектовой — `dev_pub` (64 hex), если ключ прибора создан |
 | `{"cmd":"set","net":"SMN1-…","cfg":{…}}`, необязательно `"queue":"drop"` | объектовая | проверка, создание ключа прибора при его отсутствии, удаление очереди (см. «Смена номера объекта или сети»), запись; ответ — `dev_pub` |
 | `{"cmd":"get"}` | объектовая | `net`, `cfg` (в той же форме, что принимает `set`) |
-| `{"cmd":"state"}` | объектовая | `inputs` (7 × `"normal"/"alarm"/"open"/"short"`), `mv` (7), `batt_mv`, `arm` (по входам `arm_key` в порядке входов: `{"input":1…7,"part":P,"armed":true/false}`; нет ключей или прибор не настроен — `[]`), `link` {`ready`, `last_ack_s` или `null`, `queued`, `radio` — модуль радио запустился} |
+| `{"cmd":"state"}` | объектовая | `inputs` (7 × `"normal"/"alarm"/"open"/"short"`), `mv` (7), `batt_mv`, `arm` (по входам `arm_key` в порядке входов: `{"input":1…7,"part":P,"armed":true/false}`; нет ключей или прибор не настроен — `[]`), `link` {`ready`, `last_ack_s` или `null`, `queued`, `radio` — модуль радио запустился}, `power` {`usb`, `radio_asleep`, `sleep_ready`, `sleeps`, `sleep_ms`} |
 | `{"cmd":"erase"}` | объектовая | стирает ключ прибора, настройки, очередь |
 | `{"cmd":"provision","secret":"SMS1-…","net":"SMN1-…","rr":1,"line":1}` | базовая | только пока не настроена; после — прошивка на этом порту говорит только Sur-Gard |
 
@@ -321,7 +323,7 @@ ACK, который ничего не удалил, меняет только в
 
 ```
 → {"cmd":"info"}
-← {"ok":true,"fw":"object","ver":"0.1.0","provisioned":true,"dev_pub":"5e9d…b94d"}
+← {"ok":true,"fw":"object","ver":"0.1.0","provisioned":true,"flash_enc":false,"kv_enc":false,"dev_pub":"5e9d…b94d"}
 
 → {"cmd":"set","net":"SMN1-AAAQ…B2LQS","cfg":{"object":42,"test_min":30,"retries":4,"batt_mv":3500,"screen_s":60,"inputs":[{"purpose":"burglary","contact":"nc","zone":1,"part":1,"debounce_ms":300,"restore":true,"min_s":30,"code":0},…]}}
 ← {"ok":true,"dev_pub":"5e9d…b94d"}
@@ -338,7 +340,7 @@ ACK, который ничего не удалил, меняет только в
 ← {"ok":true,"net":"SMN1-AAAQ…B2LQS","cfg":{"object":42,…}}
 
 → {"cmd":"state"}
-← {"ok":true,"inputs":["normal","alarm","normal","open","normal","normal","short"],"mv":[1650,3300,1650,3300,0,0,0],"batt_mv":3920,"arm":[{"input":3,"part":1,"armed":true}],"link":{"ready":true,"last_ack_s":12,"queued":0,"radio":true}}
+← {"ok":true,"inputs":["normal","alarm","normal","open","normal","normal","short"],"mv":[1650,3300,1650,3300,0,0,0],"batt_mv":3920,"arm":[{"input":3,"part":1,"armed":true}],"link":{"ready":true,"last_ack_s":12,"queued":0,"radio":true},"power":{"usb":true,"radio_asleep":true,"sleep_ready":false,"sleeps":0,"sleep_ms":0}}
 
 → {"cmd":"erase"}
 ← {"ok":true}

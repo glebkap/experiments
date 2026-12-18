@@ -192,18 +192,22 @@ void test_tampered_msg2_fails() {
   size_t n = rsp.writeMsg2(v.p2, v.p2_len, m2);
 
   // Бит в эфемерном ключе, в шифротексте и в метке.
+  // Неудача readMsg2 не портит состояние инициатора (поддельный msg2 не рвёт знакомство).
   const size_t pos[] = {0, 31, 32, 40, n - 16, n - 1};
   for (size_t k = 0; k < sizeof(pos) / sizeof(pos[0]); k++) {
-    NoiseIK copy = ini;
     uint8_t bad[96], pl[64]; size_t pl_len = 0;
     memcpy(bad, m2, n);
     bad[pos[k]] ^= 0x01;
-    TEST_ASSERT_FALSE(copy.readMsg2(bad, n, pl, &pl_len));
+    TEST_ASSERT_FALSE(ini.readMsg2(bad, n, pl, &pl_len));
   }
-  NoiseIK copy = ini;
   uint8_t pl[64]; size_t pl_len = 0;
-  TEST_ASSERT_FALSE(copy.readMsg2(m2, 47, pl, &pl_len));   // короче 48
-  TEST_ASSERT_TRUE(ini.readMsg2(m2, n, pl, &pl_len));       // целое — принимается
+  TEST_ASSERT_FALSE(ini.readMsg2(m2, 47, pl, &pl_len));   // короче 48
+  // Эфемерный ключ ответчика малого порядка (нулевой DH).
+  uint8_t zero_e[96];
+  memcpy(zero_e, m2, n);
+  memset(zero_e, 0, 32);
+  TEST_ASSERT_FALSE(ini.readMsg2(zero_e, n, pl, &pl_len));
+  TEST_ASSERT_TRUE(ini.readMsg2(m2, n, pl, &pl_len));     // целое всё ещё принимается
 }
 
 void test_aead_open_rejects_flipped_bit_in_ct_tag_ad() {

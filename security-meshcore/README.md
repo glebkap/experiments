@@ -131,7 +131,7 @@ tools/remote.sh python ../tools/sc_sim.py /dev/ttyACM0 --duration 70 --json
 
 ```
 cd configurator
-./build_fw.sh             # собрать образы object/base и firmware/manifest.json
+./build_fw.sh             # собрать образы object/base через tools/remote.sh (videoRed) и обновить firmware/manifest.json
 python3 serve.py          # открыть http://127.0.0.1:8765 в Chrome/Edge
 node --test tests/*.test.mjs
 ```

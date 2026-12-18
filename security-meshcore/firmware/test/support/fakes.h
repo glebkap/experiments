@@ -49,9 +49,11 @@ struct MemKv : KvStore {
   virtual ~MemKv() = default;
   std::map<std::string, std::vector<uint8_t>> data;
   bool fail_puts = false;
+  bool fail_gets = false;
   size_t puts = 0;   // вызовы put (в том числе неудачные)
 
   bool get(const char* key, uint8_t* buf, size_t cap, size_t* len) override {
+    if (fail_gets) return false;
     auto it = data.find(key);
     if (it == data.end() || it->second.size() > cap) return false;
     std::copy(it->second.begin(), it->second.end(), buf);

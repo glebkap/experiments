@@ -110,7 +110,20 @@ export function validateCfg(cfg) {
     if (!CONTACT_SET.has(inp.contact)) {
       return { ok: false, field: `input_${num}`, error: `Вход ${num}: неизвестный тип контакта.` };
     }
-    if (inp.purpose === "off") continue;
+    if (inp.purpose === "off") {
+      // Прошивка проверяет типы полей даже у выключенных входов (cfgproto.cpp:parseInput).
+      if (
+        !intInRange(inp.zone, 0, 65535) ||
+        !intInRange(inp.part, 0, 255) ||
+        !intInRange(inp.debounce_ms, 0, 65535) ||
+        typeof inp.restore !== "boolean" ||
+        !intInRange(inp.min_s, 0, 65535) ||
+        (inp.code !== undefined && !intInRange(inp.code, 0, 65535))
+      ) {
+        return { ok: false, field: `input_${num}`, error: `Вход ${num}: неверные типы полей выключенного входа.` };
+      }
+      continue;
+    }
 
     if (i >= ANALOG_INPUT_COUNT && (inp.contact === "eol" || inp.contact === "eol2")) {
       return {

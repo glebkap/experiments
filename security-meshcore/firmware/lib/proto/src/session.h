@@ -32,7 +32,9 @@ class ObjectSession {
   // Кадр DATA (pt не пересекается с out); 0, если !ready, n > 139 или ctr исчерпан.
   size_t sealData(const uint8_t* pt, size_t n, uint8_t* out);
   bool exhausted() const { return ctr_ == 0xFFFFFFFFu; }   // это значение не отправляется
+#ifdef UNIT_TEST
   void debugSetCtr(uint32_t v) { ctr_ = v; }                // только для тестов
+#endif
 
  private:
   KeyPair dev_;
@@ -75,7 +77,9 @@ class BaseSessions {
   Rx onFrame(const uint8_t* f, size_t n, uint8_t* out, size_t* out_len, uint8_t* pt, RxData* d);
   // Кадр ACK для рабочего сеанса sid; 0, если сеанса нет или actr исчерпан.
   size_t sealAck(uint32_t sid, uint32_t evno, uint8_t* out);
+#ifdef UNIT_TEST
   void debugSetActr(uint32_t sid, uint32_t v);              // только для тестов
+#endif
 
  private:
   struct Slot {

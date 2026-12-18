@@ -13,9 +13,9 @@ set -euo pipefail
 
 SSH=(ssh -F /run/ah-secrets/ssh_config
      -o IdentityFile=/run/ah-secrets/rndbot-ssh/rndbot.pub
+     -o IdentitiesOnly=yes
      -o BatchMode=yes)
 HOST=videoRed
-REMOTE_DIR='~/security-meshcore'
 
 if [ "$#" -eq 0 ]; then
   echo "usage: $0 <command…>" >&2
@@ -24,15 +24,32 @@ fi
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-tar -C "$PROJECT_DIR" --exclude=.pio --exclude=configurator/firmware -cf - . |
-  "${SSH[@]}" "$HOST" "mkdir -p $REMOTE_DIR && cd $REMOTE_DIR &&
-    find . -mindepth 1 -depth -not -path './firmware' \
-      -not -path './firmware/.pio' -not -path './firmware/.pio/*' -delete &&
-    tar -xf -"
+# Распаковываем во временный каталог, затем под flock подменяем содержимое
+# ~/security-meshcore с сохранением firmware/.pio (обрыв передачи не портит дерево).
+tar -C "$PROJECT_DIR" --exclude=.pio --exclude=configurator/firmware \
+    --exclude=.pytest_cache --exclude=__pycache__ -cf - . |
+  "${SSH[@]}" "$HOST" 'bash -euo pipefail -c '\''
+    REMOTE_DIR="$HOME/security-meshcore"
+    LOCK_FILE="$HOME/.security-meshcore.lock"
+    STAGE="$(mktemp -d "$HOME/.security-meshcore-stage.XXXXXX")"
+    trap "rm -rf \"$STAGE\"" EXIT
+    tar -C "$STAGE" -xf -
+    mkdir -p "$REMOTE_DIR"
+    exec 9>"$LOCK_FILE"
+    flock 9
+    if [ -d "$REMOTE_DIR/firmware/.pio" ]; then
+      mkdir -p "$STAGE/firmware"
+      mv "$REMOTE_DIR/firmware/.pio" "$STAGE/firmware/.pio"
+    fi
+    rm -rf "${REMOTE_DIR}.old"
+    mv "$REMOTE_DIR" "${REMOTE_DIR}.old"
+    mv "$STAGE" "$REMOTE_DIR"
+    rm -rf "${REMOTE_DIR}.old"
+  '\'''
 
-# Аргументы экранируются, чтобы удалённая оболочка получила их как есть.
+# Аргументы экранируются для удалённого bash через безопасный stdin-скрипт, не ломаясь на кавычках.
 CMD="$(printf '%q ' "$@")"
-exec "${SSH[@]}" "$HOST" "cd $REMOTE_DIR/firmware &&
-  . \$HOME/pio-venv/bin/activate &&
-  export PLATFORMIO_CORE_DIR=\$HOME/pio-venv/core &&
+exec "${SSH[@]}" "$HOST" "cd \"\$HOME/security-meshcore/firmware\" &&
+  . \"\$HOME/pio-venv/bin/activate\" &&
+  export PLATFORMIO_CORE_DIR=\"\$HOME/pio-venv/core\" &&
   $CMD"

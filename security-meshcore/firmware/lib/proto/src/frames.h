@@ -24,7 +24,7 @@ constexpr size_t kMaxPlain = 139;      // открытый текст DATA
 
 // Точные длины тел.
 constexpr size_t kHs1Body = 4 + 96;    // hs_id · noise_msg1
-constexpr size_t kHs2Body = 4 + 4 + 48;   // hs_id · sid · noise_msg2
+constexpr size_t kHs2Body = 4 + 52;    // hs_id · noise_msg2(sid[4])
 constexpr size_t kAckBody = 8 + 4 + kTagLen;   // sid · actr · E(evno)
 constexpr size_t kNoSessBody = 4;      // sid
 // Границы тела DATA: sid · ctr · E(0…139 байт).

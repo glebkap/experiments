@@ -61,7 +61,7 @@ class BaseCore {
 
   void onFrame(const uint8_t* f, size_t n, uint32_t now_ms);
   void tick(uint32_t now_ms);
-  void injectForSelftest(uint16_t object, const Event& e);  // только для сборки SM_SELFTEST и тестов
+  bool injectForSelftest(uint16_t object, const Event& e);  // только для сборки SM_SELFTEST и тестов
   size_t queued() const { return (size_t)(tail_ - head_); }
   // Голова непустой очереди не читается (нет ключа, ошибка чтения, неверная длина): голова не
   // пропускается, qh не меняется. Пока остановлен — в ЦО ничего (ни событий, ни контроля
@@ -72,7 +72,9 @@ class BaseCore {
   // неизвестна, qh перечитывается раз в секунду; пока он неизвестен, enqueue и
   // injectForSelftest отказывают без записи в хранилище.
   bool stalled() const { return stalled_; }
+#ifdef UNIT_TEST
   void debugSetSessionActr(uint32_t sid, uint32_t v) { sessions_.debugSetActr(sid, v); }  // только для тестов
+#endif
 
  private:
   struct Dev {
@@ -88,11 +90,13 @@ class BaseCore {
   void onReport(const RxData& d, const uint8_t* pt);
   int findDev(const uint8_t pub[32]) const;
   size_t pickSlot() const;                 // свободная или с наименьшим seen
+  void compactSeen();                      // перенумерация seen перед переполнением uint32_t
   bool saveDev(size_t i);                  // пишет d<i>, снимает dirty при успехе
   bool enqueue(uint16_t object, const Event* ev, size_t n);
   bool saveHead(uint32_t head, uint32_t tail);
   bool readHead(uint16_t* object, Event* e);   // false — голова не читается или неверной длины
   bool loadHeader();                       // qh в head_/tail_; false — нет, не читается, негоден
+  void loadDevs();                         // таблица приборов из kv (с дедупликацией pub)
   void stall(uint32_t now_ms);
   uint32_t slot(uint32_t n) const;        // ячейка кольца очереди: n % queue_cap_
   void sendAck(uint32_t sid, uint32_t evno);

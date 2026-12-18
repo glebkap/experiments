@@ -49,17 +49,91 @@ def test_parse_efuse_json_hardened_board():
 
 
 def test_parse_efuse_text_fallback():
-    txt = """
+    zeros = " ".join(["00"] * 32)
+    nonzero = " ".join(["01"] + ["00"] * 31)
+    txt = f"""
 SPI_BOOT_CRYPT_CNT (BLOCK0)           Enables flash encryption when 1 or 3 bits are set = Enable R/W (0b001)
 DIS_DOWNLOAD_MODE (BLOCK0)            Disables download mode = True R/W (0b1)
 KEY_PURPOSE_0 (BLOCK0)                Purpose of KEY0 = HMAC_UP R/W (8)
 KEY_PURPOSE_1 (BLOCK0)                Purpose of KEY1 = USER R/W (0)
+KEY_PURPOSE_2 (BLOCK0)                Purpose of KEY2 = USER R/W (0)
+KEY_PURPOSE_3 (BLOCK0)                Purpose of KEY3 = USER R/- (0)
+BLOCK_KEY1 (BLOCK5)                   Purpose: USER = {zeros} R/W
+BLOCK_KEY2 (BLOCK6)                   Purpose: USER = {nonzero} R/W
+BLOCK_KEY3 (BLOCK7)                   Purpose: USER = {zeros} R/-
 """
     st = harden.parse_efuse_summary(txt)
     assert st["flash_enc_enabled"] is True
     assert st["hmac_up_blocks"] == ["BLOCK_KEY0"]
     assert st["free_key_blocks"] == ["BLOCK_KEY1"]
     assert st["dis_download_mode"] is True
+
+
+def test_parse_efuse_json_rejects_read_protected_or_unwritable_user_block():
+    sample = json.dumps({
+        "SPI_BOOT_CRYPT_CNT": {"raw_value": "0x3", "value": "Disable"},  # 0b011 -> чётное -> выкл
+        "DIS_DOWNLOAD_MODE": {"value": "False"},
+        "SECURE_BOOT_EN": {"value": "Disable"},
+        "KEY_PURPOSE_0": {"value": "USER", "writable": True},
+        "BLOCK_KEY0": {"value": "?? " * 32, "writable": True, "readable": False},
+        "KEY_PURPOSE_1": {"value": "USER", "writable": False},
+        "BLOCK_KEY1": {"value": "00 " * 32, "writable": True},
+        "KEY_PURPOSE_2": {"value": "USER", "writable": True},
+        "BLOCK_KEY2": {"value": "00 " * 32, "writable": True},
+    })
+    st = harden.parse_efuse_summary("espefuse v4.7\n" + sample + "\nClosing...\n")
+    assert st["flash_enc_enabled"] is False
+    assert st["dis_download_mode"] is False
+    assert st["secure_boot_en"] is False
+    assert st["free_key_blocks"] == ["BLOCK_KEY2"]
+
+
+def test_burn_kv_key_execute_preflight_and_cleanup(capsys, monkeypatch):
+    # 1) Отказ, если HMAC_UP уже прожжён.
+    monkeypatch.setattr(harden, "query_efuse_summary", lambda _p: ({
+        "flash_crypt_cnt": 0, "flash_enc_enabled": False,
+        "hmac_up_blocks": ["BLOCK_KEY1"], "free_key_blocks": ["BLOCK_KEY0"],
+        "dis_download_mode": False, "secure_boot_en": False,
+    }, None))
+    rc = harden.main(["burn-kv-key", "/dev/ttyACM0", "--block", "BLOCK_KEY0", "--execute"])
+    assert rc == 1
+    assert "уже прожжён" in capsys.readouterr().err
+
+    # 2) Отказ, если выбранный блок не в free_key_blocks.
+    monkeypatch.setattr(harden, "query_efuse_summary", lambda _p: ({
+        "flash_crypt_cnt": 0, "flash_enc_enabled": False,
+        "hmac_up_blocks": [], "free_key_blocks": ["BLOCK_KEY2"],
+        "dis_download_mode": False, "secure_boot_en": False,
+    }, None))
+    rc = harden.main(["burn-kv-key", "/dev/ttyACM0", "--block", "BLOCK_KEY0", "--execute"])
+    assert rc == 1
+    assert "не подтверждён" in capsys.readouterr().err
+
+    # 3) Успешный путь: 32-байтный ключ с правами 0o600, удалён после запуска, печатается erase_region.
+    monkeypatch.setattr(harden, "query_efuse_summary", lambda _p: ({
+        "flash_crypt_cnt": 0, "flash_enc_enabled": False,
+        "hmac_up_blocks": [], "free_key_blocks": ["BLOCK_KEY0"],
+        "dis_download_mode": False, "secure_boot_en": False,
+    }, None))
+    seen_key = {}
+
+    class FakeRes:
+        returncode = 0
+
+    def fake_run(cmd):
+        kp = cmd[cmd.index("BLOCK_KEY0") + 1]
+        seen_key["path"] = kp
+        seen_key["size"] = os.path.getsize(kp)
+        seen_key["mode"] = os.stat(kp).st_mode & 0o777
+        return FakeRes()
+
+    monkeypatch.setattr(harden.subprocess, "run", fake_run)
+    rc = harden.main(["burn-kv-key", "/dev/ttyACM0", "--block", "BLOCK_KEY0", "--execute"])
+    assert rc == 0
+    assert seen_key["size"] == 32
+    assert seen_key["mode"] == 0o600
+    assert not os.path.exists(seen_key["path"])
+    assert "erase_region 0xc90000 0x80000" in capsys.readouterr().out
 
 
 def test_build_burn_kv_command_and_validation():

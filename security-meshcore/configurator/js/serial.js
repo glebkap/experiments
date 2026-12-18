@@ -4,19 +4,31 @@
 
 export const BAUD = 115200;
 export const DEFAULT_TIMEOUT_MS = 3000;
+const MAX_RX_BUF = 8192;
 
 export function parseReplyLine(line) {
   const s = line.trim();
   if (!s.startsWith("{")) return null;
   try {
     const obj = JSON.parse(s);
-    if (obj && typeof obj === "object" && !Array.isArray(obj) && "ok" in obj) {
+    if (obj && typeof obj === "object" && !Array.isArray(obj) && typeof obj.ok === "boolean") {
       return obj;
     }
   } catch {
     // не JSON (журнал загрузчика ROM и т.п.)
   }
   return null;
+}
+
+function replyMatchesCmd(cmd, reply) {
+  if (!reply || reply.ok !== true) return true;
+  switch (cmd) {
+    case "info": return typeof reply.fw === "string";
+    case "get": return typeof reply.cfg === "object" && reply.cfg !== null;
+    case "state": return Array.isArray(reply.inputs) || typeof reply.batt_mv === "number";
+    case "set": return typeof reply.dev_pub === "string";
+    default: return true;
+  }
 }
 
 export class DeviceSerial {
@@ -31,16 +43,45 @@ export class DeviceSerial {
     this._pending = null;
     this._queue = Promise.resolve();
     this._onDisconnect = null;
+    this._boundDisconnect = () => this._handleExternalDisconnect(new Error("USB отключён"));
   }
 
   setOnDisconnect(fn) {
     this._onDisconnect = fn;
   }
 
+  _handleExternalDisconnect(err) {
+    if (!this.isOpen) return;
+    const port = this.port;
+    this.isOpen = false;
+    this._rejectPending(err);
+    if (port && typeof port.removeEventListener === "function") {
+      try {
+        port.removeEventListener("disconnect", this._boundDisconnect);
+      } catch {
+        // игнорируем
+      }
+    }
+    if (this._onDisconnect) this._onDisconnect(err);
+  }
+
   async open(port) {
     if (this.isOpen) await this.close();
     this.port = port;
-    await port.open({ baudRate: BAUD });
+    try {
+      await port.open({ baudRate: BAUD });
+    } catch (err) {
+      if (err && err.name === "InvalidStateError") {
+        try {
+          await port.close();
+        } catch {
+          // игнорируем
+        }
+        await port.open({ baudRate: BAUD });
+      } else {
+        throw err;
+      }
+    }
     try {
       if (typeof port.setSignals === "function") {
         await port.setSignals({ dataTerminalReady: true, requestToSend: true });
@@ -51,6 +92,9 @@ export class DeviceSerial {
     this.isOpen = true;
     this._rxBuf = "";
     this._decoder = new TextDecoder("utf-8", { fatal: false });
+    if (typeof port.addEventListener === "function") {
+      port.addEventListener("disconnect", this._boundDisconnect);
+    }
     this._readLoopPromise = this._startReadLoop();
   }
 
@@ -59,18 +103,22 @@ export class DeviceSerial {
     if (!port || !port.readable) return;
     const reader = port.readable.getReader();
     this._reader = reader;
+    let disconnectErr = null;
     try {
       while (this.isOpen) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value || value.length === 0) continue;
         this._rxBuf += this._decoder.decode(value, { stream: true });
+        if (this._rxBuf.length > MAX_RX_BUF) {
+          this._rxBuf = this._rxBuf.slice(-MAX_RX_BUF);
+        }
         let nl;
         while ((nl = this._rxBuf.indexOf("\n")) >= 0) {
           const line = this._rxBuf.slice(0, nl);
           this._rxBuf = this._rxBuf.slice(nl + 1);
           const reply = parseReplyLine(line);
-          if (reply !== null && this._pending) {
+          if (reply !== null && this._pending && replyMatchesCmd(this._pending.cmd, reply)) {
             const p = this._pending;
             this._pending = null;
             clearTimeout(p.timer);
@@ -78,12 +126,11 @@ export class DeviceSerial {
           }
         }
       }
-    } catch (err) {
       if (this.isOpen) {
-        this._rejectPending(err);
-        this.isOpen = false;
-        if (this._onDisconnect) this._onDisconnect(err);
+        disconnectErr = new Error("Поток USB закрыт");
       }
+    } catch (err) {
+      if (this.isOpen) disconnectErr = err;
     } finally {
       try {
         reader.releaseLock();
@@ -91,6 +138,16 @@ export class DeviceSerial {
         // уже освобождён
       }
       if (this._reader === reader) this._reader = null;
+      if (disconnectErr) {
+        if (port) {
+          try {
+            await port.close();
+          } catch {
+            // порт мог быть уже закрыт
+          }
+        }
+        this._handleExternalDisconnect(disconnectErr);
+      }
     }
   }
 
@@ -102,10 +159,23 @@ export class DeviceSerial {
     p.reject(err);
   }
 
+  _clearPending() {
+    if (!this._pending) return;
+    clearTimeout(this._pending.timer);
+    this._pending = null;
+  }
+
   async close() {
     const port = this.port;
     this.isOpen = false;
     this._rejectPending(new Error("Порт закрыт"));
+    if (port && typeof port.removeEventListener === "function") {
+      try {
+        port.removeEventListener("disconnect", this._boundDisconnect);
+      } catch {
+        // игнорируем
+      }
+    }
     if (this._reader) {
       try {
         await this._reader.cancel();
@@ -139,8 +209,9 @@ export class DeviceSerial {
       const line = JSON.stringify(obj) + "\n";
       const bytes = this._encoder.encode(line);
 
-      // Сбросить накопившийся мусор до ответа на новый запрос.
+      // Сбросить накопившийся мусор и состояние UTF-8 декодера до ответа на новый запрос.
       this._rxBuf = "";
+      this._decoder = new TextDecoder("utf-8", { fatal: false });
 
       const replyPromise = new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -149,14 +220,15 @@ export class DeviceSerial {
             reject(new Error("Нет ответа от прибора"));
           }
         }, timeoutMs);
-        this._pending = { resolve, reject, timer };
+        this._pending = { cmd: obj?.cmd || "", resolve, reject, timer };
       });
+      replyPromise.catch(() => {}); // предотвращает unhandledRejection при ошибке writer.write
 
       const writer = this.port.writable.getWriter();
       try {
         await writer.write(bytes);
       } catch (err) {
-        this._rejectPending(err);
+        this._clearPending();
         throw err;
       } finally {
         writer.releaseLock();

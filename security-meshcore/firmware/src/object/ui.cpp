@@ -107,6 +107,12 @@ bool Ui::begin(uint16_t screen_s, uint32_t now) {
   // Питание экрана (Vext) на плате стенда (V4.3) включается НИЗКИМ уровнем GPIO36, вопреки
   // PIN_VEXT_EN_ACTIVE=HIGH из флагов MeshCore: при высоком SDA/SCL лежат в нуле.
   pinMode(PIN_VEXT_EN, OUTPUT);
+  if (screen_s_ == kAlwaysOff) {
+    digitalWrite(PIN_VEXT_EN, HIGH);
+    ok_ = false;
+    on_ = false;
+    return false;
+  }
   digitalWrite(PIN_VEXT_EN, LOW);
   delay(50);
   pinMode(PIN_OLED_RESET, OUTPUT);   // сброс экрана; в сбросе он не отвечает на шине
@@ -117,10 +123,12 @@ bool Ui::begin(uint16_t screen_s, uint32_t now) {
   // Сначала одна проба: без экрана каждая команда библиотеки ждала бы таймаута шины.
   Wire.beginTransmission(kAddr);
   ok_ = Wire.endTransmission() == 0 && oled.begin(SSD1306_SWITCHCAPVCC, kAddr, false, false);
-  if (!ok_) return false;
+  if (!ok_) {
+    digitalWrite(PIN_VEXT_EN, HIGH);
+    return false;
+  }
   on_ = true;
   wake_ms_ = now;
-  if (screen_s_ == kAlwaysOff) power(false);
   return true;
 }
 
@@ -187,7 +195,15 @@ void Ui::compose(const UiView& v) {
 }
 
 void Ui::power(bool on) {
-  oled.ssd1306_command(on ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF);
+  if (on) {
+    oled.ssd1306_command(SSD1306_CHARGEPUMP);
+    oled.ssd1306_command(0x14);
+    oled.ssd1306_command(SSD1306_DISPLAYON);
+  } else {
+    oled.ssd1306_command(SSD1306_DISPLAYOFF);
+    oled.ssd1306_command(SSD1306_CHARGEPUMP);
+    oled.ssd1306_command(0x10);
+  }
   on_ = on;
 }
 

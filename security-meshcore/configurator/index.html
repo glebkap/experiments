@@ -24,30 +24,30 @@
 
     <div class="net-editor hidden" id="net-editor">
       <label for="global-net-input">Код сети (<code>SMN1-…</code>) — хранится в браузере, секретов не содержит:</label>
-      <div class="row">
+      <div class="row wrap">
         <input id="global-net-input" type="text" class="mono grow" placeholder="SMN1-…" autocomplete="off" spellcheck="false">
         <button class="btn btn-primary" id="btn-save-net" type="button">Сохранить</button>
         <button class="btn btn-ghost" id="btn-cancel-net" type="button">Отмена</button>
       </div>
-      <div class="field-error hidden" id="global-net-error"></div>
+      <div class="field-error hidden" id="global-net-error" role="alert"></div>
     </div>
   </header>
 
   <main class="container">
-    <div class="alert alert-danger hidden" id="browser-warning">
+    <div class="alert alert-danger hidden" id="browser-warning" role="alert">
       <strong>Web Serial недоступен.</strong>
       Откройте эту страницу в <strong>Google Chrome</strong> или <strong>Microsoft Edge</strong> по адресу
       <code>https://…</code> или локально через <code>python3 serve.py</code> (<code>http://127.0.0.1:8765</code>).
     </div>
 
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="object" type="button" role="tab" aria-selected="true">Объектовый прибор</button>
-      <button class="tab" data-tab="base" type="button" role="tab" aria-selected="false">Пультовой прибор (базовый)</button>
-      <button class="tab" data-tab="newnet" type="button" role="tab" aria-selected="false">Создать сеть</button>
+      <button class="tab active" id="tab-btn-object" data-tab="object" type="button" role="tab" aria-selected="true" aria-controls="tab-object">Объектовый прибор</button>
+      <button class="tab" id="tab-btn-base" data-tab="base" type="button" role="tab" aria-selected="false" aria-controls="tab-base">Пультовой прибор (базовый)</button>
+      <button class="tab" id="tab-btn-newnet" data-tab="newnet" type="button" role="tab" aria-selected="false" aria-controls="tab-newnet">Создать сеть</button>
     </nav>
 
     <!-- ===================== ВКЛАДКА 1: ОБЪЕКТОВЫЙ ПРИБОР ===================== -->
-    <section class="tab-panel" id="tab-object" role="tabpanel">
+    <section class="tab-panel" id="tab-object" role="tabpanel" aria-labelledby="tab-btn-object">
       <!-- Шаг 1: Подключение -->
       <div class="card">
         <div class="card-head">
@@ -115,8 +115,8 @@
           </div>
         </details>
         <div class="progress-wrap hidden" id="obj-flash-progress-wrap">
-          <div class="progress-bar"><div class="progress-fill" id="obj-flash-progress"></div></div>
-          <div class="progress-label" id="obj-flash-status"></div>
+          <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="obj-flash-progress"></div></div>
+          <div class="progress-label" id="obj-flash-status" role="status"></div>
         </div>
         <pre class="log hidden" id="obj-flash-log"></pre>
       </div>
@@ -239,10 +239,10 @@
           <h2><span class="step">5</span> Запись настроек в прибор</h2>
         </div>
 
-        <div class="alert alert-danger hidden" id="obj-action-error"></div>
-        <div class="alert alert-ok hidden" id="obj-action-ok"></div>
+        <div class="alert alert-danger hidden" id="obj-action-error" role="alert"></div>
+        <div class="alert alert-ok hidden" id="obj-action-ok" role="status"></div>
 
-        <div class="alert alert-warn hidden" id="obj-queue-conflict">
+        <div class="alert alert-warn hidden" id="obj-queue-conflict" role="alert">
           <div id="obj-queue-conflict-text"></div>
           <div class="row mt-sm">
             <button class="btn btn-danger" id="btn-obj-save-drop-queue" type="button">Очистить очередь и записать</button>
@@ -258,7 +258,7 @@
     </section>
 
     <!-- ===================== ВКЛАДКА 2: ПУЛЬТОВОЙ ПРИБОР (БАЗОВЫЙ) ===================== -->
-    <section class="tab-panel hidden" id="tab-base" role="tabpanel">
+    <section class="tab-panel hidden" id="tab-base" role="tabpanel" aria-labelledby="tab-btn-base">
       <div class="alert alert-info">
         <strong>Базовый (пультовой) прибор настраивается один раз на чистой плате.</strong>
         После настройки USB-порт переходит в режим приёмника <strong>Sur-Gard</strong> для Центра охраны (38400 7E1).
@@ -293,13 +293,13 @@
             <label class="inline-label">Адрес hex:
               <input type="text" id="base-manual-addr" value="0x10000" class="mono input-xs">
             </label>
-            <button class="btn btn-sm btn-secondary" id="btn-base-flash-manual" type="button">Стереть и записать файл</button>
+            <button class="btn btn-sm btn-secondary" id="btn-base-flash-manual" type="button">Записать файл</button>
           </div>
         </details>
 
         <div class="progress-wrap hidden" id="base-flash-progress-wrap">
-          <div class="progress-bar"><div class="progress-fill" id="base-flash-progress"></div></div>
-          <div class="progress-label" id="base-flash-status"></div>
+          <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="base-flash-progress"></div></div>
+          <div class="progress-label" id="base-flash-status" role="status"></div>
         </div>
         <pre class="log hidden" id="base-flash-log"></pre>
       </div>
@@ -311,7 +311,7 @@
 
         <div class="field">
           <label for="base-secret">Секретный ключ сети (<code>SMS1-…</code>) — в браузере не сохраняется</label>
-          <div class="row">
+          <div class="row wrap">
             <input id="base-secret" type="password" class="mono grow" placeholder="SMS1-…" autocomplete="off" spellcheck="false">
             <button class="btn btn-sm btn-ghost" id="btn-toggle-secret" type="button">Показать</button>
           </div>
@@ -333,8 +333,8 @@
           </label>
         </div>
 
-        <div class="alert alert-danger hidden mt-sm" id="base-action-error"></div>
-        <div class="alert alert-ok hidden mt-sm" id="base-action-ok"></div>
+        <div class="alert alert-danger hidden mt-sm" id="base-action-error" role="alert"></div>
+        <div class="alert alert-ok hidden mt-sm" id="base-action-ok" role="status"></div>
 
         <div class="mt-md">
           <button class="btn btn-primary btn-lg" id="btn-base-provision" type="button" disabled>Настроить базовый прибор</button>
@@ -343,7 +343,7 @@
     </section>
 
     <!-- ===================== ВКЛАДКА 3: СОЗДАТЬ СЕТЬ ===================== -->
-    <section class="tab-panel hidden" id="tab-newnet" role="tabpanel">
+    <section class="tab-panel hidden" id="tab-newnet" role="tabpanel" aria-labelledby="tab-btn-newnet">
       <div class="card">
         <div class="card-head">
           <h2>Создать новую радиосеть (администратор, один раз)</h2>
@@ -371,6 +371,8 @@
           <label class="field">
             <span>Spreading Factor (SF, 5–12)</span>
             <select id="nn-sf">
+              <option value="5">SF5 (мин. время в эфире)</option>
+              <option value="6">SF6</option>
               <option value="7">SF7 (быстро)</option>
               <option value="8">SF8</option>
               <option value="9" selected>SF9 (баланс)</option>
@@ -390,12 +392,12 @@
           </label>
           <label class="field">
             <span>Мощность, дБм (−9…22)</span>
-            <input type="number" id="nn-tx" min="-9" max="28" value="14">
+            <input type="number" id="nn-tx" min="-9" max="22" value="14">
           </label>
         </div>
 
-        <div class="alert alert-warn hidden mt-sm" id="nn-warnings"></div>
-        <div class="alert alert-danger hidden mt-sm" id="nn-error"></div>
+        <div class="alert alert-warn hidden mt-sm" id="nn-warnings" role="status"></div>
+        <div class="alert alert-danger hidden mt-sm" id="nn-error" role="alert"></div>
 
         <div class="mt-md">
           <button class="btn btn-primary btn-lg" id="btn-newnet-gen" type="button">Сгенерировать ключи сети</button>
@@ -407,16 +409,16 @@
           </div>
 
           <div class="field mt-sm">
-            <label>Секретный ключ сети (только для базового прибора):</label>
-            <div class="row">
+            <label for="nn-out-secret">Секретный ключ сети (только для базового прибора):</label>
+            <div class="row wrap">
               <input id="nn-out-secret" type="text" class="mono grow" readonly>
               <button class="btn btn-secondary" id="btn-copy-secret" type="button">Копировать</button>
             </div>
           </div>
 
           <div class="field mt-sm">
-            <label>Код сети (для техников и объектовых приборов):</label>
-            <div class="row">
+            <label for="nn-out-net">Код сети (для техников и объектовых приборов):</label>
+            <div class="row wrap">
               <input id="nn-out-net" type="text" class="mono grow" readonly>
               <button class="btn btn-secondary" id="btn-copy-net" type="button">Копировать</button>
               <button class="btn btn-primary" id="btn-use-net" type="button">Использовать здесь</button>

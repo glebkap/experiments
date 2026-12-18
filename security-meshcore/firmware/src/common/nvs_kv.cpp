@@ -22,18 +22,27 @@ bool validKey(const char* key) {
 
 }  // namespace
 
-bool NvsKv::begin() {
+bool NvsKv::begin(bool allow_erase) {
   if (open_) return true;
   esp_err_t e = nvs_flash_init_partition(kPart);
-  if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-    // То же, что «форматировать при первом запуске»: чистая flash или чужой формат.
+  if (allow_erase && (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND)) {
     if (nvs_flash_erase_partition(kPart) != ESP_OK) return false;
     e = nvs_flash_init_partition(kPart);
   }
   if (e != ESP_OK) return false;
-  if (nvs_open_from_partition(kPart, kNs, NVS_READWRITE, &h_) != ESP_OK) return false;
+  if (nvs_open_from_partition(kPart, kNs, NVS_READWRITE, &h_) != ESP_OK) {
+    nvs_flash_deinit_partition(kPart);
+    return false;
+  }
   open_ = true;
   return true;
+}
+
+void NvsKv::end() {
+  if (!open_) return;
+  nvs_close(h_);
+  h_ = 0;
+  open_ = false;
 }
 
 bool NvsKv::get(const char* key, uint8_t* buf, size_t cap, size_t* len) {
@@ -68,5 +77,8 @@ bool NvsKv::del(const char* key) {
 
 bool NvsKv::wipe() {
   if (!open_) return false;
-  return nvs_erase_all(h_) == ESP_OK && nvs_commit(h_) == ESP_OK;
+  end();
+  nvs_flash_deinit_partition(kPart);
+  if (nvs_flash_erase_partition(kPart) != ESP_OK) return false;
+  return begin(false);
 }

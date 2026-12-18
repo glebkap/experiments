@@ -52,10 +52,18 @@ const char* const kContact[] = {"no", "nc", "eol", "eol2"};
 constexpr size_t kPurposeCount = sizeof kPurpose / sizeof kPurpose[0];
 constexpr size_t kContactCount = sizeof kContact / sizeof kContact[0];
 
+// Строка JSON без встроенных NUL (\u0000); nullptr, если не строка или содержит '\0'.
+const char* getStr(JsonVariantConst v) {
+  if (!v.is<JsonString>()) return nullptr;
+  JsonString js = v.as<JsonString>();
+  if (js.c_str() == nullptr || strlen(js.c_str()) != js.size()) return nullptr;
+  return js.c_str();
+}
+
 // Индекс строки v в names; -1, если v не строка или её нет в списке.
 int lookup(JsonVariantConst v, const char* const* names, size_t count) {
-  if (!v.is<const char*>()) return -1;
-  const char* s = v.as<const char*>();
+  const char* s = getStr(v);
+  if (s == nullptr) return -1;
   for (size_t i = 0; i < count; i++)
     if (strcmp(s, names[i]) == 0) return (int)i;
   return -1;
@@ -73,8 +81,37 @@ bool getInt(JsonVariantConst v, long lo, long hi, T* out) {
 
 // Строка JSON -> NetCode; false, если поля нет, оно не строка или код неверен.
 bool getNet(JsonVariantConst v, NetCode* out) {
-  return v.is<const char*>() && parseNetCode(v.as<const char*>(), out);
+  const char* s = getStr(v);
+  return s != nullptr && parseNetCode(s, out);
 }
+
+// Читатель буфера для deserializeJson: запоминает позицию, чтобы отсечь хвостовой мусор.
+class SpanReader {
+ public:
+  SpanReader(const char* data, size_t len) : data_(data), len_(len), pos_(0) {}
+  int read() { return pos_ < len_ ? (unsigned char)data_[pos_++] : -1; }
+  size_t readBytes(char* dst, size_t n) {
+    size_t k = len_ - pos_;
+    if (n < k) k = n;
+    if (k > 0) {
+      memcpy(dst, data_ + pos_, k);
+      pos_ += k;
+    }
+    return k;
+  }
+  bool trailingOk() const {
+    for (size_t i = pos_; i < len_; i++) {
+      char c = data_[i];
+      if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+    }
+    return true;
+  }
+
+ private:
+  const char* data_;
+  size_t len_;
+  size_t pos_;
+};
 
 void hex32(const uint8_t b[32], char out[65]) {
   static const char d[] = "0123456789abcdef";
@@ -99,7 +136,7 @@ bool parseInput(JsonVariantConst v, uint8_t idx, InputCfg* c) {
   c->report_restore = v["restore"].as<bool>();
   if (!getInt(v["min_s"], 0, 0xFFFF, &c->min_interval_s)) return false;
   c->custom_code = 0;   // code обязателен только для custom
-  if ((c->purpose == Purpose::Custom || !v["code"].isNull()) &&
+  if ((c->purpose == Purpose::Custom || !v["code"].isUnbound()) &&
       !getInt(v["code"], 0, 0xFFFF, &c->custom_code))
     return false;
   return validInputCfg(idx, *c);
@@ -189,8 +226,9 @@ void doSet(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
   }
   bool drop = false;
   JsonVariantConst q = req["queue"];
-  if (!q.isNull()) {
-    if (!q.is<const char*>() || strcmp(q.as<const char*>(), "drop") != 0) return fail(r, "bad_cfg:queue");
+  if (!q.isUnbound()) {
+    const char* qs = getStr(q);
+    if (qs == nullptr || strcmp(qs, "drop") != 0) return fail(r, "bad_cfg:queue");
     drop = true;
   }
   ObjectCfg old_cfg;
@@ -239,8 +277,8 @@ void doGet(CfgHandlers& h, JsonObject r) {
 void doProvision(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
   if (h.provisioned()) return fail(r, "provisioned");
   uint8_t priv[32];
-  if (!req["secret"].is<const char*>() || !parseSecret(req["secret"].as<const char*>(), priv))
-    return fail(r, "bad_secret");
+  const char* sec = getStr(req["secret"]);
+  if (sec == nullptr || !parseSecret(sec, priv)) return fail(r, "bad_secret");
   const char* err = nullptr;
   NetCode net;
   uint8_t rr = 0, line = 0;
@@ -265,8 +303,8 @@ void doProvision(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
 }
 
 void dispatch(JsonVariantConst req, bool is_base, const char* ver, CfgHandlers& h, JsonObject r) {
-  if (!req.is<JsonObjectConst>() || !req["cmd"].is<const char*>()) return fail(r, "bad_json");
-  const char* cmd = req["cmd"].as<const char*>();
+  const char* cmd = req.is<JsonObjectConst>() ? getStr(req["cmd"]) : nullptr;
+  if (cmd == nullptr) return fail(r, "bad_json");
   if (strcmp(cmd, "info") == 0) return doInfo(is_base, ver, h, r);
   if (is_base) {
     if (strcmp(cmd, "provision") == 0) return doProvision(req, h, r);
@@ -286,6 +324,7 @@ void dispatch(JsonVariantConst req, bool is_base, const char* ver, CfgHandlers& 
 
 size_t handleLine(const char* line, size_t n, bool is_base, const char* ver, CfgHandlers& h,
                   char* out, size_t cap) {
+  if (out == nullptr || cap < 2) return 0;
   WipingAllocator alloc;
   JsonDocument resp(&alloc);
   JsonObject r = resp.to<JsonObject>();
@@ -294,14 +333,16 @@ size_t handleLine(const char* line, size_t n, bool is_base, const char* ver, Cfg
     fail(r, "too_long");
   } else {
     JsonDocument req(&alloc);
-    if (line == nullptr || deserializeJson(req, line, n) != DeserializationError::Ok)
+    SpanReader reader(line, line == nullptr ? 0 : n);
+    if (line == nullptr || deserializeJson(req, reader) != DeserializationError::Ok ||
+        !reader.trailingOk())
       fail(r, "bad_json");
     else
       dispatch(req.as<JsonVariantConst>(), is_base, ver ? ver : "", h, r);
   }
   if (resp.overflowed()) return 0;   // нет памяти: ответ неполон
   size_t len = measureJson(resp);
-  if (out == nullptr || len + 1 > cap) return 0;
+  if (len + 1 > cap) return 0;
   return serializeJson(resp, out, cap);
 }
 

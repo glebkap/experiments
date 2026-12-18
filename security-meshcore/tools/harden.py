@@ -13,13 +13,35 @@
 import argparse
 import json
 import os
+import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 
 VALID_BLOCKS = tuple(f"BLOCK_KEY{i}" for i in range(6))
+
+
+def _is_truthy_efuse(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val != 0
+    s = str(val).strip().lower()
+    return s in ("1", "true", "enable", "enabled", "yes")
+
+
+def _extract_json(text):
+    idx = text.find("{")
+    if idx < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, idx)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
 
 
 def find_espefuse():
@@ -41,39 +63,56 @@ def parse_efuse_summary(text):
         "dis_download_mode": False,
         "secure_boot_en": False,
     }
-    raw = text.strip()
-    if raw.startswith("{"):
-        data = json.loads(raw)
+    data = _extract_json(text)
+    if data is not None:
         crypt_entry = data.get("SPI_BOOT_CRYPT_CNT", {})
-        if "raw_value" in crypt_entry:
-            crypt_cnt = int(str(crypt_entry["raw_value"]), 0)
+        if not isinstance(crypt_entry, dict):
+            crypt_entry = {}
+        raw_val = crypt_entry.get("raw_value")
+        if raw_val is not None:
+            try:
+                crypt_cnt = int(str(raw_val), 0)
+            except ValueError:
+                crypt_cnt = 0
         elif isinstance(crypt_entry.get("value"), int):
             crypt_cnt = crypt_entry["value"]
         else:
             crypt_cnt = 1 if str(crypt_entry.get("value", "")).lower().startswith("enable") else 0
         info["flash_crypt_cnt"] = crypt_cnt
         info["flash_enc_enabled"] = bin(crypt_cnt).count("1") % 2 == 1
-        info["dis_download_mode"] = bool(data.get("DIS_DOWNLOAD_MODE", {}).get("value", 0))
-        info["secure_boot_en"] = bool(data.get("SECURE_BOOT_EN", {}).get("value", 0))
+        info["dis_download_mode"] = _is_truthy_efuse(data.get("DIS_DOWNLOAD_MODE", {}).get("value", 0))
+        info["secure_boot_en"] = _is_truthy_efuse(data.get("SECURE_BOOT_EN", {}).get("value", 0))
         for i in range(6):
             blk = f"BLOCK_KEY{i}"
             key_p = f"KEY_PURPOSE_{i}"
-            if key_p not in data:
+            kp_entry = data.get(key_p)
+            if not isinstance(kp_entry, dict):
                 continue
-            purpose = str(data[key_p].get("value", "")).upper()
+            purpose = str(kp_entry.get("value", "")).upper()
             if "HMAC_UP" in purpose:
                 info["hmac_up_blocks"].append(blk)
             elif purpose in ("USER", "0"):
-                val = str(data.get(blk, {}).get("value", ""))
-                # Пустой блок содержит только нули
+                blk_entry = data.get(blk)
+                if not isinstance(blk_entry, dict):
+                    continue
+                if kp_entry.get("writable") is False or blk_entry.get("writable") is False:
+                    continue
+                if blk_entry.get("readable") is False:
+                    continue
+                val = str(blk_entry.get("value", ""))
+                # Защищённый от чтения блок ("?? ?? ...") или неполное значение не считаются пустыми.
+                if "?" in val:
+                    continue
                 hex_only = "".join(c for c in val.replace("0x", "") if c in "0123456789abcdefABCDEF")
-                if not hex_only or set(hex_only) == {"0"}:
+                if len(hex_only) == 64 and set(hex_only) == {"0"}:
                     info["free_key_blocks"].append(blk)
         return info
 
     # Текстовый разбор (на случай старого espefuse без --format json)
     key_purposes = {}
-    for line in text.splitlines():
+    key_blocks = {}
+    lines = text.splitlines()
+    for idx_line, line in enumerate(lines):
         s = line.strip()
         if s.startswith("SPI_BOOT_CRYPT_CNT"):
             # Пример: SPI_BOOT_CRYPT_CNT (BLOCK0) ... = Disable R/W (0b000)
@@ -90,14 +129,46 @@ def parse_efuse_summary(text):
         for i in range(6):
             if s.startswith(f"KEY_PURPOSE_{i} "):
                 key_purposes[i] = s.upper()
+            elif s.startswith(f"BLOCK_KEY{i} "):
+                # Содержимое может быть на этой же или следующей строке (espefuse summary).
+                chunk = s
+                if idx_line + 1 < len(lines) and not re.match(r"^[A-Z0-9_]+\s+\(BLOCK", lines[idx_line + 1].strip()):
+                    chunk += " " + lines[idx_line + 1].strip()
+                key_blocks[i] = chunk
     for i in range(6):
         blk = f"BLOCK_KEY{i}"
         p = key_purposes.get(i, "")
         if "HMAC_UP" in p:
             info["hmac_up_blocks"].append(blk)
-        elif "USER" in p:
-            info["free_key_blocks"].append(blk)
+        elif "USER" in p and "R/W" in p:
+            bline = key_blocks.get(i, "")
+            # Без явного подтверждения R/W и 32 нулевых байт блок не считается свободным.
+            if not bline or "?" in bline or "R/W" not in bline:
+                continue
+            eq = bline.split("=", 1)[1] if "=" in bline else bline
+            bytes_hex = re.findall(r"\b[0-9a-fA-F]{2}\b", eq)
+            if len(bytes_hex) == 32 and all(b == "00" for b in bytes_hex):
+                info["free_key_blocks"].append(blk)
     return info
+
+
+def query_efuse_summary(port):
+    """Читает eFuse summary с платы; возвращает (parsed_dict, None) или (None, err_text)."""
+    try:
+        cmd = find_espefuse() + ["--chip", "esp32s3", "--port", port, "summary", "--format", "json"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            cmd2 = find_espefuse() + ["--chip", "esp32s3", "--port", port, "summary"]
+            r = subprocess.run(cmd2, capture_output=True, text=True)
+            if r.returncode != 0:
+                return None, (r.stderr or r.stdout or f"espefuse exit {r.returncode}")
+    except OSError as e:
+        return None, str(e)
+    return parse_efuse_summary(r.stdout), None
+
+
+def _fmt_cmd(cmd):
+    return " ".join(shlex.quote(c) for c in cmd)
 
 
 def build_burn_kv_command(port, block, key_path, espefuse_cmd=None):
@@ -117,19 +188,10 @@ def build_burn_kv_command(port, block, key_path, espefuse_cmd=None):
 
 
 def cmd_status(args):
-    cmd = find_espefuse() + ["--chip", "esp32s3", "--port", args.port, "summary", "--format", "json"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        # Запасной текстовый режим (если версия espefuse не поддерживает --format json)
-        cmd2 = find_espefuse() + ["--chip", "esp32s3", "--port", args.port, "summary"]
-        r = subprocess.run(cmd2, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.stderr.write(r.stderr or r.stdout)
-            return r.returncode
-    # espefuse печатает заголовок до '{' — вырезаем JSON-блок, если есть
-    out = r.stdout
-    idx = out.find("{")
-    parsed = parse_efuse_summary(out[idx:] if idx >= 0 else out)
+    parsed, err = query_efuse_summary(args.port)
+    if parsed is None:
+        sys.stderr.write(err.rstrip() + "\n")
+        return 1
     if args.json:
         print(json.dumps(parsed, indent=2, ensure_ascii=False))
     else:
@@ -155,21 +217,49 @@ def cmd_burn_kv_key(args):
         print("Будет создан одноразовый случайный 256-битный ключ, записан в eFuse с защитой от чтения")
         print("и сразу удалён с диска. После этого прошивки object/base автоматически включат SealingKv.")
         print("Команда:")
-        print("  " + " ".join(cmd))
+        print("  " + _fmt_cmd(cmd))
         print("После прожига обязательно сотрите раздел smkv (esptool erase_region 0xc90000 0x80000),")
         print("так как старые незашифрованные записи при включённом SealingKv отвергаются.")
         return 0
+
+    # Обязательная проверка eFuse перед необратимым прожигом.
+    parsed, err = query_efuse_summary(args.port)
+    if parsed is None:
+        sys.stderr.write("Ошибка чтения eFuse перед прожигом: " + err.rstrip() + "\n")
+        return 1
+    if parsed["hmac_up_blocks"] and not getattr(args, "allow_multiple", False):
+        sys.stderr.write(
+            f"Отказ: на плате уже прожжён ключ HMAC_UP ({', '.join(parsed['hmac_up_blocks'])}). "
+            "Повторный прожиг может переключить активный KEK и заблокировать smkv "
+            "(передайте --allow-multiple, только если понимаете последствия).\n"
+        )
+        return 1
+    if args.block not in parsed["free_key_blocks"]:
+        sys.stderr.write(
+            f"Отказ: блок {args.block} не подтверждён как свободный R/W нулевой блок USER "
+            f"(свободные: {', '.join(parsed['free_key_blocks']) or 'нет'}).\n"
+        )
+        return 1
 
     fd, key_path = tempfile.mkstemp(prefix="sm_hmac_key_", suffix=".bin")
     try:
         os.chmod(key_path, 0o600)
         key = secrets.token_bytes(32)
-        os.write(fd, key)
-        os.close(fd)
-        fd = -1
+        with os.fdopen(fd, "wb") as kf:
+            fd = -1
+            kf.write(key)
+            kf.flush()
+            os.fsync(kf.fileno())
         cmd = build_burn_kv_command(args.port, args.block, key_path)
-        print("Выполняется:", " ".join(cmd))
-        r = subprocess.run(cmd)
+        print("Выполняется:", _fmt_cmd(cmd))
+        try:
+            r = subprocess.run(cmd)
+        except OSError as e:
+            sys.stderr.write(f"Ошибка запуска espefuse: {e}\n")
+            return 1
+        if r.returncode == 0:
+            print("Ключ HMAC_UP записан. Теперь обязательно сотрите прежний открытый раздел smkv:")
+            print(f"  python3 -m esptool --port {shlex.quote(args.port)} erase_region 0xc90000 0x80000")
         return r.returncode
     finally:
         if fd >= 0:
@@ -201,6 +291,8 @@ def cmd_flash_enc_plan(args):
         print("   - CONFIG_SECURE_FLASH_ENC_ENABLED=y")
         print("   - CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE=y      (однократно, USB-чтение закрыто навсегда)")
     print("   - CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=partitions_sm.csv")
+    print("   - При увеличении загрузчика > 32 КБ увеличьте CONFIG_PARTITION_TABLE_OFFSET (например 0xC000)")
+    print("     и сдвиньте nvs/otadata/app0 в partitions_sm.csv; раздел coredump уже помечен encrypted.")
     print()
     print("2. (Рекомендуется) Запишите аппаратный ключ шифрования smkv (работает и без пересборки загрузчика):")
     print("   python3 tools/harden.py burn-kv-key PORT --block BLOCK_KEY0 --execute")
@@ -224,6 +316,8 @@ def main(argv=None):
     s.add_argument("port", help="COM-порт или /dev/ttyACM*")
     s.add_argument("--block", default="BLOCK_KEY0", choices=VALID_BLOCKS, help="блок eFuse (по умолчанию BLOCK_KEY0)")
     s.add_argument("--execute", action="store_true", help="действительно выполнить прожиг eFuse (НЕОБРАТИМО)")
+    s.add_argument("--allow-multiple", action="store_true",
+                   help="разрешить запись второго блока HMAC_UP, даже если один уже существует")
     s.set_defaults(fn=cmd_burn_kv_key)
 
     s = sub.add_parser("flash-enc-plan", help="инструкция включения полного Flash Encryption ESP32-S3")

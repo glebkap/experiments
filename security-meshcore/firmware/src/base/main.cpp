@@ -7,6 +7,8 @@
 #include <Arduino.h>
 #include <base_core.h>
 #include <cfgproto.h>
+#include <esp_log.h>
+#include <freertos/FreeRTOS.h>
 #include <hal/usb_serial_jtag_ll.h>
 #include <host_gate.h>
 #include <monocypher.h>
@@ -120,19 +122,26 @@ class Handlers final : public sm::CfgHandlers {
   sm::SecurityStatus security() const override { return sec_status; }
 
   // Настройка — только на хранилище без очереди: qh читается (очередь прежней настройки) —
-  // not_empty, ничего не пишется; выход — erase_flash. Иначе пустой qh (BaseCore::initStore),
-  // затем net, bcfg и последним basekey: без годного basekey прибор считается ненастроенным.
+  // not_empty, ничего не пишется; выход — erase_flash. Сначала net и bcfg, затем qh (initStore)
+  // и последним basekey: сбой до qh не оставляет «осиротевший» qh, а сбой basekey откатывает qh.
   sm::ProvisionResult provisionBase(const uint8_t priv[32], const sm::NetCode& n, uint8_t rr,
                                     uint8_t ln) override {
+    uint8_t probe[256];
+    size_t probe_len = 0;
+    if (kv_store->get("qh", probe, sizeof probe, &probe_len)) return sm::ProvisionResult::NotEmpty;
+    uint8_t nb[kNetLen];
+    if (!sm::encodeNetBin(n, nb) || !kv_store->put(kKeyNet, nb, sizeof nb)) return sm::ProvisionResult::Store;
+    const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln};
+    if (!kv_store->put(kKeyCfg, cb, sizeof cb)) return sm::ProvisionResult::Store;
     switch (sm::BaseCore::initStore(*kv_store)) {
       case sm::BaseCore::InitStore::NotEmpty: return sm::ProvisionResult::NotEmpty;
       case sm::BaseCore::InitStore::Failed: return sm::ProvisionResult::Store;
       case sm::BaseCore::InitStore::Ok: break;
     }
-    uint8_t nb[kNetLen];
-    if (!sm::encodeNetBin(n, nb) || !kv_store->put(kKeyNet, nb, sizeof nb)) return sm::ProvisionResult::Store;
-    const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln};
-    if (!kv_store->put(kKeyCfg, cb, sizeof cb) || !kv_store->put(kKeyBase, priv, 32)) return sm::ProvisionResult::Store;
+    if (!kv_store->put(kKeyBase, priv, 32)) {
+      kv_store->del("qh");
+      return sm::ProvisionResult::Store;
+    }
     restart_pending = true;
     return sm::ProvisionResult::Ok;
   }
@@ -145,6 +154,7 @@ void serveUsb() {
   crypto_wipe(line, sizeof line);   // строка provision несёт секрет сети
   if (k > 0) usb.reply(out);        // 0 — ответ не уместился: запрос остаётся без ответа
   if (restart_pending) {
+    Serial.setTxTimeoutMs(500);
     Serial.flush();
     delay(100);   // последний пакет USB уходит к хосту
     ESP.restart();
@@ -172,14 +182,21 @@ class UsjFifo final : public sm::HostFifo {
   // SurgardLink повторит строку через 2 с. Обрывка, за которым ничего не следует, не бывает.
   bool put(const uint8_t* p, size_t n) override {
     if (!free()) return false;
+    portENTER_CRITICAL(&tx_mux_);
     uint32_t w = usb_serial_jtag_ll_write_txfifo(p, (uint32_t)n);
     usb_serial_jtag_ll_txfifo_flush();
+    portEXIT_CRITICAL(&tx_mux_);
     return w == n;
   }
 
-  int rx() override { return Serial.read(); }   // −1, если пусто
+  // Маска 0x7F защищает от бита чётности 7E1 (NAK 0x15 с чётным битом приходит как 0x95).
+  int rx() override {
+    int c = Serial.read();
+    return c >= 0 ? (c & 0x7F) : -1;
+  }
 
  private:
+  portMUX_TYPE tx_mux_ = portMUX_INITIALIZER_UNLOCKED;
   static_assert(sm::SG_LINE_LEN <= 64, "строка Sur-Gard — один пакет USB");
   static_assert(sm::SG_LINE_LEN <= sm::HostGate::kMaxLine, "строка Sur-Gard помещается в HostGate");
 };
@@ -189,6 +206,7 @@ sm::HostGate host(usj_fifo);
 MeshTransport* radio = nullptr;
 sm::BaseCore* core = nullptr;
 bool provisioned_mode = false;
+bool fatal_fault = false;
 uint32_t started_ms = 0;
 
 #if SM_SELFTEST
@@ -198,15 +216,15 @@ uint16_t selftest_zone = 0;
 // Через 10 с после запуска и далее раз в 10 с: E130, раздел 1, зона 1, 2 … 999, 1 …
 void selftest(uint32_t now) {
   if ((uint32_t)(now - selftest_last_ms) < kSelftestMs) return;
-  selftest_last_ms += kSelftestMs;
-  selftest_zone = selftest_zone >= kSelftestMaxZone ? 1 : (uint16_t)(selftest_zone + 1);
+  selftest_last_ms = now;
+  uint16_t next_zone = selftest_zone >= kSelftestMaxZone ? 1 : (uint16_t)(selftest_zone + 1);
   sm::Event e;
-  e.evno = selftest_zone;
+  e.evno = next_zone;
   e.qual = sm::QUAL_EVENT;
   e.code = 130;
   e.part = 1;
-  e.zone = selftest_zone;
-  core->injectForSelftest(kSelftestObject, e);
+  e.zone = next_zone;
+  if (core->injectForSelftest(kSelftestObject, e)) selftest_zone = next_zone;
 }
 #endif
 
@@ -217,30 +235,39 @@ void onRadioFrame(const uint8_t* f, size_t n, void*) {
 }  // namespace
 
 void setup() {
+  esp_log_level_set("*", ESP_LOG_NONE);   // порт несёт только протокол с первого байта
   rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
   board.begin();
   // board.begin() включает Vext (на этой плате — низким уровнем, см. docs/stand.md);
   // экран базовому не нужен.
+  pinMode(PIN_VEXT_EN, OUTPUT);
   digitalWrite(PIN_VEXT_EN, HIGH);
   uint8_t kek[32];
   bool sec_ok = hwSecurityInit(&sec_status, kek);
-  bool fs_ok = sec_ok && raw_kv.begin();
+  // На базовом allow_erase=false: сбой NVS/HMAC никогда не стирает очередь и не возвращает
+  // прибор в режим USB-настройки — молчим для ЦО и пробуем перезапуск через 30 с.
+  bool fs_ok = sec_ok && raw_kv.begin(false);
   if (fs_ok && sec_status.kv_enc) {
     sealed_kv.emplace(raw_kv, rng, kek);
     kv_store = &*sealed_kv;
   }
   crypto_wipe(kek, sizeof kek);
+  started_ms = millis();
+  if (!fs_ok) {
+    fatal_fault = true;
+    return;
+  }
 
   sm::BaseCfg cfg;
   sm::NetCode net;
   sm::KeyPair kp;
-  provisioned_mode = fs_ok && loadSettings(&cfg, &net, &kp);
+  provisioned_mode = loadSettings(&cfg, &net, &kp);
 
   // ПОРЯДОК: радио — до Serial.begin(). При сбое запуска MeshCore печатает в Serial
   // «ERROR: radio init failed», а до Serial.begin() HWCDC::write ничего не отправляет.
   // См. mesh_transport.h.
   static MeshTransport transport;
-  if (provisioned_mode && transport.begin(net)) radio = &transport;
+  if (provisioned_mode && transport.begin(net, &rng)) radio = &transport;
   started_ms = millis();
   if (provisioned_mode && radio == nullptr) {
     // Базовый, который не слышит приборы, не должен выглядеть живым для ЦО: ни строки
@@ -263,19 +290,26 @@ void setup() {
 }
 
 void loop() {
+  if (fatal_fault) {
+    if ((uint32_t)(millis() - started_ms) >= kRadioRetryMs) ESP.restart();
+    delay(10);
+    return;
+  }
   if (!provisioned_mode) {
     serveUsb();
     return;
   }
   if (radio == nullptr) {
     if ((uint32_t)(millis() - started_ms) >= kRadioRetryMs) ESP.restart();
+    delay(10);
     return;
   }
   radio->loop();
   uint32_t now = millis();
+  host.pump(now);   // свежий now_ до core->tick() (исключает устаревшее taken_at_)
   core->tick(now);
 #if SM_SELFTEST
   selftest(now);
 #endif
-  host.pump(now);
+  host.pump(millis());
 }

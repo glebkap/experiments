@@ -122,7 +122,7 @@ bool EventQueue::load() {
   Event tmp[kMaxQueue];
   for (size_t i = 0; i < n; i++) {
     tmp[i] = getEvent(b + kHdr + 10 * i);
-    if (tmp[i].evno > last) return false;
+    if (tmp[i].evno == 0 || tmp[i].evno > last) return false;
     if (i > 0 && tmp[i].evno <= tmp[i - 1].evno) return false;
   }
   size_t skip = n > cap_ ? n - cap_ : 0;  // оставляем самые новые
@@ -133,18 +133,20 @@ bool EventQueue::load() {
   return true;
 }
 
+bool EventQueue::latestMatches(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) const {
+  for (size_t i = count_; i > 0; i--) {
+    const Event& p = q_[i - 1];
+    if (p.code == code && p.part == part && p.zone == zone) return p.qual == qual;
+  }
+  return false;
+}
+
 uint32_t EventQueue::push(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
   if (last_ >= kLastEvno) return 0;
   // Повтор последнего недоставленного состояния зоны не ставится (решение владельца от
   // 2026-12-16): состояние зоны для ЦО не меняется. Ищется последнее событие очереди с теми же
   // кодом, разделом и зоной; тот же квалификатор — 0 без записи. Тест E602 — частный случай.
-  for (size_t i = count_; i > 0; i--) {
-    const Event& p = q_[i - 1];
-    if (p.code == code && p.part == part && p.zone == zone) {
-      if (p.qual == qual) return 0;
-      break;
-    }
-  }
+  if (latestMatches(qual, code, part, zone)) return 0;
 
   Event e;
   e.evno = last_ + 1; e.qual = qual; e.code = code; e.part = part; e.zone = zone;

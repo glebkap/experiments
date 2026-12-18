@@ -75,15 +75,20 @@ bool BoardInputs::hasAnalogActive(const sm::InputCfg in[sm::INPUT_COUNT]) {
 
 bool BoardInputs::prepareLightSleepWakeup(const sm::InputCfg in[sm::INPUT_COUNT]) {
   if (digitalRead(kButton) == LOW) return false;
-  gpio_wakeup_enable((gpio_num_t)kButton, GPIO_INTR_LOW_LEVEL);
+  if (gpio_wakeup_enable((gpio_num_t)kButton, GPIO_INTR_LOW_LEVEL) != ESP_OK) {
+    clearLightSleepWakeup(in);
+    return false;
+  }
   for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
     if (in[i].purpose == sm::Purpose::Off) continue;
     if (in[i].contact == sm::Contact::EOL || in[i].contact == sm::Contact::EOL2) continue;
     uint8_t pin = kPins[i];
     if (i < kAnalog) {
-      // После analogReadMilliVolts цифровой входной буфер отключён — возвращаем INPUT_PULLUP.
+      // analogReadMilliVolts переводит вывод под RTCIO с fun_ie=0: сначала снимаем RTC-мультиплексор,
+      // иначе pinMode() не вернёт цифровой входной буфер и пробуждение по фронту не сработает.
+      rtc_gpio_deinit((gpio_num_t)pin);
       pinMode(pin, INPUT_PULLUP);
-      delayMicroseconds(20);
+      delayMicroseconds(150);
     }
     bool high = digitalRead(pin) == HIGH;
     bool was_high = mv_[i] >= 1650;
@@ -91,10 +96,17 @@ bool BoardInputs::prepareLightSleepWakeup(const sm::InputCfg in[sm::INPUT_COUNT]
       clearLightSleepWakeup(in);
       return false;
     }
-    gpio_wakeup_enable((gpio_num_t)pin, high ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+    if (gpio_wakeup_enable((gpio_num_t)pin, high ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL) !=
+        ESP_OK) {
+      clearLightSleepWakeup(in);
+      return false;
+    }
   }
-  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-  esp_sleep_enable_gpio_wakeup();
+  if (esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON) != ESP_OK ||
+      esp_sleep_enable_gpio_wakeup() != ESP_OK) {
+    clearLightSleepWakeup(in);
+    return false;
+  }
   return true;
 }
 

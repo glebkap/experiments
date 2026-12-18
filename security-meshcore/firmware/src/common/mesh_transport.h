@@ -18,13 +18,13 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
  public:
   MeshTransport();
 
-  // Радио по параметрам сети (частота, полоса, SF, CR, мощность — без своих пределов).
-  // false — радиомодуль не запустился.
+  // Радио по параметрам сети (частота, полоса, SF, CR, мощность зажимается в [-9, MAX_LORA_TX_POWER]).
+  // rng — ГСЧ для соли NOSESS (EspRng). false — параметры негодны или радиомодуль не запустился.
   // ВЫЗЫВАТЬ ДО UsbLines::begin() и любого Serial.begin()/setTxBufferSize(): при сбое
   // MeshCore (CustomSX1262::std_init) печатает в Serial «ERROR: radio init failed: N».
   // В ядре 2.0.17 HWCDC::write возвращает 0, пока нет буфера передачи (его создают
   // begin()/setTxBufferSize()), и текст не попадает в порт протокола.
-  bool begin(const sm::NetCode& net);
+  bool begin(const sm::NetCode& net, sm::Rng* rng = nullptr);
   // false, если n > 165 или у MeshCore нет свободного пакета.
   bool send(const uint8_t* frame, size_t n) override;
   void loop();
@@ -46,10 +46,12 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
                        uint8_t* data, size_t len) override;
 
   mesh::GroupChannel ch_;
+  sm::Rng* rng_ = nullptr;
   void (*cb_)(const uint8_t*, size_t, void*) = nullptr;
   void* ctx_ = nullptr;
   int16_t rssi_ = 0;
   uint32_t fast_retry_ms_ = 0;
   uint32_t nosess_seq_ = 0;
+  bool ready_ = false;
   bool asleep_ = false;
 };

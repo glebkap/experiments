@@ -25,12 +25,14 @@ struct Ciphers {
 // Нарушение порядка — ошибка программиста: память не портится, но результат бессмыслен.
 // Эфемерный закрытый ключ даёт вызывающий (случайный, новый на каждое рукопожатие).
 // Входные и выходные буферы не должны перекрываться.
-// split и любая неудача readMsg1/readMsg2 стирают все секреты объекта (crypto_wipe);
-// после этого объект годен только для нового init*.
+// split и неудача readMsg1/writeMsg1/writeMsg2 стирают секреты объекта (crypto_wipe);
+// неудача readMsg2 состояние инициатора не портит (поддельный msg2 не рвёт знакомство).
 class NoiseIK {
  public:
   NoiseIK();
   ~NoiseIK();
+  NoiseIK(const NoiseIK&) = delete;
+  NoiseIK& operator=(const NoiseIK&) = delete;
 
   void initInitiator(const KeyPair& s, const uint8_t rs_pub[32], const uint8_t e_priv[32],
                      const uint8_t* prologue, size_t plen);

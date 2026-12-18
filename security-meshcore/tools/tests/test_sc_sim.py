@@ -5,6 +5,7 @@ import select
 import sys
 import threading
 import time
+import tty
 
 import pytest
 
@@ -41,6 +42,7 @@ def test_parse_bad_line():
 def run_sim(capsys, lines, extra, duration=1.0):
     """Запускает имитатор на ведомой стороне pty, шлёт lines, возвращает (ответы, записи JSON)."""
     master, slave = os.openpty()
+    tty.setraw(slave)
     port = os.ttyname(slave)
     result = {}
 
@@ -101,9 +103,11 @@ def test_overlong_line_is_one_bad(capsys):
 
 
 def test_negative_counts_rejected():
-    for opt in ("--drop-ack", "--nak"):
+    for opt in ("--drop-ack", "--nak", "--duration", "--silent-for"):
         with pytest.raises(SystemExit):
             sc_sim.main(["/dev/null", opt, "-1"])
+    with pytest.raises(SystemExit):
+        sc_sim.main(["/dev/null", "--duration", "nan"])
 
 
 def test_port_open_failure(capsys):

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 class UsbLines {
  public:
@@ -21,6 +22,9 @@ class UsbLines {
  private:
   size_t len_ = 0;
   bool over_ = false;
+  bool saw_cr_ = false;
+  bool bad_char_ = false;
+  uint32_t last_rx_ms_ = 0;
   char* done_ = nullptr;   // буфер отданной строки, ещё не стёртый
   size_t done_cap_ = 0;
 };

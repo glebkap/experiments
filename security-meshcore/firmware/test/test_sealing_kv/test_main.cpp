@@ -148,6 +148,37 @@ void test_bounds_and_del() {
   TEST_ASSERT_TRUE(kv.del("k"));
   uint8_t out[16];
   TEST_ASSERT_FALSE(kv.get("k", out, sizeof out, &len));
+  TEST_ASSERT_FALSE(kv.del(nullptr));
+  TEST_ASSERT_FALSE(kv.del(""));
+  TEST_ASSERT_FALSE(kv.del("123456789012345678901234567890123"));  // 33 > kMaxKeyName
+
+  // Точно kMaxPlain (512 Б) проходит туда-обратно.
+  uint8_t full[SealingKv::kMaxPlain], full_out[SealingKv::kMaxPlain];
+  for (size_t i = 0; i < sizeof full; i++) full[i] = (uint8_t)(i * 3 + 1);
+  TEST_ASSERT_TRUE(kv.put("maxp", full, sizeof full));
+  size_t flen = 0;
+  TEST_ASSERT_TRUE(kv.get("maxp", full_out, sizeof full_out, &flen));
+  TEST_ASSERT_EQUAL(sizeof full, flen);
+  TEST_ASSERT_EQUAL_MEMORY(full, full_out, sizeof full);
+}
+
+void test_oversized_raw_len_from_inner_rejected() {
+  struct LyingKv : KvStore {
+    bool get(const char*, uint8_t* buf, size_t cap, size_t* len) override {
+      if (cap >= 4) memcpy(buf, "SMK1", 4);
+      *len = SealingKv::kOverhead + SealingKv::kMaxPlain + 64;  // больше sizeof(raw)
+      return true;
+    }
+    bool put(const char*, const uint8_t*, size_t) override { return true; }
+    bool del(const char*) override { return true; }
+  } lying;
+  FakeRng rng(8);
+  uint8_t k[32];
+  makeKey(k, 0x99);
+  SealingKv kv(lying, rng, k);
+  uint8_t out[SealingKv::kMaxPlain + 128];
+  size_t len = 0;
+  TEST_ASSERT_FALSE(kv.get("x", out, sizeof out, &len));
 }
 
 int main() {
@@ -159,5 +190,6 @@ int main() {
   RUN_TEST(test_key_swap_rejected_by_ad);
   RUN_TEST(test_wrong_key_and_plaintext_rejected);
   RUN_TEST(test_bounds_and_del);
+  RUN_TEST(test_oversized_raw_len_from_inner_rejected);
   return UNITY_END();
 }

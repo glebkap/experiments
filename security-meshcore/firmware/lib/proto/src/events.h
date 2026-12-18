@@ -88,6 +88,9 @@ class EventQueue {
   // resyncAfter. Получатель, увидев другую эпоху, начинает счёт номеров прибора заново.
   uint32_t epoch() const { return epoch_; }
 
+  // Последнее событие очереди с теми же (code, part, zone) уже имеет квалификатор qual.
+  bool latestMatches(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) const;
+
   size_t size() const { return count_; }
 
  private:

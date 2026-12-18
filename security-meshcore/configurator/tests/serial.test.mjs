@@ -58,6 +58,12 @@ function makeFakePort(onWrite) {
       }
     },
     pushRx,
+    eofRx() {
+      if (rxController) {
+        rxController.close();
+        rxController = null;
+      }
+    },
   };
 }
 
@@ -107,4 +113,29 @@ test("DeviceSerial times out cleanly when device is silent", async () => {
   await dev.open(port);
   await assert.rejects(() => dev.request({ cmd: "info" }, 40), /Нет ответа/);
   await dev.close();
+});
+
+test("DeviceSerial handles clean stream EOF as disconnect and rejects stale reply type mismatch", async () => {
+  let disconnected = false;
+  const port = makeFakePort((line, pushRx) => {
+    const req = JSON.parse(line);
+    if (req.cmd === "set") {
+      // Имитируем запоздалый ответ от прошлого state перед настоящим ответом на set.
+      pushRx('{"ok":true,"inputs":["normal"],"batt_mv":4200}\n');
+      setTimeout(() => pushRx('{"ok":true,"dev_pub":"' + "aa".repeat(32) + '"}\n'), 10);
+    }
+  });
+  const dev = new DeviceSerial();
+  dev.setOnDisconnect(() => {
+    disconnected = true;
+  });
+  await dev.open(port);
+  const r = await dev.request({ cmd: "set" }, 500);
+  assert.equal(r.dev_pub, "aa".repeat(32));
+
+  // Чистый EOF потока обязан закрыть порт и вызвать onDisconnect.
+  port.eofRx();
+  await new Promise((res) => setTimeout(res, 20));
+  assert.equal(disconnected, true);
+  assert.equal(dev.isOpen, false);
 });

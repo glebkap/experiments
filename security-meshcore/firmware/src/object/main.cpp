@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include <cfgproto.h>
 #include <esp_attr.h>
+#include <esp_log.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <monocypher.h>
@@ -52,12 +53,17 @@ Ui ui;
 
 // Параметры энергосбережения (light sleep).
 constexpr uint32_t kUsbGraceMs = 5000;      // задержка после загрузки / последней активности USB
+constexpr uint32_t kBtnWakeGraceMs = 30000; // окно для подключения USB после пробуждения кнопкой
 constexpr uint32_t kMinLightSleepMs = 50;   // короче — не тратим время на вход/выход из сна
-constexpr uint32_t kEolSleepMs = 250;       // период опроса аналоговых шлейфов EOL/EOL2 во сне
+constexpr uint32_t kEolSleepMs = 250;       // верхний предел опроса EOL/EOL2 во сне
 constexpr uint32_t kMaxSleepMs = 60000;     // не дольше интервала проверки батареи
 
 uint32_t last_sof_idx = 0;
 uint32_t last_usb_ms = 0;
+uint32_t awake_until_ms = 0;
+bool awake_hold = false;
+uint32_t sleep_retry_ms = 0;
+bool sleep_retry_wait = false;
 uint32_t sleep_count = 0;
 uint32_t sleep_total_ms = 0;
 
@@ -171,15 +177,31 @@ bool loadDeviceKey(sm::KeyPair* kp) {
   return ok;
 }
 
-// Активен ли USB-хост: подключённый ПК шлёт SOF каждые 1 мс, меняя sof_frame_index.
-// На батарее или сетевом БП без USB-хоста счётчик стоит.
+// Активен ли USB-хост: используем встроенный 1-мс монитор SOF в HWCDC (не сбрасывая int_clr!)
+// и счётчик кадров SOF. На батарее или сетевом БП без USB-хоста оба стоят.
 bool usbActive(uint32_t now) {
   uint32_t sof = USB_SERIAL_JTAG.fram_num.sof_frame_index;
-  if (sof != last_sof_idx || Serial.available() > 0) {
+  if (HWCDC::isPlugged() || sof != last_sof_idx || Serial.available() > 0) {
     last_sof_idx = sof;
     last_usb_ms = now;
   }
+  if (awake_hold) {
+    if ((int32_t)(now - awake_until_ms) >= 0) awake_hold = false;
+    else return true;
+  }
   return (uint32_t)(now - last_usb_ms) < kUsbGraceMs;
+}
+
+uint32_t eolSleepCapMs() {
+  uint32_t cap = kEolSleepMs;
+  for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
+    if (cfg.in[i].purpose == sm::Purpose::Off) continue;
+    if (cfg.in[i].contact != sm::Contact::EOL && cfg.in[i].contact != sm::Contact::EOL2) continue;
+    uint32_t half = (uint32_t)cfg.in[i].debounce_ms / 2u;
+    if (half < kMinLightSleepMs) half = kMinLightSleepMs;
+    if (half < cap) cap = half;
+  }
+  return cap;
 }
 
 uint32_t computeSleepMs(uint32_t now) {
@@ -190,7 +212,10 @@ uint32_t computeSleepMs(uint32_t now) {
   uint32_t batt = io.nextBatteryMs(now);
   if (batt < dt) dt = batt;
   if (dt > kMaxSleepMs) dt = kMaxSleepMs;
-  if (BoardInputs::hasAnalogActive(cfg.in) && dt > kEolSleepMs) dt = kEolSleepMs;
+  if (BoardInputs::hasAnalogActive(cfg.in)) {
+    uint32_t eol_cap = eolSleepCapMs();
+    if (dt > eol_cap) dt = eol_cap;
+  }
   if (radio == nullptr) {
     uint32_t el = now - started_ms;
     uint32_t retry = el >= kRadioRetryMs ? 0 : kRadioRetryMs - el;
@@ -243,7 +268,7 @@ class Handlers final : public sm::CfgHandlers {
     size_t len = 0;
     bool have = kv_store->get(kKeyDev, priv, sizeof priv, &len) && len == sizeof priv;
     if (!have) {
-      rng.reseed();   // свежая затравка от шума АЦП; АЦП перенастраивается при чтении
+      // ГСЧ уже засеян от шума SAR-АЦП в setup() до инициализации АЦП (не сбрасываем АЦП).
       rng.fill(priv, sizeof priv);
       have = kv_store->put(kKeyDev, priv, sizeof priv);
     }
@@ -339,6 +364,7 @@ void serveUsb() {
   // ObjectCore больше не вызывается, и событие со старыми настройками (номер объекта, сеть) в
   // очередь уже не попадёт.
   if (restart_pending) {
+    Serial.setTxTimeoutMs(500);
     Serial.flush();
     delay(100);   // последний пакет USB уходит к хосту
     ESP.restart();
@@ -370,13 +396,14 @@ UiView view(uint32_t now) {
 }  // namespace
 
 void setup() {
+  esp_log_level_set("*", ESP_LOG_NONE);   // порт несёт только протокол с первого байта
   const bool radio_retry = esp_reset_reason() == ESP_RST_SW && radio_retry_mark == kRadioRetryMark;
   radio_retry_mark = 0;
   rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
   board.begin();
   uint8_t kek[32];
   bool sec_ok = hwSecurityInit(&sec_status, kek);
-  bool fs_ok = sec_ok && raw_kv.begin();
+  bool fs_ok = sec_ok && raw_kv.begin(!sec_status.kv_enc);
   if (fs_ok && sec_status.kv_enc) {
     sealed_kv.emplace(raw_kv, rng, kek);
     kv_store = &*sealed_kv;
@@ -392,6 +419,7 @@ void setup() {
   io.begin(contact);
   uint32_t now = millis();
   io.battery(now);
+  io.sample(now);   // первый замер до usb.begin(), чтобы state сразу видел реальные мВ
   ui.begin(configured ? cfg.screen_s : kDefaultScreenS, now);
 
   // ПОРЯДОК: радио — до usb.begin(). При сбое запуска MeshCore печатает в Serial
@@ -399,7 +427,7 @@ void setup() {
   // (нет буфера передачи) — в порт идёт только протокол. См. mesh_transport.h.
   static MeshTransport transport;
   sm::Radio* r = &no_radio;
-  if (configured && transport.begin(net)) {
+  if (configured && transport.begin(net, &rng)) {
     radio = &transport;
     r = &transport;
   }
@@ -430,34 +458,54 @@ void loop() {
   if (core != nullptr) core->tick(millis());
   now = millis();
   ui.loop(now, view(now));
-  if (core != nullptr && radio == nullptr && (uint32_t)(now - started_ms) >= kRadioRetryMs) {
+  bool usb_on = usbActive(now);
+  if (core != nullptr && radio == nullptr && !usb_on && (uint32_t)(now - started_ms) >= kRadioRetryMs) {
     radio_retry_mark = kRadioRetryMark;
     ESP.restart();
   }
   if (core == nullptr) return;
 
-  // Усыпляем радио (SX1262 + FEM), когда ядро не ждёт ответа из эфира; при передаче
-  // нового события MeshTransport::send() разбудит его автоматически.
-  if (radio != nullptr && !radio->isAsleep() && core->nextWakeMs(now) > 0) {
+  // Усыпляем радио (SX1262 + FEM), когда ядро не ждёт ответа из эфира хотя бы kMinLightSleepMs;
+  // при передаче нового события MeshTransport::send() разбудит его автоматически.
+  if (radio != nullptr && !radio->isAsleep() && core->nextWakeMs(now) >= kMinLightSleepMs) {
     radio->setSleep(true);
   }
 
   // Лёгкий сон МК: только без подключённого USB-хоста, при погашенном экране и спящем радио.
-  bool usb_on = usbActive(now);
+  if (sleep_retry_wait && (uint32_t)(now - sleep_retry_ms) < BoardInputs::kSampleMs) return;
+  sleep_retry_wait = false;
   uint32_t sleep_ms = usb_on ? 0 : computeSleepMs(now);
   if (sleep_ms >= kMinLightSleepMs && (radio == nullptr || radio->isAsleep())) {
-    if (io.prepareLightSleepWakeup(cfg.in)) {
-      esp_sleep_enable_timer_wakeup((uint64_t)sleep_ms * 1000ULL);
-      uint32_t t0 = millis();
-      esp_light_sleep_start();
+    if (!io.prepareLightSleepWakeup(cfg.in)) {
+      // Уровень на входе изменился при подготовке сна — читаем входы и не крутимся вхолостую.
+      io.sampleNow(now);
+      for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) core->onSample(i, io.mv(i), now);
+      sleep_retry_wait = true;
+      sleep_retry_ms = now;
+      return;
+    }
+    if (esp_sleep_enable_timer_wakeup((uint64_t)sleep_ms * 1000ULL) != ESP_OK) {
       io.clearLightSleepWakeup(cfg.in);
-      uint32_t t1 = millis();
+      return;
+    }
+    uint32_t t0 = millis();
+    esp_err_t serr = esp_light_sleep_start();
+    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    io.clearLightSleepWakeup(cfg.in);
+    uint32_t t1 = millis();
+    if (serr == ESP_OK) {
       sleep_count++;
       sleep_total_ms += (uint32_t)(t1 - t0);
-      // После сна сразу считываем входы и кнопку, чтобы не терять фронт пробуждения.
-      io.sampleNow(t1);
-      for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) core->onSample(i, io.mv(i), t1);
-      if (io.buttonShort(t1) && ui.press(t1)) core->onButton(t1);
     }
+    // Если разбудила кнопка (GPIO0), даём окно бодрствования для подключения USB даже при выключенном экране.
+    if (cause == ESP_SLEEP_WAKEUP_GPIO && digitalRead(PIN_USER_BTN) == LOW) {
+      awake_hold = true;
+      awake_until_ms = t1 + kBtnWakeGraceMs;
+    }
+    // Сначала кнопка и просроченная батарея (до потенциально долгой записи NVS/радио из onSample).
+    if (io.buttonShort(t1) && ui.press(t1)) core->onButton(t1);
+    if (io.battery(t1)) core->onBattery(io.battMv(), t1);
+    io.sampleNow(t1);
+    for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) core->onSample(i, io.mv(i), t1);
   }
 }

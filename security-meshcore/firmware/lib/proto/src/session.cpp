@@ -7,9 +7,14 @@ namespace sm {
 
 namespace {
 constexpr size_t kMsg1Len = 96;
-constexpr size_t kMsg2Len = 48;
+constexpr size_t kMsg2Len = 52;              // 48 + 4 байта зашифрованного sid
 constexpr uint32_t kCtrStop = 0xFFFFFFFFu;   // не отправляется никогда
 constexpr int kSidTries = 8;                 // попыток выбрать незанятый sid
+
+void buildHsPrologue(const uint8_t hs_id[4], uint8_t out[kPrologueLen + 4]) {
+  memcpy(out, kPrologue, kPrologueLen);
+  memcpy(out + kPrologueLen, hs_id, 4);
+}
 }  // namespace
 
 // ---------------- ObjectSession ----------------
@@ -30,12 +35,14 @@ ObjectSession::~ObjectSession() {
 size_t ObjectSession::startHandshake(uint8_t* out) {
   uint8_t e_priv[32];
   uint8_t empty = 0;
+  uint8_t prologue[kPrologueLen + 4];
   rng_.fill(e_priv, 32);
-  hs_.initInitiator(dev_, base_pub_, e_priv, kPrologue, kPrologueLen);
+  rng_.fill(hs_id_, 4);
+  buildHsPrologue(hs_id_, prologue);
+  hs_.initInitiator(dev_, base_pub_, e_priv, prologue, sizeof(prologue));
   crypto_wipe(e_priv, sizeof(e_priv));
   hs_active_ = false;
   if (hs_.writeMsg1(&empty, 0, out + kHdrLen + 4) != kMsg1Len) return 0;   // объект стёрт
-  rng_.fill(hs_id_, 4);
   out[0] = kHs1;
   out[1] = (uint8_t)kHs1Body;
   memcpy(out + kHdrLen, hs_id_, 4);
@@ -49,13 +56,13 @@ ObjectSession::Rx ObjectSession::onFrame(const uint8_t* f, size_t n, uint32_t* a
 
   if (fr.type == kHs2) {
     if (!hs_active_ || memcmp(fr.body, hs_id_, 4) != 0) return Rx::Ignored;
-    hs_active_ = false;   // и при успехе, и при неудаче знакомство закончено
-    uint8_t empty = 0;
+    uint8_t new_sid[4];
     size_t plen = 0;
-    if (!hs_.readMsg2(fr.body + 8, kMsg2Len, &empty, &plen)) return Rx::Ignored;
+    if (!hs_.readMsg2(fr.body + 4, kMsg2Len, new_sid, &plen) || plen != 4) return Rx::Ignored;
+    hs_active_ = false;
     crypto_wipe(&keys_, sizeof(keys_));
     hs_.split(&keys_);
-    memcpy(sid_, fr.body + 4, 4);
+    memcpy(sid_, new_sid, 4);
     ctr_ = 1;
     last_actr_ = 0;
     ready_ = true;
@@ -141,9 +148,11 @@ BaseSessions::Rx BaseSessions::onFrame(const uint8_t* f, size_t n, uint8_t* out,
 
 BaseSessions::Rx BaseSessions::onHs1(const Frame& fr, uint8_t* out, size_t* out_len) {
   uint8_t e_priv[32];
+  uint8_t prologue[kPrologueLen + 4];
   rng_.fill(e_priv, 32);
+  buildHsPrologue(fr.body, prologue);
   NoiseIK hs;   // деструктор стирает секреты
-  hs.initResponder(base_, e_priv, kPrologue, kPrologueLen);
+  hs.initResponder(base_, e_priv, prologue, sizeof(prologue));
   crypto_wipe(e_priv, sizeof(e_priv));
 
   uint8_t dev_pub[32];
@@ -158,7 +167,7 @@ BaseSessions::Rx BaseSessions::onHs1(const Frame& fr, uint8_t* out, size_t* out_
     rng_.fill(sid, 4);
   } while (find(sid) >= 0);
 
-  hs.writeMsg2(&empty, 0, out + kHdrLen + 8);
+  if (hs.writeMsg2(sid, 4, out + kHdrLen + 4) != kMsg2Len) return Rx::Ignored;
   size_t i = pickSlot();
   Slot& s = slots_[i];
   hs.split(&s.keys);
@@ -173,7 +182,6 @@ BaseSessions::Rx BaseSessions::onHs1(const Frame& fr, uint8_t* out, size_t* out_
   out[0] = kHs2;
   out[1] = (uint8_t)kHs2Body;
   memcpy(out + kHdrLen, fr.body, 4);   // hs_id
-  memcpy(out + kHdrLen + 4, sid, 4);
   *out_len = kHdrLen + kHs2Body;
   return Rx::Reply;
 }
@@ -223,11 +231,13 @@ size_t BaseSessions::sealAck(uint32_t sid, uint32_t evno, uint8_t* out) {
   return len;
 }
 
+#ifdef UNIT_TEST
 void BaseSessions::debugSetActr(uint32_t sid, uint32_t v) {
   uint8_t sid_b[4];
   putU32(sid_b, sid);
   int idx = find(sid_b);
   if (idx >= 0) slots_[idx].actr = v;
 }
+#endif
 
 }  // namespace sm

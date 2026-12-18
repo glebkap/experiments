@@ -41,6 +41,9 @@ class Inputs {
   // Очередной отсчёт напряжения входа idx; idx >= INPUT_COUNT игнорируется.
   void sample(uint8_t idx, uint16_t mv, uint32_t now_ms);
 
+  // Обслуживание таймеров min_interval_s (истечение prev_ms и выдача отложенной тревоги).
+  void tick(uint32_t now_ms);
+
   // Состояние после антидребезга (Normal до первого устойчивого значения и для Off).
   Loop state(uint8_t idx) const;
 

@@ -11,6 +11,7 @@
 """
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -98,7 +99,7 @@ def run(ser, args):
         _report(msg, t, name, args.json)
 
     while end is None or time.monotonic() < end:
-        chunk = ser.read(256)
+        chunk = ser.read(ser.in_waiting or 1)
         for b in chunk:
             if skipping:
                 skipping = b != TERM
@@ -120,21 +121,28 @@ def _non_negative(text):
     return n
 
 
+def _non_negative_float(text):
+    x = float(text)
+    if not math.isfinite(x) or x < 0:
+        raise argparse.ArgumentTypeError("ожидается конечное число >= 0")
+    return x
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="sc_sim.py", description="Имитатор ЦО (приёмник Sur-Gard).")
     p.add_argument("port")
     p.add_argument("--rtscts", action="store_true", help="аппаратное управление потоком")
     p.add_argument("--drop-ack", type=_non_negative, default=0, metavar="N", help="не отвечать на каждое N-е событие")
     p.add_argument("--nak", type=_non_negative, default=0, metavar="N", help="отвечать 0x15 на каждое N-е событие")
-    p.add_argument("--silent-for", type=float, default=0.0, metavar="SEC", help="молчать первые SEC секунд")
-    p.add_argument("--duration", type=float, default=None, metavar="SEC", help="завершиться через SEC секунд")
+    p.add_argument("--silent-for", type=_non_negative_float, default=0.0, metavar="SEC", help="молчать первые SEC секунд")
+    p.add_argument("--duration", type=_non_negative_float, default=None, metavar="SEC", help="завершиться через SEC секунд")
     p.add_argument("--json", action="store_true", help="по объекту JSON на строку")
     args = p.parse_args(argv)
 
     try:
         ser = serial.Serial(
             args.port, BAUD, bytesize=serial.SEVENBITS, parity=serial.PARITY_EVEN,
-            stopbits=serial.STOPBITS_ONE, timeout=0.05, rtscts=args.rtscts)
+            stopbits=serial.STOPBITS_ONE, timeout=0.05, write_timeout=1.0, rtscts=args.rtscts)
     except (serial.SerialException, OSError, ValueError) as e:
         print("не удалось открыть порт %s: %s" % (args.port, e), file=sys.stderr)
         return 2
@@ -142,6 +150,9 @@ def main(argv=None):
         run(ser, args)
     except KeyboardInterrupt:
         pass
+    except (serial.SerialException, OSError) as e:
+        print("ошибка порта %s: %s" % (args.port, e), file=sys.stderr)
+        return 2
     finally:
         ser.close()
     return 0

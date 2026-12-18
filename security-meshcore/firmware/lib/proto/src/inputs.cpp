@@ -85,6 +85,22 @@ void Inputs::out(uint8_t qual, uint16_t code, uint8_t idx) {
   sink_.emit(qual, code, cfg_[idx].part, cfg_[idx].zone);
 }
 
+void Inputs::tick(uint32_t now_ms) {
+  for (uint8_t i = 0; i < INPUT_COUNT; i++) {
+    const InputCfg& c = cfg_[i];
+    if (c.purpose == Purpose::Off) continue;
+    St& s = st_[i];
+    if (s.have_prev && now_ms - s.prev_ms >= static_cast<uint32_t>(c.min_interval_s) * 1000u) {
+      s.have_prev = false;
+      if (s.deferred) {
+        s.deferred = false;
+        if (s.deb == Loop::Alarm && !s.r_alarm && (c.purpose != Purpose::Burglary || armed(c.part)))
+          raiseAlarm(i, now_ms);
+      }
+    }
+  }
+}
+
 void Inputs::sample(uint8_t idx, uint16_t mv, uint32_t now_ms) {
   if (idx >= INPUT_COUNT) return;
   const InputCfg& c = cfg_[idx];
@@ -125,6 +141,7 @@ void Inputs::commit(uint8_t idx, Loop v, uint32_t now) {
   const bool key = c.purpose == Purpose::ArmKey;
   s.deb = v;
   s.have_stable = true;
+  if (v != Loop::Alarm) s.deferred = false;
 
   switch (v) {
     case Loop::Normal:
@@ -158,7 +175,12 @@ void Inputs::commit(uint8_t idx, Loop v, uint32_t now) {
     part_armed_[c.part] = now_armed;
     // Первое значение после старта — тоже событие: ЦО узнаёт состояние после перезапуска.
     if (!known || was != now_armed) out(now_armed ? QUAL_RESTORE : QUAL_EVENT, 409, idx);
-    if (now_armed && !was) arm(c.part, now);
+    if (now_armed && !was) {
+      arm(c.part, now);
+    } else if (!now_armed && was) {
+      for (uint8_t i = 0; i < INPUT_COUNT; i++)
+        if (cfg_[i].purpose == Purpose::Burglary && cfg_[i].part == c.part) st_[i].deferred = false;
+    }
     return;
   }
 

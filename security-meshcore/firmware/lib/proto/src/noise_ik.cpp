@@ -170,7 +170,10 @@ size_t NoiseIK::writeMsg1(const uint8_t* payload, size_t n, uint8_t* out) {
     return 0;
   }
   encryptAndHash(s_.pub, 32, out + 32);             // s
-  mixKeyDh(s_.priv, rs_);                           // ss
+  if (!mixKeyDh(s_.priv, rs_)) {                    // ss
+    wipe();
+    return 0;
+  }
   encryptAndHash(payload, n, out + 32 + 48);
   return 96 + n;
 }
@@ -201,29 +204,63 @@ bool NoiseIK::readMsg1(const uint8_t* in, size_t n, uint8_t initiator_pub[32], u
 size_t NoiseIK::writeMsg2(const uint8_t* payload, size_t n, uint8_t* out) {
   memcpy(out, e_.pub, 32);                          // e
   mixHash(e_.pub, 32);
-  mixKeyDh(e_.priv, re_);                           // ee
-  mixKeyDh(e_.priv, rs_);                           // se
+  if (!mixKeyDh(e_.priv, re_) || !mixKeyDh(e_.priv, rs_)) {   // ee, se
+    wipe();
+    return 0;
+  }
   encryptAndHash(payload, n, out + 32);
   return 48 + n;
 }
 
 bool NoiseIK::readMsg2(const uint8_t* in, size_t n, uint8_t* payload, size_t* plen) {
-  if (n < 48) {
-    wipe();
-    return false;
-  }
+  if (n < 48) return false;
   const size_t pn = n - 48;
-  memcpy(re_, in, 32);                              // e
-  mixHash(re_, 32);
-  bool ok = mixKeyDh(e_.priv, re_)                  // ee
-            && mixKeyDh(s_.priv, re_)               // se
-            && decryptAndHash(in + 32, pn + kTagLen, payload);
-  if (!ok) {
-    wipe();
-    return false;
+
+  // Проверяем msg2 на локальных копиях: поддельный HS2 с перехваченным hs_id
+  // не должен уничтожать состояние незавершённого знакомства инициатора.
+  uint8_t ck[kHashLen], h[kHashLen], k[32], re[32], dh[32], temp_k[kHashLen];
+  memcpy(ck, ck_, kHashLen);
+  memcpy(h, h_, kHashLen);
+  memcpy(k, k_, 32);
+  memcpy(re, in, 32);
+  uint64_t nonce = n_;
+
+  auto mixH = [&](const uint8_t* data, size_t len) {
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_init(&ctx, kHashLen);
+    crypto_blake2b_update(&ctx, h, kHashLen);
+    crypto_blake2b_update(&ctx, data, len);
+    crypto_blake2b_final(&ctx, h);
+  };
+  auto mixDh = [&](const uint8_t priv[32], const uint8_t pub[32]) -> bool {
+    crypto_x25519(dh, priv, pub);
+    bool nz = !isZero32(dh);
+    hkdf2(ck, dh, sizeof(dh), ck, temp_k);
+    memcpy(k, temp_k, 32);
+    nonce = 0;
+    return nz;
+  };
+
+  mixH(re, 32);                                     // e
+  bool ok = mixDh(e_.priv, re)                      // ee
+            && mixDh(s_.priv, re)                   // se
+            && aeadOpen(k, nonce++, h, kHashLen, in + 32, pn + kTagLen, payload);
+  if (ok) {
+    mixH(in + 32, pn + kTagLen);
+    memcpy(ck_, ck, kHashLen);
+    memcpy(h_, h, kHashLen);
+    memcpy(k_, k, 32);
+    memcpy(re_, re, 32);
+    n_ = nonce;
+    *plen = pn;
   }
-  *plen = pn;
-  return true;
+  crypto_wipe(ck, sizeof(ck));
+  crypto_wipe(h, sizeof(h));
+  crypto_wipe(k, sizeof(k));
+  crypto_wipe(re, sizeof(re));
+  crypto_wipe(dh, sizeof(dh));
+  crypto_wipe(temp_k, sizeof(temp_k));
+  return ok;
 }
 
 void NoiseIK::split(Ciphers* out) {

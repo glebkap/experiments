@@ -76,11 +76,13 @@ void ObjectCore::onBattery(uint16_t mv, uint32_t now_ms) {
   batt_mv_ = mv;
   if (cfg_.batt_low_mv != 0) {
     if (!batt_low_ && mv < cfg_.batt_low_mv) {
-      batt_low_ = true;
-      emit(QUAL_EVENT, kCodeBattLow, 0, 0);
+      if (emitChecked(QUAL_EVENT, kCodeBattLow, 0, 0) ||
+          q_.latestMatches(QUAL_EVENT, kCodeBattLow, 0, 0))
+        batt_low_ = true;
     } else if (batt_low_ && (uint32_t)mv > (uint32_t)cfg_.batt_low_mv + kBattHystMv) {
-      batt_low_ = false;
-      emit(QUAL_RESTORE, kCodeBattLow, 0, 0);
+      if (emitChecked(QUAL_RESTORE, kCodeBattLow, 0, 0) ||
+          q_.latestMatches(QUAL_RESTORE, kCodeBattLow, 0, 0))
+        batt_low_ = false;
     }
   }
   service(now_ms);
@@ -203,15 +205,19 @@ uint32_t ObjectCore::nextWakeMs(uint32_t now_ms) const {
 
 // Событие в очередь; негодное или не записанное теряется.
 void ObjectCore::emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
+  (void)emitChecked(qual, code, part, zone);
+}
+
+bool ObjectCore::emitChecked(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
   Event e;
   e.evno = 1; e.qual = qual; e.code = code; e.part = part; e.zone = zone;
-  if (!encodable(e)) return;
-  if (q_.push(qual, code, part, zone) == 0) return;
+  if (!encodable(e)) return false;
+  if (q_.push(qual, code, part, zone) == 0) return false;
   if (!pending_) {
     arm(now_, 0);
-    return;
+    return true;
   }
-  if (unanswered_ <= cfg_.fast_retries) return;   // быстрый режим: событие уйдёт с ближайшей попыткой
+  if (unanswered_ <= cfg_.fast_retries) return true;   // быстрый режим: событие уйдёт с ближайшей попыткой
   // Редкий режим: «сейчас, но не раньше fast_ms_ после прошлой передачи».
   uint32_t wait = 0;
   if (have_tx_) {
@@ -221,9 +227,12 @@ void ObjectCore::emit(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) 
   uint32_t el = now_ - arm_ms_;
   uint32_t left = el >= wait_ms_ ? 0 : wait_ms_ - el;
   if (wait < left) arm(now_, wait);
+  return true;
 }
 
 void ObjectCore::service(uint32_t now) {
+  if (have_nosess_ && (uint32_t)(now - last_nosess_ms_) >= kNoSessGapMs) have_nosess_ = false;
+  in_.tick(now);
   uint32_t period = (uint32_t)cfg_.test_period_min * 60000u;
   if (begun_ && period != 0) {
     uint32_t el = now - test_from_;

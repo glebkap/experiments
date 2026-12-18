@@ -16,9 +16,10 @@ HOST=videoRed
 # 1. Сборка обеих прошивок на videoRed
 "$PROJECT_DIR/tools/remote.sh" pio run -e object -e base
 
-# 2. Копирование bootloader.bin, partitions.bin, boot_app0.bin и firmware.bin
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/object" "$OUT_DIR/base"
+# 2. Копирование bootloader.bin, partitions.bin, boot_app0.bin и firmware.bin во временный каталог
+STAGE_DIR="$(mktemp -d "${SCRIPT_DIR}/.firmware-stage.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+mkdir -p "$STAGE_DIR/object" "$STAGE_DIR/base"
 
 "${SSH[@]}" "$HOST" '
 set -e
@@ -35,11 +36,11 @@ for ROLE in object base; do
   cp "$BUILD/$ROLE/firmware.bin" "$TMP/$ROLE/firmware.bin"
 done
 tar -C "$TMP" -cf - object base
-' | tar -C "$OUT_DIR" -xf -
+' | tar -C "$STAGE_DIR" --no-same-owner -xf -
 
-# 3. Генерация manifest.json с точными адресами flash ESP32-S3 (как в esptool/PlatformIO)
-python3 - "$PROJECT_DIR" "$OUT_DIR" <<'PY'
-import json, os, re, sys
+# 3. Генерация manifest.json с точными адресами flash ESP32-S3 и SHA-256
+python3 - "$PROJECT_DIR" "$STAGE_DIR" <<'PY'
+import hashlib, json, os, re, sys
 
 project_dir, out_dir = sys.argv[1], sys.argv[2]
 
@@ -61,12 +62,20 @@ for role, src in (("object", "firmware/src/object/main.cpp"), ("base", "firmware
     for addr, name in segments:
         rel = f"{role}/{name}"
         full = os.path.join(out_dir, rel)
-        files.append({"address": addr, "path": rel, "size": os.path.getsize(full)})
+        with open(full, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        files.append({"address": addr, "path": rel, "size": os.path.getsize(full), "sha256": digest})
     manifest[role] = {"version": read_ver(src), "files": files}
 
 with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2, ensure_ascii=False)
     f.write("\n")
-
-print("manifest.json записан:", os.path.join(out_dir, "manifest.json"))
 PY
+
+rm -rf "${OUT_DIR}.old"
+if [ -d "$OUT_DIR" ]; then
+  mv "$OUT_DIR" "${OUT_DIR}.old"
+fi
+mv "$STAGE_DIR" "$OUT_DIR"
+rm -rf "${OUT_DIR}.old"
+echo "manifest.json записан: $OUT_DIR/manifest.json"

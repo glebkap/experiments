@@ -195,6 +195,9 @@ export function createNetwork({
 } = {}) {
   const priv = new Uint8Array(32);
   if (randomBytes) {
+    if (randomBytes.length !== 32) {
+      throw new Error("randomBytes должен содержать ровно 32 байта");
+    }
     priv.set(randomBytes);
   } else {
     globalThis.crypto.getRandomValues(priv);
@@ -217,6 +220,11 @@ export function radioWarnings({ freqKhz, txDbm }) {
       `Мощность ${txDbm} дБм выше 14 дБм (25 мВт). На Heltec V4.3 внешний усилитель дополнительно повышает мощность на антенне.`
     );
   }
+  if (txDbm < -9) {
+    warnings.push(
+      `Мощность ${txDbm} дБм ниже минимальной для SX1262 (−9 дБм); прошивка ограничит её значением −9 дБм.`
+    );
+  }
   if (txDbm > 22) {
     warnings.push(
       `Микросхема SX1262 ограничивает выход на входе усилителя уровнем 22 дБм (задано ${txDbm} дБм).`
@@ -236,7 +244,9 @@ export function toHex(bytes) {
 }
 
 export function fromHex(hex) {
-  if (hex.length % 2 !== 0) throw new Error("нечётная длина hex");
+  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+    throw new Error("неверная hex-строка");
+  }
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);

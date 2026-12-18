@@ -682,6 +682,37 @@ void test_info_reports_security_flags() {
   TEST_ASSERT_TRUE(d["kv_enc"].as<bool>());
 }
 
+void test_trailing_garbage_embedded_nul_explicit_null_and_null_out() {
+  StubHandlers h;
+  // Хвостовой мусор после корневого объекта отвергается без выполнения команды.
+  assertErr(h, "{\"cmd\":\"erase\"}GARBAGE", "bad_json");
+  assertErr(h, "{\"cmd\":\"info\"}{\"cmd\":\"erase\"}", "bad_json");
+  TEST_ASSERT_EQUAL(0, h.erases);
+  // Пробелы в хвосте допустимы.
+  JsonDocument ok = reply(h, "{\"cmd\":\"info\"}   \t ");
+  TEST_ASSERT_TRUE(ok["ok"].as<bool>());
+
+  // Встроенный \u0000 в cmd/queue отвергается.
+  assertErr(h, "{\"cmd\":\"erase\\u0000x\"}", "bad_json");
+  TEST_ASSERT_EQUAL(0, h.erases);
+  assertErr(h, "{\"cmd\":\"set\",\"net\":\"" + netStr() + "\",\"cfg\":" + cfgJson() +
+                   ",\"queue\":\"drop\\u0000x\"}",
+            "bad_cfg:queue");
+  // Явный null для queue не допускается.
+  assertErr(h, "{\"cmd\":\"set\",\"net\":\"" + netStr() + "\",\"cfg\":" + cfgJson() +
+                   ",\"queue\":null}",
+            "bad_cfg:queue");
+  TEST_ASSERT_EQUAL(0, h.saves);
+
+  // out == nullptr или cap < 2 не вызывает обработчиков и не запрашивает перезапуск.
+  const char* erase_cmd = "{\"cmd\":\"erase\"}";
+  TEST_ASSERT_EQUAL(0, handleLine(erase_cmd, strlen(erase_cmd), false, "0.1.0", h, nullptr, 128));
+  char tiny[1];
+  TEST_ASSERT_EQUAL(0, handleLine(erase_cmd, strlen(erase_cmd), false, "0.1.0", h, tiny, sizeof tiny));
+  TEST_ASSERT_EQUAL(0, h.erases);
+  TEST_ASSERT_EQUAL(0, h.restarts);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_info_object_and_base);
@@ -714,5 +745,6 @@ int main() {
   RUN_TEST(test_set_success_requests_restart_refusal_does_not);
   RUN_TEST(test_set_owner_taken_from_running_settings);
   RUN_TEST(test_set_failed_read_with_running_core_keeps_queue);
+  RUN_TEST(test_trailing_garbage_embedded_nul_explicit_null_and_null_out);
   return UNITY_END();
 }

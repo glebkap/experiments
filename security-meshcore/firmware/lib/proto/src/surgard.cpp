@@ -21,7 +21,8 @@ void putDec(uint8_t* p, unsigned v, int width) {
 }  // namespace
 
 size_t formatCid(uint8_t rr, uint8_t line, uint16_t object, const Event& e, uint8_t out[SG_LINE_LEN]) {
-  if (rr > 99 || line > 9 || object > 9999 || e.code > 999 || e.part > 99 || e.zone > 999) return 0;
+  if (out == nullptr || rr > 99 || line > 9 || object > 9999 || e.code > 999 || e.part > 99 || e.zone > 999)
+    return 0;
   if (e.qual != QUAL_EVENT && e.qual != QUAL_RESTORE) return 0;
   out[0] = '5';
   putDec(out + 1, rr, 2);
@@ -39,7 +40,7 @@ size_t formatCid(uint8_t rr, uint8_t line, uint16_t object, const Event& e, uint
 }
 
 size_t formatHeartbeat(uint8_t rr, uint8_t line, uint8_t out[SG_LINE_LEN]) {
-  if (rr > 99 || line > 9) return 0;
+  if (out == nullptr || rr > 99 || line > 9) return 0;
   out[0] = '1';
   putDec(out + 1, rr, 2);
   putDec(out + 3, line, 1);
@@ -80,19 +81,22 @@ bool SurgardLink::tick(uint32_t now) {
     fresh_ = false;
   }
 
+  bool nak = false;
   for (int c = host_.read(); c >= 0; c = host_.read()) {
     if (state_ == EVENT) {
       if (c == ACK) {
         state_ = IDLE;
         confirmed = true;
+        nak = false;
       } else if (c == NAK) {
-        writeLine(pending_, now);
+        nak = true;
       }
     } else if (state_ == HB_WAIT) {
       if (c == ACK || c == NAK) state_ = IDLE;  // ответ на контроль связи не повторяется
     }
     // в IDLE байты отбрасываются
   }
+  if (state_ == EVENT && nak) writeLine(pending_, now);
 
   if (state_ == EVENT && (uint32_t)(now - sent_at_) >= REPLY_MS) {
     writeLine(pending_, now);

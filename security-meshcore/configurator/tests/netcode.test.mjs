@@ -118,4 +118,7 @@ test("radioWarnings flags frequency outside RF band and power > 14 / > 22 dBm", 
   assert.equal(radioWarnings({ freqKhz: 869618, txDbm: 14 }).length, 1);
   assert.equal(radioWarnings({ freqKhz: 868950, txDbm: 20 }).length, 1);
   assert.equal(radioWarnings({ freqKhz: 868950, txDbm: 28 }).length, 2);
+  assert.equal(radioWarnings({ freqKhz: 868950, txDbm: -12 }).length, 1);
+  assert.throws(() => createNetwork({ randomBytes: new Uint8Array(16) }), /32/);
+  assert.throws(() => fromHex("zzzz"), /hex/);
 });

@@ -60,7 +60,7 @@ bool SealingKv::get(const char* key, uint8_t* buf, size_t cap, size_t* len) {
   uint8_t raw[kOverhead + kMaxPlain];
   size_t raw_len = 0;
   if (!inner_.get(key, raw, sizeof raw, &raw_len)) return false;
-  if (raw_len < kOverhead || memcmp(raw, kMagic, kMagicLen) != 0) {
+  if (raw_len < kOverhead || raw_len > sizeof raw || memcmp(raw, kMagic, kMagicLen) != 0) {
     crypto_wipe(raw, sizeof raw);
     return false;
   }
@@ -70,22 +70,25 @@ bool SealingKv::get(const char* key, uint8_t* buf, size_t cap, size_t* len) {
     return false;
   }
 
-  uint8_t pt[kMaxPlain];
   const uint8_t* nonce = raw + kMagicLen;
   const uint8_t* mac = nonce + kNonceLen;
-  const uint8_t* ct = mac + kMacLen;
-  int bad = crypto_aead_unlock(pt, mac, key_, nonce, ad, ad_len, ct, pt_len);
-  crypto_wipe(raw, sizeof raw);
+  uint8_t* ct = raw + kOverhead;
+  // Расшифровка на месте (Monocypher поддерживает plain == cipher): экономит 512 Б стека.
+  int bad = crypto_aead_unlock(ct, mac, key_, nonce, ad, ad_len, ct, pt_len);
   if (bad != 0) {
-    crypto_wipe(pt, sizeof pt);
+    crypto_wipe(raw, sizeof raw);
     return false;
   }
-  if (pt_len > 0) memcpy(buf, pt, pt_len);
-  crypto_wipe(pt, sizeof pt);
+  if (pt_len > 0) memcpy(buf, ct, pt_len);
+  crypto_wipe(raw, sizeof raw);
   if (len != nullptr) *len = pt_len;
   return true;
 }
 
-bool SealingKv::del(const char* key) { return inner_.del(key); }
+bool SealingKv::del(const char* key) {
+  uint8_t ad[sizeof(kAdPrefix) + kMaxKeyName];
+  if (buildAd(key, ad, sizeof ad) == 0) return false;
+  return inner_.del(key);
+}
 
 }  // namespace sm

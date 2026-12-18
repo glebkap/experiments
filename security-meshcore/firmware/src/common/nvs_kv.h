@@ -6,8 +6,8 @@
 // старую стёртой, а при запуске (nvs_flash_init_partition) из двух записей одного ключа оставляет
 // одну. put полагается на это: после пропадания питания значение — либо прежнее, либо новое.
 //
-// Значения (закрытые ключи прибора и сети) лежат в NVS без шифрования, как раньше в LittleFS;
-// шифрование flash — этап 3. Класс ничего не пишет в USB-порт. Раздел "nvs" ядра не трогается.
+// На платах с прожжённым eFuse HMAC_UP поверх NvsKv работает sm::SealingKv (XChaCha20-Poly1305).
+// Класс ничего не пишет в USB-порт. Раздел "nvs" ядра не трогается.
 #pragma once
 
 #include <nvs.h>
@@ -18,10 +18,19 @@
 
 class NvsKv : public sm::KvStore {
  public:
-  // nvs_flash_init_partition("smkv") и открытие пространства имён; при испорченном или
-  // чужом по версии разделе (NO_FREE_PAGES, NEW_VERSION_FOUND) — стереть раздел и начать заново.
-  bool begin();
-  // Удаляет все ключи пространства имён.
+  NvsKv() = default;
+  ~NvsKv() { end(); }
+  NvsKv(const NvsKv&) = delete;
+  NvsKv& operator=(const NvsKv&) = delete;
+
+  // nvs_flash_init_partition("smkv") и открытие пространства имён.
+  // allow_erase == true разрешает авто-форматирование при NO_FREE_PAGES / NEW_VERSION_FOUND
+  // (для базового передаётся false — без молчаливого стирания очереди и ключей).
+  bool begin(bool allow_erase = false);
+  // Закрывает дескриптор NVS (для kvbench и переинициализации).
+  void end();
+  // Физически стирает весь раздел "smkv" (nvs_flash_erase_partition) и открывает его заново,
+  // чтобы закрытые ключи не оставались в секторах flash.
   bool wipe();
 
   bool get(const char* key, uint8_t* buf, size_t cap, size_t* len) override;

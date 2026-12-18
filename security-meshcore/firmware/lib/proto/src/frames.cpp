@@ -7,7 +7,7 @@
 namespace sm {
 
 bool parseFrame(const uint8_t* f, size_t n, Frame* out) {
-  if (n < kHdrLen) return false;
+  if (f == nullptr || out == nullptr || n < kHdrLen) return false;
   size_t len = f[1];
   if (n < kHdrLen + len) return false;
   bool ok = false;
@@ -47,8 +47,17 @@ size_t sealCounted(uint8_t type, const uint8_t key[32], const uint8_t sid[4], ui
 
 bool openCounted(const uint8_t* f, const Frame& fr, const uint8_t key[32], uint8_t* pt,
                  size_t* pt_len) {
+  if (f == nullptr || fr.body != f + kHdrLen || key == nullptr || pt == nullptr || pt_len == nullptr)
+    return false;
+  if (fr.type == kAck) {
+    if (fr.len != kAckBody) return false;
+  } else if (fr.type == kData) {
+    if (fr.len < kDataBodyMin || fr.len > kDataBodyMax) return false;
+  } else {
+    return false;
+  }
   uint32_t ctr = getU32(fr.body + 4);
-  size_t ct_len = fr.len - 8;   // parseFrame гарантирует len >= 8 + 16
+  size_t ct_len = fr.len - 8;
   if (!aeadOpen(key, ctr, f, kAdLen, fr.body + 8, ct_len, pt)) return false;
   *pt_len = ct_len - kTagLen;
   return true;

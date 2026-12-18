@@ -83,3 +83,15 @@ test("explainError and loopLabel produce clear Russian strings", () => {
   assert.equal(loopLabel("open"), "ОБРЫВ");
   assert.equal(loopLabel("short"), "КЗ");
 });
+
+test("validateCfg validates integer bounds even on disabled (off) inputs", () => {
+  const c = defaultCfg(123);
+  c.inputs[0].purpose = "off";
+  c.inputs[0].part = 300;
+  assert.equal(validateCfg(c).ok, false);
+  c.inputs[0].part = 1;
+  c.inputs[0].zone = NaN;
+  assert.equal(validateCfg(c).ok, false);
+  c.inputs[0].zone = 1;
+  assert.equal(validateCfg(c).ok, true);
+});

@@ -30,6 +30,8 @@ import serial
 
 BAUD = 115200
 REPLY_TIMEOUT_S = 3.0
+MAX_REQ_BYTES = 2048
+MAX_RX_BUF = 65536
 
 NET_PREFIX = "SMN1-"
 SECRET_PREFIX = "SMS1-"
@@ -182,7 +184,28 @@ def _reply_of(line):
         r = json.loads(line.decode("utf-8", "replace"))
     except ValueError:
         return None
-    return r if isinstance(r, dict) and "ok" in r else None
+    return r if isinstance(r, dict) and isinstance(r.get("ok"), bool) else None
+
+
+def _request_on(s, obj, timeout=REPLY_TIMEOUT_S):
+    payload = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(payload) - 1 > MAX_REQ_BYTES:
+        raise ValueError("запрос длиннее %d байт" % MAX_REQ_BYTES)
+    s.reset_input_buffer()
+    s.write(payload)
+    s.flush()
+    deadline = time.monotonic() + timeout
+    buf = b""
+    while time.monotonic() < deadline:
+        buf += s.read(s.in_waiting or 1)
+        if len(buf) > MAX_RX_BUF:
+            buf = buf[-MAX_RX_BUF:]
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            r = _reply_of(line)
+            if r is not None:
+                return r
+    return None
 
 
 def request(port, obj, timeout=REPLY_TIMEOUT_S):
@@ -192,30 +215,12 @@ def request(port, obj, timeout=REPLY_TIMEOUT_S):
     """
     s = _open(port)
     try:
-        s.reset_input_buffer()
-        s.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
-        s.flush()
-        deadline = time.monotonic() + timeout
-        buf = b""
-        while time.monotonic() < deadline:
-            buf += s.read(s.in_waiting or 1)
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                r = _reply_of(line)
-                if r is not None:
-                    return r
-        return None
+        return _request_on(s, obj, timeout=timeout)
     finally:
         s.close()
 
 
-def _run(port, obj, explain=None):
-    """Запрос и вывод ответа; код выхода. explain(ответ) — пояснение к отказу или None."""
-    try:
-        r = request(port, obj)
-    except (serial.SerialException, OSError) as e:
-        print("порт %s: %s" % (port, e), file=sys.stderr)
-        return 2
+def _print_reply(port, r, explain=None):
     if r is None:
         print("нет ответа от %s" % port, file=sys.stderr)
         return 2
@@ -227,6 +232,19 @@ def _run(port, obj, explain=None):
         return 1
     print(json.dumps(r, indent=2, ensure_ascii=False))
     return 0
+
+
+def _run(port, obj, explain=None):
+    """Запрос и вывод ответа; код выхода. explain(ответ) — пояснение к отказу или None."""
+    try:
+        r = request(port, obj)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except (serial.SerialException, OSError) as e:
+        print("порт %s: %s" % (port, e), file=sys.stderr)
+        return 2
+    return _print_reply(port, r, explain)
 
 
 def _fail(msg):
@@ -250,9 +268,33 @@ def cmd_newnet(a):
     return 0
 
 
+def _load_secret_arg(a):
+    if getattr(a, "secret_file", None):
+        if a.secret is not None:
+            raise ValueError("задайте либо --secret, либо --secret-file")
+        try:
+            with open(a.secret_file, encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError as e:
+            raise ValueError(f"{a.secret_file}: {e}")
+    if a.secret == "-":
+        return sys.stdin.readline().strip()
+    if not a.secret:
+        raise ValueError("требуется --secret или --secret-file")
+    return a.secret
+
+
 def cmd_provision_base(a):
+    if not 0 <= a.rr <= 99:
+        return _fail("--rr: номер приёмника 0…99")
+    if not 0 <= a.line <= 9:
+        return _fail("--line: номер линии 0…9")
     try:
-        priv = parse_secret(a.secret)
+        secret_str = _load_secret_arg(a)
+    except ValueError as e:
+        return _fail(str(e))
+    try:
+        priv = parse_secret(secret_str)
     except ValueError:
         return _fail("неверный секретный ключ сети")
     try:
@@ -261,7 +303,7 @@ def cmd_provision_base(a):
         return _fail("неверный код сети: %s" % e)
     if public_key(priv) != net["base_pub"]:
         return _fail("секретный ключ и код сети относятся к разным сетям")
-    return _run(a.port, {"cmd": "provision", "secret": a.secret, "net": a.net, "rr": a.rr, "line": a.line},
+    return _run(a.port, {"cmd": "provision", "secret": secret_str, "net": a.net, "rr": a.rr, "line": a.line},
                 _explain_provision)
 
 
@@ -282,14 +324,22 @@ def _apply_arm_key(cfg, n, level):
     x = ins[n - 1]
     x["purpose"] = "arm_key"
     x["contact"] = "nc" if level == "high" else "no"
-    parts = [y.get("part") for y in ins if y.get("purpose") == "arm_key"]
-    for p in parts:
-        if parts.count(p) > 1:
+    seen = set()
+    for y in ins:
+        if y.get("purpose") != "arm_key":
+            continue
+        p = y.get("part")
+        if type(p) is not int or not 0 <= p <= 99:
+            return "cfg: у входа-ключа неверный раздел (part 0…99)"
+        if p in seen:
             return "в разделе %s больше одного входа-ключа взятия/снятия" % p
+        seen.add(p)
     return None
 
 
 def cmd_set_object(a):
+    if not 1 <= a.object <= 9999:
+        return _fail("--object: номер объекта 1…9999")
     if (a.arm_input is None) != (a.arm_level is None):
         return _fail("--arm-input и --arm-level задаются только вместе")
     if a.arm_input is not None and not 1 <= a.arm_input <= 7:
@@ -334,11 +384,25 @@ def cmd_state(a):
     if not a.watch:
         return _run(a.port, {"cmd": "state"})
     try:
+        s = _open(a.port)
+    except (serial.SerialException, OSError) as e:
+        print("порт %s: %s" % (a.port, e), file=sys.stderr)
+        return 2
+    try:
         while True:
-            _run(a.port, {"cmd": "state"})
+            try:
+                r = _request_on(s, {"cmd": "state"})
+            except (serial.SerialException, OSError) as e:
+                print("порт %s: %s" % (a.port, e), file=sys.stderr)
+                return 2
+            rc = _print_reply(a.port, r)
+            if rc == 1:
+                return 1
             time.sleep(1)
     except KeyboardInterrupt:
         return 0
+    finally:
+        s.close()
 
 
 def main(argv=None):
@@ -359,7 +423,8 @@ def main(argv=None):
 
     s = sub.add_parser("provision-base", help="настроить базовый прибор (однократно)")
     s.add_argument("port")
-    s.add_argument("--secret", required=True)
+    s.add_argument("--secret", help="секретный ключ SMS1-… или '-' для чтения из stdin")
+    s.add_argument("--secret-file", help="путь к файлу с секретным ключом SMS1-…")
     s.add_argument("--net", required=True)
     s.add_argument("--rr", type=int, default=1, help="номер приёмника Sur-Gard, 0…99")
     s.add_argument("--line", type=int, default=1, help="номер линии Sur-Gard, 0…9")

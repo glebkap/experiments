@@ -142,8 +142,8 @@ struct FlakyTxLink : Radio {
 // ============================================================================
 
 // 1. MITM подделывает HS2 с перехваченным hs_id чужим ключом базы:
-//    поддельный HS2 отвергается, текущее знакомство закрывается (поздний настоящий HS2 тоже
-//    игнорируется), НО прежний рабочий сеанс остаётся цел, а новое знакомство успешно завершается.
+//    поддельный HS2 отвергается, НЕ ломая ни прежний рабочий сеанс S1, ни текущее знакомство
+//    (защита от single-packet DoS), так что настоящий HS2 сразу после него успешно завершается.
 static void test_mitm_spoofed_hs2_preserves_live_session_and_recovers() {
   FakeRng r1(1), r2(2), r3(3), r4(4);
   KeyPair base_kp = makeKeys(r1);
@@ -182,13 +182,10 @@ static void test_mitm_spoofed_hs2_preserves_live_session_and_recovers() {
 
   uint32_t ev = 0;
   TEST_ASSERT_TRUE(dev.onFrame(forged_hs2, kHdrLen + kHs2Body, &ev) == ObjectSession::Rx::Ignored);
-  TEST_ASSERT_FALSE(dev.handshaking());  // попытка знакомства прервана
+  TEST_ASSERT_TRUE(dev.handshaking());   // подделка не сорвала незавершённое знакомство!
   TEST_ASSERT_TRUE(dev.ready());         // прежний рабочий сеанс S1 НЕ сломан
 
-  // Запоздавший настоящий HS2 для того же hs_id игнорируется.
-  TEST_ASSERT_TRUE(dev.onFrame(real_hs2.out, real_hs2.out_len, &ev) == ObjectSession::Rx::Ignored);
-
-  // Прежний сеанс S1 по-прежнему работает в обе стороны.
+  // Прежний сеанс S1 по-прежнему работает в обе стороны до прихода настоящего HS2.
   dn = dev.sealData((const uint8_t*)"s1-b", 4, df);
   BaseOut d2 = feedBase(real_base, df, dn);
   TEST_ASSERT_TRUE(d2.rx == BaseSessions::Rx::Data && !d2.d.first);
@@ -198,17 +195,20 @@ static void test_mitm_spoofed_hs2_preserves_live_session_and_recovers() {
   TEST_ASSERT_TRUE(dev.onFrame(ack, an, &ev) == ObjectSession::Rx::Ack);
   TEST_ASSERT_EQUAL_UINT32(42, ev);
 
-  // Следующее знакомство проходит чисто и заменяет S1.
-  doHandshake(dev, real_base);
+  // Запоздавший настоящий HS2 для того же hs_id успешно завершает знакомство и заменяет S1!
+  TEST_ASSERT_TRUE(dev.onFrame(real_hs2.out, real_hs2.out_len, &ev) == ObjectSession::Rx::HandshakeDone);
+  TEST_ASSERT_FALSE(dev.handshaking());
+  // Повторный настоящий HS2 игнорируется.
+  TEST_ASSERT_TRUE(dev.onFrame(real_hs2.out, real_hs2.out_len, &ev) == ObjectSession::Rx::Ignored);
   dn = dev.sealData((const uint8_t*)"s2-a", 4, df);
   BaseOut d3 = feedBase(real_base, df, dn);
   TEST_ASSERT_TRUE(d3.rx == BaseSessions::Rx::Data && d3.d.first);
   TEST_ASSERT_TRUE(d3.d.sid != d1.d.sid);
 }
 
-// 2. MITM подменяет незашифрованный sid в настоящем HS2:
-//    прибор принимает HS2, шлёт DATA с битым sid -> базовый отвечает NOSESS ->
-//    прибор делает новое знакомство и доставляет все события без потерь.
+// 2. MITM портит байт в HS2 (включая область зашифрованного sid):
+//    поскольку sid зашифрован и аутентифицирован внутри noise_msg2, битый HS2 отвергается
+//    прибором (не принимается и не ломает сеанс), прибор повторяет HS1 и доставляет всё чисто.
 static void test_hs2_tampered_sid_recovers_via_nosess() {
   World w(101);
   bool tampered_once = false;
@@ -216,7 +216,7 @@ static void test_hs2_tampered_sid_recovers_via_nosess() {
     if (tampered_once) return;
     for (auto& p : w.down.q) {
       if (p.f.size() >= kHdrLen + kHs2Body && p.f[0] == kHs2) {
-        p.f[6] ^= 0xFF;  // портим sid[0] в HS2
+        p.f[6] ^= 0xFF;  // портим байт msg2(sid) в HS2
         tampered_once = true;
         break;
       }
@@ -226,7 +226,8 @@ static void test_hs2_tampered_sid_recovers_via_nosess() {
   pulseInput(w, d, 0);
   TEST_ASSERT_TRUE(w.settle(5 * kMin));
   TEST_ASSERT_TRUE(tampered_once);
-  TEST_ASSERT_TRUE(w.down.n_type[kNoSess] >= 1);
+  // Битый HS2 отвергнут криптографически (NOSESS не понадобился), повторный HS1 прошёл.
+  TEST_ASSERT_EQUAL(0, w.down.n_type[kNoSess]);
   TEST_ASSERT_TRUE(w.up.n_type[kHs1] >= 2);
   TEST_ASSERT_EQUAL(0, d.core->status().queued);
   // E305 + E120 (зона 1) доставлены ровно по разу.
@@ -328,15 +329,9 @@ static void test_overlapping_hs1_from_same_device_keeps_live_until_first_data() 
   uint8_t hs1[kMaxFrame];
   BaseOut p1 = feedBase(base, hs1, dev.startHandshake(hs1));
   TEST_ASSERT_TRUE(p1.rx == BaseSessions::Rx::Reply);
-  uint32_t sid_p1 = getU32(p1.out + 6);
-  // На ожидающий сеанс sealAck обязан вернуть 0.
-  uint8_t ack[kMaxFrame];
-  TEST_ASSERT_EQUAL(0, base.sealAck(sid_p1, 1, ack));
 
   BaseOut p2 = feedBase(base, hs1, dev.startHandshake(hs1));
   TEST_ASSERT_TRUE(p2.rx == BaseSessions::Rx::Reply);
-  uint32_t sid_p2 = getU32(p2.out + 6);
-  TEST_ASSERT_EQUAL(0, base.sealAck(sid_p2, 1, ack));
 
   // Старый рабочий сеанс всё ещё жив и работает.
   uint8_t old_data[kMaxFrame];
@@ -348,10 +343,15 @@ static void test_overlapping_hs1_from_same_device_keeps_live_until_first_data() 
   // Готовим кадр DATA на старом сеансе для проверки после переключения.
   size_t stale_n = dev.sealData((const uint8_t*)"stale", 5, old_data);
 
-  // Прибор принимает p2 и шлёт первый DATA нового сеанса.
+  // Прибор принимает p2 и шифрует первый DATA нового сеанса (до его прихода на базу сеанс ожидает).
   uint32_t ev = 0;
   TEST_ASSERT_TRUE(dev.onFrame(p2.out, p2.out_len, &ev) == ObjectSession::Rx::HandshakeDone);
   dn = dev.sealData((const uint8_t*)"new1", 4, df);
+  uint32_t sid_p2 = getU32(df + 2);
+  TEST_ASSERT_TRUE(sid_p2 != live.d.sid);
+  uint8_t ack[kMaxFrame];
+  TEST_ASSERT_EQUAL(0, base.sealAck(sid_p2, 1, ack));   // ожидающий сеанс ACK не выдаёт
+
   BaseOut new1 = feedBase(base, df, dn);
   TEST_ASSERT_TRUE(new1.rx == BaseSessions::Rx::Data && new1.d.first);
   TEST_ASSERT_EQUAL_UINT32(sid_p2, new1.d.sid);
@@ -364,7 +364,7 @@ static void test_overlapping_hs1_from_same_device_keeps_live_until_first_data() 
 }
 
 // 6. Перестановка счётчиков (пропуск ctr=1, приход ctr=2, затем поздний ctr=1 -> отброс),
-//    то же для ACK actr, а также отказ на ctr=0 и actr=0.
+//    то же для ACK actr, а также честный отказ на валидно подписанных ctr=0 и actr=0 свежего сеанса.
 static void test_out_of_order_data_and_ack_counters_and_zero_ctr_rejected() {
   FakeRng r1(41), r2(42);
   KeyPair base_kp = makeKeys(r1), dev_kp = makeKeys(r2);
@@ -372,9 +372,20 @@ static void test_out_of_order_data_and_ack_counters_and_zero_ctr_rejected() {
   ObjectSession dev(dev_kp, base_kp.pub, r2);
   doHandshake(dev, base);
 
+  // Свежий сеанс (last_ctr == 0): валидно зашифрованный DATA с ctr=0 обязан быть отвергнут!
+  dev.debugSetCtr(0);
+  uint8_t d0[kMaxFrame];
+  size_t n0 = dev.sealData((const uint8_t*)"zero", 4, d0);
+  TEST_ASSERT_TRUE(n0 > 0);
+  TEST_ASSERT_EQUAL_UINT32(0, getU32(d0 + 6));
+  TEST_ASSERT_TRUE(feedBase(base, d0, n0).rx == BaseSessions::Rx::Ignored);
+
+  // После sealData(ctr=0) счётчик стал 1: готовим ctr=1 и ctr=2.
   uint8_t d1[kMaxFrame], d2[kMaxFrame];
   size_t n1 = dev.sealData((const uint8_t*)"one", 3, d1);
   size_t n2 = dev.sealData((const uint8_t*)"two", 3, d2);
+  TEST_ASSERT_EQUAL_UINT32(1, getU32(d1 + 6));
+  TEST_ASSERT_EQUAL_UINT32(2, getU32(d2 + 6));
   // d2 (ctr=2) приходит раньше d1 (ctr=1).
   BaseOut r2o = feedBase(base, d2, n2);
   TEST_ASSERT_TRUE(r2o.rx == BaseSessions::Rx::Data && r2o.d.first);
@@ -382,27 +393,25 @@ static void test_out_of_order_data_and_ack_counters_and_zero_ctr_rejected() {
   // Запоздавший d1 (ctr=1 < last_ctr=2) игнорируется.
   TEST_ASSERT_TRUE(feedBase(base, d1, n1).rx == BaseSessions::Rx::Ignored);
 
-  // Кадр DATA с ctr=0 отвергается (last_ctr начинается с 0).
-  uint8_t d0[kMaxFrame];
-  memcpy(d0, d2, n2);
-  putU32(d0 + 6, 0);
-  TEST_ASSERT_TRUE(feedBase(base, d0, n2).rx == BaseSessions::Rx::Ignored);
+  // Свежий last_actr == 0 на приборе: валидно зашифрованный ACK с actr=0 обязан быть отвергнут!
+  base.debugSetActr(r2o.d.sid, 0);
+  uint8_t a0[kMaxFrame];
+  size_t an0 = base.sealAck(r2o.d.sid, 99, a0);
+  TEST_ASSERT_TRUE(an0 > 0);
+  TEST_ASSERT_EQUAL_UINT32(0, getU32(a0 + 6));
+  uint32_t ev = 77;
+  TEST_ASSERT_TRUE(dev.onFrame(a0, an0, &ev) == ObjectSession::Rx::Ignored);
+  TEST_ASSERT_EQUAL_UINT32(77, ev);
 
-  // ACK actr=2 приходит раньше actr=1; поздний actr=1 и actr=0 игнорируются.
+  // ACK actr=2 приходит раньше actr=1; поздний actr=1 игнорируется.
   uint8_t a1[kMaxFrame], a2[kMaxFrame];
   size_t an1 = base.sealAck(r2o.d.sid, 1, a1);
   size_t an2 = base.sealAck(r2o.d.sid, 2, a2);
-  uint32_t ev = 0;
   TEST_ASSERT_TRUE(dev.onFrame(a2, an2, &ev) == ObjectSession::Rx::Ack);
   TEST_ASSERT_EQUAL_UINT32(2, ev);
   ev = 77;
   TEST_ASSERT_TRUE(dev.onFrame(a1, an1, &ev) == ObjectSession::Rx::Ignored);
   TEST_ASSERT_EQUAL_UINT32(77, ev);
-
-  uint8_t a0[kMaxFrame];
-  memcpy(a0, a2, an2);
-  putU32(a0 + 6, 0);
-  TEST_ASSERT_TRUE(dev.onFrame(a0, an2, &ev) == ObjectSession::Rx::Ignored);
 }
 
 // 7. Флуд HS1 (100 чужих/повторных HS1 на базовый с 4 слотами):
@@ -1578,6 +1587,147 @@ static void test_e2e_radio_through_host_gate_with_flaky_host_nak_and_port_flaps(
   TEST_ASSERT_EQUAL(3, r202);
 }
 
+// 26. Восстановление BaseCore после сбоя чтения qh при старте (!hdr_ok_) перезагружает devs_[]
+//     (без дубликатов старых событий и с сохранением детектора E531).
+static void test_base_stall_recovery_reloads_dev_table() {
+  FakeRng r1(261), r2(262), r3(263);
+  KeyPair base_kp = makeKeys(r1), dev1_kp = makeKeys(r2), dev2_kp = makeKeys(r3);
+  MemKv kv;
+  TEST_ASSERT_TRUE(BaseCore::initStore(kv) == BaseCore::InitStore::Ok);
+
+  struct NullRadio : Radio {
+    std::vector<std::vector<uint8_t>> sent;
+    bool send(const uint8_t* f, size_t n) override {
+      sent.emplace_back(f, f + n);
+      return true;
+    }
+  };
+  NullRadio br;
+  MemStream host;
+  BaseCfg bc{1, 1};
+  {
+    BaseCore base(bc, base_kp, br, r1, kv, host);
+    ObjectSession dev(dev1_kp, base_kp.pub, r2);
+    uint8_t hs1[kMaxFrame];
+    size_t hn = dev.startHandshake(hs1);
+    base.onFrame(hs1, hn, 100);
+    TEST_ASSERT_EQUAL(1, br.sent.size());
+    uint32_t ev = 0;
+    TEST_ASSERT_TRUE(dev.onFrame(br.sent.back().data(), br.sent.back().size(), &ev) ==
+                     ObjectSession::Rx::HandshakeDone);
+    Event e{1, QUAL_EVENT, 130, 1, 1};
+    uint8_t pt[REPORT_MAX_BYTES], df[kMaxFrame];
+    size_t pn = encodeReport(555, 4000, 77, &e, 1, pt);
+    size_t dn = dev.sealData(pt, pn, df);
+    base.onFrame(df, dn, 200);
+    TEST_ASSERT_EQUAL(1, base.queued());
+  }
+
+  // Перезапуск базы при временном сбое чтения KvStore (qh и d0 не читаются в load()).
+  kv.fail_gets = true;
+  NullRadio br2;
+  MemStream host2;
+  BaseCore base2(bc, base_kp, br2, r1, kv, host2);
+  TEST_ASSERT_TRUE(base2.stalled());
+
+  // Хранилище очнулось: tick() восстанавливает qh и ОБЯЗАН подгрузить таблицу d0..dN.
+  kv.fail_gets = false;
+  base2.tick(2000);
+  TEST_ASSERT_FALSE(base2.stalled());
+  size_t q_before = base2.queued();
+
+  // Повтор того же evno=1 от dev1 НЕ должен поставить дубликат в очередь.
+  ObjectSession dev1(dev1_kp, base_kp.pub, r2);
+  uint8_t hs1[kMaxFrame];
+  size_t hn = dev1.startHandshake(hs1);
+  base2.onFrame(hs1, hn, 2100);
+  uint32_t ev = 0;
+  TEST_ASSERT_TRUE(dev1.onFrame(br2.sent.back().data(), br2.sent.back().size(), &ev) ==
+                   ObjectSession::Rx::HandshakeDone);
+  Event e1{1, QUAL_EVENT, 130, 1, 1};
+  uint8_t pt[REPORT_MAX_BYTES], df[kMaxFrame];
+  size_t pn = encodeReport(555, 4000, 77, &e1, 1, pt);
+  size_t dn = dev1.sealData(pt, pn, df);
+  base2.onFrame(df, dn, 2200);
+  TEST_ASSERT_EQUAL(q_before, base2.queued());
+
+  // Другой ключ dev2 с тем же object=555 обязан поднять E531 (+ своё событие = +2 в очередь).
+  ObjectSession dev2(dev2_kp, base_kp.pub, r3);
+  hn = dev2.startHandshake(hs1);
+  base2.onFrame(hs1, hn, 2300);
+  TEST_ASSERT_TRUE(dev2.onFrame(br2.sent.back().data(), br2.sent.back().size(), &ev) ==
+                   ObjectSession::Rx::HandshakeDone);
+  pn = encodeReport(555, 4000, 88, &e1, 1, pt);
+  dn = dev2.sealData(pt, pn, df);
+  base2.onFrame(df, dn, 2400);
+  TEST_ASSERT_EQUAL(q_before + 2, base2.queued());
+}
+
+// 27. ObjectCore::onBattery не защёлкивает batt_low_ при отказе очереди (32 тревоги),
+//     а Inputs::tick() и Inputs::commit() корректно отрабатывают отложенную тревогу и сброс deferred.
+static void test_battery_retry_after_full_queue_and_deferred_inputs_tick() {
+  FakeRng r1(271), r2(272);
+  KeyPair base_kp = makeKeys(r1), dev_kp = makeKeys(r2);
+  MemKv okv;
+  struct SinkRadio : Radio {
+    bool send(const uint8_t*, size_t) override { return true; }
+  } radio;
+  ObjectCfg cfg = alarmCfg(777);
+  cfg.batt_low_mv = 3500;
+  for (size_t i = 1; i < INPUT_COUNT; i++) cfg.in[i].purpose = Purpose::Off;
+  cfg.in[0].purpose = Purpose::Panic;
+  cfg.in[0].contact = Contact::NO;
+  cfg.in[0].debounce_ms = 50;
+  cfg.in[0].min_interval_s = 10;
+  cfg.in[0].report_restore = true;
+
+  ObjectCore obj(cfg, dev_kp, base_kp.pub, radio, r2, okv);
+  obj.begin(0, false);
+
+  for (uint32_t k = 0; k < 16; k++) {
+    uint32_t t = 1000 + k * 20000;
+    obj.onSample(0, 0, t);
+    obj.onSample(0, 0, t + 60);      // E120
+    obj.onSample(0, 3300, t + 100);
+    obj.onSample(0, 3300, t + 160);  // R120
+  }
+  TEST_ASSERT_EQUAL(32, obj.status().queued);
+
+  // Батарея просела: E302 служебное и не вытесняет 32 тревоги -> batt_low_ НЕ должен защёлкнуться.
+  obj.onBattery(3200, 400000);
+  TEST_ASSERT_EQUAL(32, obj.status().queued);
+
+  // Очищаем очередь и снова подаём низкое напряжение — E302 обязано встать!
+  TEST_ASSERT_TRUE(obj.dropQueue());
+  TEST_ASSERT_EQUAL(0, obj.status().queued);
+  obj.onBattery(3200, 401000);
+  TEST_ASSERT_EQUAL(1, obj.status().queued);
+
+  // Проверяем отложенную тревогу через tick() (без повторного onSample) и сброс deferred при Normal.
+  TEST_ASSERT_TRUE(obj.dropQueue());
+  obj.onSample(0, 0, 500000);
+  obj.onSample(0, 0, 500060);      // E120 (prev_ms = 500060)
+  obj.onSample(0, 3300, 500100);
+  obj.onSample(0, 3300, 500160);   // R120
+  obj.onSample(0, 0, 501000);
+  obj.onSample(0, 0, 501060);      // Alarm внутри min_interval_s=10с -> deferred=true
+  // Возврат в Normal до истечения 10 с обязан сбросить deferred (nextWakeMs != 0 после очистки очереди).
+  obj.onSample(0, 3300, 502000);
+  obj.onSample(0, 3300, 502060);
+  TEST_ASSERT_TRUE(obj.dropQueue());
+  TEST_ASSERT_TRUE(obj.nextWakeMs(515000) > 0);
+  // Снова поднимаем отложенную тревогу и оставляем шлейф в Alarm — tick() по истечении 10 с выдаёт её!
+  obj.onSample(0, 0, 520000);
+  obj.onSample(0, 0, 520060);      // E120 (prev_ms = 520060)
+  obj.onSample(0, 3300, 520100);
+  obj.onSample(0, 3300, 520160);   // R120
+  obj.onSample(0, 0, 521000);
+  obj.onSample(0, 0, 521060);      // deferred = true
+  size_t q_before_tick = obj.status().queued;
+  obj.tick(530060);                // ровно через 10 с — tick() без onSample() обязан выдать E120!
+  TEST_ASSERT_EQUAL(q_before_tick + 1, obj.status().queued);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   // Категория A: сеансы, MITM, подделка, счётчики, границы кадров
@@ -1608,5 +1758,7 @@ int main(int, char**) {
   RUN_TEST(test_base_queue_atomic_rejection_on_e531_plus_batch_overflow);
   RUN_TEST(test_delayed_frame_from_old_epoch_vs_new_epoch);
   RUN_TEST(test_e2e_radio_through_host_gate_with_flaky_host_nak_and_port_flaps);
+  RUN_TEST(test_base_stall_recovery_reloads_dev_table);
+  RUN_TEST(test_battery_retry_after_full_queue_and_deferred_inputs_tick);
   return UNITY_END();
 }

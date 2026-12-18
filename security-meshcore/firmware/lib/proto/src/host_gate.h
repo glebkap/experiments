@@ -68,19 +68,21 @@ class HostGate : public ByteStream {
   void pump(uint32_t now_ms);   // в каждом проходе цикла; write вызывает её сам
 
  private:
-  void observeTake();           // последняя положенная строка забрана? (по free())
-  void expireWait();            // R2: ответов на забранную строку уже не будет
-  void account();               // R2: принятый байт — ответ
-  void consumeAll();            // R3: поглотить все принятые байты
+  void observeTake(bool in_pump);   // последняя положенная строка забрана? (по free())
+  void expireWait();                // R2: ответов на забранную строку уже не будет
+  void account(int c);              // R2: принятый ответный байт (0x06/0x15)
+  void consumeAll();                // R3: поглотить все принятые байты
   bool putLine(const uint8_t* p, size_t n);
-  void hold(const uint8_t* p, size_t n);   // строка ждёт (заменяет ждущую)
+  void tryFlushHeld();              // попытаться выложить ждущую строку без обновления now_
+  void hold(const uint8_t* p, size_t n, bool try_flush);  // строка ждёт (заменяет ждущую)
 
   HostFifo& fifo_;
   uint8_t held_[kMaxLine];
   size_t held_len_ = 0;
   uint16_t unanswered_ = 0;
-  bool started_ = false;        // writeNew уже был
-  bool taken_ = true;           // последняя положенная строка забрана (или строк ещё не было)
+  bool started_ = false;            // writeNew уже был
+  bool taken_ = true;               // последняя положенная строка забрана (или строк ещё не было)
+  bool take_time_pending_ = false;  // taken_ замечен вне pump(): обновить taken_at_ на ближайшем pump()
   uint32_t taken_at_ = 0;
   uint32_t now_ = 0;
 };

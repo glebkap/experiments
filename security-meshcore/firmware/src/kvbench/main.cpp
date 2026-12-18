@@ -31,9 +31,9 @@ constexpr char kStoreName[] = "nvskv";
 // Повторный запуск хранилища (begin() на полном разделе): раздел закрывается вместе с
 // открытыми на нём дескрипторами, затем — новый объект и его begin().
 bool remount(Store& kv) {
+  kv.end();
   nvs_flash_deinit_partition("smkv");
-  kv = Store();
-  return kv.begin();
+  return kv.begin(true);
 }
 #else
 #error "другого хранилища нет"
@@ -311,7 +311,7 @@ void setup() {
 #endif
   heap_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   uint32_t a = micros();
-  begin_ok = kv.begin();
+  begin_ok = kv.begin(true);
   begin_us = micros() - a;
   heap_after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
 }

@@ -79,10 +79,12 @@ export async function flashEsp32S3(
 
   const totalBytes = totalSegmentBytes(segments);
   const writtenPerFile = new Array(segments.length).fill(0);
+  let connected = false;
 
   try {
     log("Подключение к загрузчику ESP32-S3…\n");
     const chip = await loader.main("default_reset");
+    connected = true;
     log(`Обнаружен чип: ${chip}\n`);
 
     if (eraseAll) {
@@ -98,25 +100,42 @@ export async function flashEsp32S3(
       eraseAll,
       compress: true,
       reportProgress(fileIndex, written, total) {
-        writtenPerFile[fileIndex] = written;
+        // При compress: true esptool-js передаёт сжатые written/total — масштабируем на исходный размер сегмента.
+        const segLen = segments[fileIndex]?.data?.length || 0;
+        const frac = Math.min(1, written / Math.max(1, total));
+        writtenPerFile[fileIndex] = frac * segLen;
         const done = writtenPerFile.reduce((a, b) => a + b, 0);
         const pct = totalBytes > 0 ? Math.min(100, Math.round((done / totalBytes) * 100)) : 0;
         const segName = segments[fileIndex]?.name || `#${fileIndex + 1}`;
         if (onProgress) {
-          onProgress(pct, `Запись ${segName} (${Math.round((written / Math.max(1, total)) * 100)}%)`);
+          onProgress(pct, `Запись ${segName} (${Math.round(frac * 100)}%)`);
         }
       },
     });
 
     if (onProgress) onProgress(100, "Перезапуск платы…");
     log("Прошивка записана, перезапуск платы…\n");
-    await loader.after("hard_reset");
+    // В esptool-js HardReset для USB-Serial/JTAG сбрасывает только RTS=false без предварительного
+    // импульса RTS=true, поэтому ESP32-S3 остаётся в stub. Выполняем явный импульс DTR=0, RTS=1 -> RTS=0.
+    try {
+      await transport.setDTR(false);
+      await transport.setRTS(true);
+      await new Promise((r) => setTimeout(r, 100));
+      await transport.setRTS(false);
+    } catch {
+      await loader.after("hard_reset");
+    }
     return { chip };
   } finally {
-    try {
-      await transport.disconnect();
-    } catch {
-      // игнорируем ошибку закрытия
+    if (connected) {
+      try {
+        await Promise.race([
+          transport.disconnect(),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
+      } catch {
+        // игнорируем ошибку закрытия
+      }
     }
   }
 }

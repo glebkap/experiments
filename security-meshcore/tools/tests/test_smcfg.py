@@ -311,3 +311,32 @@ def test_set_object_queue_not_empty_explains(device, capsys):
     assert "3" in err
     assert "--drop-queue" in err
     assert "link.queued" in err
+
+
+def test_provision_base_secret_file_and_local_rr_line_validation(device, tmp_path, capsys):
+    priv = b"\x07" * 32
+    secret = smcfg.format_secret(priv)
+    sf = tmp_path / "secret.txt"
+    sf.write_text(secret + "\n", encoding="utf-8")
+    d = device({"ok": True})
+    # Неверные rr/line отклоняются до обращения к порту.
+    assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
+                       "--rr", "100", "--line", "1"]) == 1
+    assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
+                       "--rr", "1", "--line", "10"]) == 1
+    assert d.requests == []
+    # Чтение секрета из файла работает штатно.
+    assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
+                       "--rr", "5", "--line", "2"]) == 0
+    assert d.requests == [{"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2}]
+
+
+def test_set_object_rejects_bad_object_locally_and_reply_of_requires_bool_ok(device, capsys):
+    net = make_net(b"\x08" * 32)
+    d = device({"ok": True})
+    assert smcfg.main(["set-object", d.port, "--net", net, "--object", "0"]) == 1
+    assert smcfg.main(["set-object", d.port, "--net", net, "--object", "10000"]) == 1
+    assert d.requests == []
+    assert smcfg._reply_of(b'{"ok":"yes"}') is None
+    assert smcfg._reply_of(b'{"ok":1}') is None
+    assert smcfg._reply_of(b'{"ok":true}') == {"ok": True}

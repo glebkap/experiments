@@ -10,10 +10,14 @@ import argparse
 import functools
 import http.server
 import os
-import socketserver
+import posixpath
 import sys
 import threading
+import urllib.parse
 import webbrowser
+
+_ALLOWED_EXACT = {"/", "/index.html", "/styles.css"}
+_ALLOWED_PREFIXES = ("/js/", "/vendor/", "/firmware/")
 
 
 class ConfiguratorHandler(http.server.SimpleHTTPRequestHandler):
@@ -29,9 +33,44 @@ class ConfiguratorHandler(http.server.SimpleHTTPRequestHandler):
         ".bin": "application/octet-stream",
     }
 
+    def _path_allowed(self):
+        raw = urllib.parse.urlsplit(self.path).path
+        norm = posixpath.normpath(urllib.parse.unquote(raw))
+        if norm in _ALLOWED_EXACT:
+            return True
+        if any(norm.startswith(p) for p in _ALLOWED_PREFIXES) and "/." not in norm:
+            return True
+        return False
+
+    def do_GET(self):
+        if not self._path_allowed():
+            self.send_error(403, "Forbidden")
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        if not self._path_allowed():
+            self.send_error(403, "Forbidden")
+            return
+        super().do_HEAD()
+
+    def list_directory(self, path):
+        self.send_error(403, "Directory listing disabled")
+        return None
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+        )
         super().end_headers()
+
+
+class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
 
 
 def main(argv=None):
@@ -42,9 +81,8 @@ def main(argv=None):
 
     root = os.path.dirname(os.path.abspath(__file__))
     handler = functools.partial(ConfiguratorHandler, directory=root)
-    socketserver.TCPServer.allow_reuse_address = True
 
-    with socketserver.TCPServer(("127.0.0.1", args.port), handler) as httpd:
+    with ReusableThreadingHTTPServer(("127.0.0.1", args.port), handler) as httpd:
         url = f"http://127.0.0.1:{args.port}/"
         print(f"Веб-конфигуратор доступен по адресу: {url}")
         print("Откройте в Google Chrome или Microsoft Edge. Для остановки нажмите Ctrl-C.")

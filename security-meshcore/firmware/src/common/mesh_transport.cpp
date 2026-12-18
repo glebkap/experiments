@@ -34,13 +34,24 @@ StaticPoolPacketManager pool(kPoolSize);
 
 }  // namespace
 
+static_assert(sm::kMaxFrame <= MAX_GROUP_DATA_LENGTH, "kMaxFrame помещается в GRP_DATA");
+
 extern RADIO_CLASS radio;
 
 MeshTransport::MeshTransport() : mesh::Mesh(radio_driver, ms_clock, mesh_rng, rtc_clock, pool, tables) {
   memset(&ch_, 0, sizeof ch_);
 }
 
-bool MeshTransport::begin(const sm::NetCode& net) {
+bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
+  ready_ = false;
+  asleep_ = false;
+  rng_ = rng;
+  if (!sm::netFieldsValid(net)) return false;
+  if (!radio_init()) {
+    board.loRaFEMControl.setSleepModeEnable();
+    return false;
+  }
+
   uint8_t h[64];
   crypto_blake2b_ctx ctx;
   crypto_blake2b_init(&ctx, sizeof h);
@@ -52,7 +63,6 @@ bool MeshTransport::begin(const sm::NetCode& net) {
   crypto_wipe(h, sizeof h);
   mesh::Utils::sha256(ch_.hash, sizeof ch_.hash, ch_.secret, kChannelSecret);
 
-  if (!radio_init()) return false;
   mesh::Mesh::begin();
   radio_driver.setParams(net.freq_khz / 1000.0f, net.bw_hz100 / 10.0f, net.sf, net.cr);
   int8_t tx_dbm = net.tx_dbm;
@@ -61,12 +71,13 @@ bool MeshTransport::begin(const sm::NetCode& net) {
   radio_driver.setTxPower(tx_dbm);
   uint32_t rtt = radio_driver.getEstAirtimeFor(kMaxReqRaw) + radio_driver.getEstAirtimeFor(kMaxRespRaw);
   fast_retry_ms_ = rtt + rtt / 2 + kRttMarginMs;
+  ready_ = true;
   return true;
 }
 
 bool MeshTransport::send(const uint8_t* frame, size_t n) {
-  if (frame == nullptr || n == 0 || n > MAX_GROUP_DATA_LENGTH) return false;
-  if (asleep_) setSleep(false);
+  if (!ready_ || frame == nullptr || n == 0 || n > MAX_GROUP_DATA_LENGTH) return false;
+  if (asleep_ && !setSleep(false)) return false;
   uint8_t padded[16];
   if (frame[0] == sm::kNoSess && n == sm::kHdrLen + sm::kNoSessBody) {
     // NOSESS без счётчика: соль в хвосте того же блока AES не меняет длину пакета в эфире
@@ -74,7 +85,10 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
     static_assert(sm::kHdrLen + sm::kNoSessBody + 4 <= sizeof(padded), "NOSESS + seq помещаются в блок");
     memcpy(padded, frame, n);
     sm::putU32(padded + n, ++nosess_seq_);
-    esp_fill_random(padded + n + 4, sizeof(padded) - n - 4);
+    if (rng_ != nullptr)
+      rng_->fill(padded + n + 4, sizeof(padded) - n - 4);
+    else
+      esp_fill_random(padded + n + 4, sizeof(padded) - n - 4);
     frame = padded;
     n = sizeof(padded);
   }
@@ -85,12 +99,12 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
 }
 
 void MeshTransport::loop() {
-  if (asleep_) return;
+  if (!ready_ || asleep_) return;
   mesh::Mesh::loop();
 }
 
 bool MeshTransport::isBusy() const {
-  if (asleep_) return false;
+  if (!ready_ || asleep_) return false;
   if (pool.getFreeCount() != kPoolSize) return true;
   if (!radio_driver.isInRecvMode()) return true;
   if (radio_driver.isReceiving()) return true;
@@ -98,18 +112,30 @@ bool MeshTransport::isBusy() const {
 }
 
 bool MeshTransport::setSleep(bool sleep) {
+  if (!ready_) return false;
   if (sleep == asleep_) return true;
   if (sleep) {
+    // Сначала забираем возможно уже завершившийся приём из FIFO SX1262.
+    mesh::Mesh::loop();
     if (isBusy()) return false;
-    radio.sleep(true);   // warm sleep: сохраняет частоту, полосу, SF, CR и мощность
+    uint32_t irq = radio.getIrqFlags();
+    if ((irq & (RADIOLIB_SX126X_IRQ_RX_DONE | RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED |
+                RADIOLIB_SX126X_IRQ_HEADER_VALID)) != 0) {
+      mesh::Mesh::loop();
+      return false;
+    }
+    if (radio.sleep(true) != RADIOLIB_ERR_NONE) return false;   // warm sleep: сохраняет настройки
     board.loRaFEMControl.setSleepModeEnable();
     asleep_ = true;
     return true;
   }
   board.loRaFEMControl.setRxModeEnable();
-  radio.standby();
+  if (radio.standby() != RADIOLIB_ERR_NONE) return false;
   delay(2);   // стабилизация FEM и TCXO перед переходом в RX/TX
-  radio.startReceive();
+#ifdef SX126X_RX_BOOSTED_GAIN
+  radio.setRxBoostedGainMode(true);
+#endif
+  if (radio.startReceive() != RADIOLIB_ERR_NONE) return false;
   asleep_ = false;
   return true;
 }

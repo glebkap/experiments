@@ -154,6 +154,7 @@ bool parseNetCode(const char* s, NetCode* out) {
 }
 
 size_t formatSecret(const uint8_t priv[32], char* out, size_t cap) {
+  if (priv == nullptr) return 0;
   uint8_t b[kSecretBin];
   memcpy(b, priv, 32);
   putLe16(b + 32, crc16Ccitt(b, 32));

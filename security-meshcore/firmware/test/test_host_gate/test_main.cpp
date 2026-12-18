@@ -784,6 +784,74 @@ void test_link_property_random_schedules() {
   for (uint32_t seed = 1; seed <= 100; seed++) runSchedule(seed);
 }
 
+// H1/M1/H2/M2: байт до забора и мусор не обнуляют unanswered_; stale now_ не старит taken_at_;
+// пара [NAK, ACK] за один tick подтверждает событие без потери ACK.
+void test_untaken_floor_junk_and_stale_now_and_nak_ack_coalesce() {
+  // H1: байт, пришедший пока HB ещё не забран в FIFO, не обнуляет unanswered_.
+  {
+    Harness h;
+    h.tick(0);                                   // HB в FIFO (!taken_, unanswered=1)
+    h.f.answer(ACK);                             // посторонний/поздний байт до забора HB
+    TEST_ASSERT_FALSE(h.tick(2000));             // HB_WAIT истёк, байт поглощён, unanswered остаётся 1
+    h.send(1);
+    h.f.take();                                  // ЦО забрал HB
+    TEST_ASSERT_FALSE(h.tick(2100));
+    TEST_ASSERT_EQUAL(0, h.count(cid(1)));       // E1 всё ещё ждёт ответа на HB!
+    h.f.answer(ACK, h.f.lastTake());             // ответ на HB
+    TEST_ASSERT_FALSE(h.tick(2200));
+    TEST_ASSERT_EQUAL(1, h.count(cid(1)));       // теперь E1 положено
+  }
+  // M1: не-ACK/NAK мусор не уменьшает unanswered_.
+  {
+    FakeFifo f;
+    HostGate g(f);
+    g.pump(1000);
+    g.writeNew(u(A), A.size());
+    f.take();
+    g.pump(1000);
+    f.answer('X');                               // мусорный байт
+    TEST_ASSERT_EQUAL('X', g.read());
+    g.writeNew(u(B), B.size());
+    g.pump(1000 + kWait - 1);
+    TEST_ASSERT_EQUAL(1, f.puts.size());         // B всё ещё ждёт ответа на A
+    g.pump(1000 + kWait);
+    TEST_ASSERT_EQUAL(2, f.puts.size());
+  }
+  // H2: observeTake() из read() до pump(t_new) не использует устаревшее now_ для taken_at_.
+  {
+    FakeFifo f;
+    HostGate g(f);
+    g.pump(10000);
+    g.writeNew(u(A), A.size());                  // HB в FIFO
+    f.take();                                    // хост забрал перед тем как loop проснулся при t=13100
+    TEST_ASSERT_EQUAL(-1, g.read());             // observeTake(false) заметил забор, но taken_at_ ждёт pump
+    g.writeNew(u(B), B.size());
+    g.pump(13100);                               // ставит taken_at_ = 13100 (а не 10000!)
+    TEST_ASSERT_EQUAL(1, f.puts.size());         // B не положена преждевременно!
+    g.pump(13100 + kWait - 1);
+    TEST_ASSERT_EQUAL(1, f.puts.size());
+    g.pump(13100 + kWait);
+    TEST_ASSERT_EQUAL(2, f.puts.size());
+  }
+  // M2: [NAK, ACK] за один tick — ACK не пропадает (событие подтверждено, лишней копии нет).
+  {
+    Harness h;
+    h.settle(0);
+    h.send(1);
+    h.tick(10);
+    h.f.take();
+    int c1 = h.f.lastTake();
+    h.tick(2010);                                // копия 2
+    h.f.take();
+    int c2 = h.f.lastTake();
+    h.f.answer(NAK, c1);
+    h.f.answer(ACK, c2);
+    TEST_ASSERT_TRUE(h.tick(2020));
+    TEST_ASSERT_EQUAL(2, h.count(cid(1)));       // 3-я копия не отправлялась
+    TEST_ASSERT_EQUAL(1, h.confirmed);
+  }
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_free_fifo_puts_at_once);
@@ -811,5 +879,6 @@ int main() {
   RUN_TEST(test_link_steady_state_no_waits);
   RUN_TEST(test_link_duplicate_acks_after_reopen);
   RUN_TEST(test_link_property_random_schedules);
+  RUN_TEST(test_untaken_floor_junk_and_stale_now_and_nak_ack_coalesce);
   return UNITY_END();
 }
