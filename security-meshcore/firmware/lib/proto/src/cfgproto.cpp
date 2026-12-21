@@ -281,7 +281,7 @@ void doProvision(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
   if (sec == nullptr || !parseSecret(sec, priv)) return fail(r, "bad_secret");
   const char* err = nullptr;
   NetCode net;
-  uint8_t rr = 0, line = 0;
+  uint8_t rr = 0, line = 0, base_id = 0;
   if (!getNet(req["net"], &net)) {
     err = "bad_net";
   } else {
@@ -292,8 +292,10 @@ void doProvision(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
     if (!match) err = "bad_net";   // код другой сети
     else if (!getInt(req["rr"], 0, 99, &rr)) err = "bad_cfg:rr";
     else if (!getInt(req["line"], 0, 9, &line)) err = "bad_cfg:line";
+    else if (!req["base_id"].isUnbound() && !getInt(req["base_id"], 0, 255, &base_id))
+      err = "bad_cfg:base_id";
     else {
-      ProvisionResult pr = h.provisionBase(priv, net, rr, line);
+      ProvisionResult pr = h.provisionBase(priv, net, rr, line, base_id);
       if (pr == ProvisionResult::NotEmpty) err = "not_empty";
       else if (pr != ProvisionResult::Ok) err = "store";
     }

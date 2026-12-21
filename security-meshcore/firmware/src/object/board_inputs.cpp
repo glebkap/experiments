@@ -11,8 +11,6 @@ namespace {
 constexpr uint8_t kPins[sm::INPUT_COUNT] = {4, 6, 15, 16, 33, 47, 48};
 constexpr size_t kAnalog = 4;   // входы 1–4 — АЦП
 constexpr uint8_t kButton = PIN_USER_BTN;
-constexpr uint32_t kDebounceMs = 30;
-constexpr uint32_t kShortMs = 1000;
 
 }  // namespace
 
@@ -120,18 +118,6 @@ void BoardInputs::clearLightSleepWakeup(const sm::InputCfg in[sm::INPUT_COUNT]) 
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 }
 
-bool BoardInputs::buttonShort(uint32_t now) {
-  bool raw = digitalRead(kButton) == LOW;
-  if (raw != btn_raw_) {
-    btn_raw_ = raw;
-    btn_change_ = now;
-    return false;
-  }
-  if (raw == btn_stable_ || now - btn_change_ < kDebounceMs) return false;
-  btn_stable_ = raw;
-  if (raw) {
-    btn_down_ = now;
-    return false;
-  }
-  return now - btn_down_ < kShortMs;
+sm::ButtonEvent BoardInputs::pollButton(uint32_t now) {
+  return btn_.poll(digitalRead(kButton) == LOW, now);
 }

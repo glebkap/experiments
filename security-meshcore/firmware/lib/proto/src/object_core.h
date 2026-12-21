@@ -50,10 +50,17 @@ struct ObjectStatus {
   uint32_t last_ack_ms;
   bool ever_acked;
   size_t queued;
+  uint8_t unanswered;    // попыток без ответа с последнего ACK
+  uint8_t last_retries;  // повторов (попыток - 1) до последнего ACK
+  uint32_t last_ack_evno;
+  uint32_t epoch;
+  uint32_t attempts;     // монотонный счётчик попыток передачи (attempt)
 };
 
 class ObjectCore : private EventSink {
  public:
+  enum class RxKind : uint8_t { Ignored, HandshakeDone, Ack, NoSession };
+
   static constexpr uint32_t kFastMs = 8000;
   static constexpr uint32_t kSlowMs = 60000;
 
@@ -71,7 +78,10 @@ class ObjectCore : private EventSink {
   void onSample(uint8_t idx, uint16_t mv, uint32_t now_ms);
   void onBattery(uint16_t mv, uint32_t now_ms);      // E302 при падении ниже порога, R302 при возврате выше порог+200 мВ
   void onButton(uint32_t now_ms);                    // E601
+  // Ставит E601 (или возвращает evno уже стоящего E601) и возвращает его evno (0 — не влез/ошибка).
+  uint32_t triggerManualTest(uint32_t now_ms);
   void onFrame(const uint8_t* f, size_t n, uint32_t now_ms);
+  RxKind onFrameResult(const uint8_t* f, size_t n, uint32_t now_ms);
   void tick(uint32_t now_ms);
   ObjectStatus status() const;
   // Удаляет все события очереди (перед сменой номера объекта или сети), нумерация
@@ -124,6 +134,9 @@ class ObjectCore : private EventSink {
   uint32_t last_nosess_ms_ = 0;
   bool ever_acked_ = false;
   uint32_t last_ack_ms_ = 0;
+  uint32_t last_ack_evno_ = 0;
+  uint8_t last_retries_ = 0;
+  uint32_t attempts_ = 0;
 
   uint16_t batt_mv_ = 0;
   bool batt_low_ = false;

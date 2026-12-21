@@ -84,6 +84,10 @@ sm::ObjectCfg cfg;   // настройки работающего ядра (пр
 sm::NetCode net;
 bool restart_pending = false;
 
+bool has_valid_rx = false;
+int16_t last_valid_rssi = 0;
+int16_t last_valid_snr_db10 = 0;
+
 char line[sm::kCfgMaxLine + 16];
 char out[1536];
 
@@ -332,7 +336,7 @@ class Handlers final : public sm::CfgHandlers {
 
   sm::SecurityStatus security() const override { return sec_status; }
 
-  sm::ProvisionResult provisionBase(const uint8_t*, const sm::NetCode&, uint8_t, uint8_t) override {
+  sm::ProvisionResult provisionBase(const uint8_t*, const sm::NetCode&, uint8_t, uint8_t, uint8_t) override {
     return sm::ProvisionResult::Store;
   }
 
@@ -352,7 +356,25 @@ class Handlers final : public sm::CfgHandlers {
 } handlers;
 
 void onRadioFrame(const uint8_t* f, size_t n, void*) {
-  if (core != nullptr) core->onFrame(f, n, millis());
+  if (core == nullptr) return;
+  sm::ObjectCore::RxKind kind = core->onFrameResult(f, n, millis());
+  if ((kind == sm::ObjectCore::RxKind::HandshakeDone || kind == sm::ObjectCore::RxKind::Ack) &&
+      radio != nullptr && radio->hasRx()) {
+    has_valid_rx = true;
+    last_valid_rssi = radio->lastRssi();
+    last_valid_snr_db10 = radio->lastSnrDb10();
+  }
+}
+
+void handleButton(uint32_t now) {
+  sm::ButtonEvent ev = io.pollButton(now);
+  ui.onHoldProgress(io.buttonHolding(now), now);
+  bool configured = core != nullptr;
+  if (ui.onButton(ev, configured, now) && configured) {
+    uint32_t start_att = core->status().attempts;
+    uint32_t evno = (radio != nullptr) ? core->triggerManualTest(now) : 0;
+    ui.startLinkTest(evno, core->status().epoch, start_att, radio != nullptr, now);
+  }
 }
 
 void serveUsb() {
@@ -374,22 +396,36 @@ void serveUsb() {
 UiView view(uint32_t now) {
   UiView v;
   memset(&v, 0, sizeof v);
+  v.batt_mv = io.battMv();
+  v.hold_active = io.buttonHolding(now);
+  v.hold_pct = io.buttonHoldPercent(now);
+  for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) {
+    v.mv[i] = io.mv(i);
+    v.contact[i] = sm::Contact::NC;
+    v.purpose[i] = sm::Purpose::Off;
+  }
   if (core == nullptr) return v;
   v.configured = true;
   v.object = cfg.object;
   for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) {
     v.in[i] = core->inputState(i);
-    v.off[i] = cfg.in[i].purpose == sm::Purpose::Off;
+    v.contact[i] = cfg.in[i].contact;
+    v.purpose[i] = cfg.in[i].purpose;
+    v.part_armed[i] = core->armed(cfg.in[i].part);
     if (cfg.in[i].purpose == sm::Purpose::ArmKey) {
       v.keys++;
-      if (core->armed(cfg.in[i].part)) v.keys_armed++;
+      if (v.part_armed[i]) v.keys_armed++;
     }
   }
   sm::ObjectStatus st = core->status();
   v.ever_acked = st.ever_acked;
   v.ack_age_s = (now - st.last_ack_ms) / 1000;
   v.queued = st.queued;
+  v.retries = (st.queued > 0 && st.unanswered > 1) ? (uint8_t)(st.unanswered - 1) : st.last_retries;
   v.radio_ok = radio != nullptr;
+  v.has_rx = has_valid_rx;
+  v.last_rssi = last_valid_rssi;
+  v.last_snr_db10 = last_valid_snr_db10;
   return v;
 }
 
@@ -453,9 +489,12 @@ void loop() {
   if (io.sample(now) && core != nullptr)
     for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) core->onSample(i, io.mv(i), now);
   if (io.battery(now) && core != nullptr) core->onBattery(io.battMv(), now);
-  if (io.buttonShort(now) && ui.press(now) && core != nullptr) core->onButton(now);
+  handleButton(now);
   if (radio != nullptr) radio->loop();
-  if (core != nullptr) core->tick(millis());
+  if (core != nullptr) {
+    core->tick(millis());
+    ui.updateLinkTest(core->status(), has_valid_rx, last_valid_rssi, cfg.fast_retries, millis());
+  }
   now = millis();
   ui.loop(now, view(now));
   bool usb_on = usbActive(now);
@@ -503,7 +542,7 @@ void loop() {
       awake_until_ms = t1 + kBtnWakeGraceMs;
     }
     // Сначала кнопка и просроченная батарея (до потенциально долгой записи NVS/радио из onSample).
-    if (io.buttonShort(t1) && ui.press(t1)) core->onButton(t1);
+    handleButton(t1);
     if (io.battery(t1)) core->onBattery(io.battMv(), t1);
     io.sampleNow(t1);
     for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) core->onSample(i, io.mv(i), t1);

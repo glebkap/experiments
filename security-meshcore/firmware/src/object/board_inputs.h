@@ -6,6 +6,7 @@
 //   кнопка    — GPIO0 (BOOT), к земле.
 #pragma once
 
+#include <button.h>
 #include <inputs.h>
 #include <stdint.h>
 
@@ -28,10 +29,12 @@ class BoardInputs {
   uint32_t nextBatteryMs(uint32_t now_ms) const;
   uint16_t battMv() const { return batt_mv_; }
 
-  // true при отпускании кнопки после короткого (< 1 с) нажатия.
-  bool buttonShort(uint32_t now_ms);
-  // true, если кнопка нажата или идёт её антидребезг (засыпать нельзя).
-  bool buttonBusy() const { return btn_raw_ || btn_stable_; }
+  // Опрос кнопки PRG (GPIO0): короткое, двойное, удержание 3 с.
+  sm::ButtonEvent pollButton(uint32_t now_ms);
+  bool buttonHolding(uint32_t now_ms) const { return btn_.holding(now_ms); }
+  uint8_t buttonHoldPercent(uint32_t now_ms) const { return btn_.holdPercent(now_ms); }
+  // true, если кнопка нажата, идёт антидребезг или открыто окно двойного нажатия (засыпать нельзя).
+  bool buttonBusy() const { return btn_.busy(); }
 
   // true, если хотя бы один включённый вход использует аналоговые пороги (EOL / EOL2).
   static bool hasAnalogActive(const sm::InputCfg in[sm::INPUT_COUNT]);
@@ -50,8 +53,5 @@ class BoardInputs {
   uint32_t batt_ms_ = 0;
   uint16_t batt_mv_ = 0;
 
-  bool btn_raw_ = false;      // нажата (по последнему чтению)
-  bool btn_stable_ = false;   // нажата (после антидребезга)
-  uint32_t btn_change_ = 0;
-  uint32_t btn_down_ = 0;
+  sm::Button btn_;
 };

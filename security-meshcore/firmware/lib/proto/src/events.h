@@ -91,6 +91,9 @@ class EventQueue {
   // Последнее событие очереди с теми же (code, part, zone) уже имеет квалификатор qual.
   bool latestMatches(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) const;
 
+  // Номер evno последнего события очереди с заданными (qual, code, part, zone), либо 0.
+  uint32_t findLatestEvno(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) const;
+
   size_t size() const { return count_; }
 
  private:

@@ -88,17 +88,45 @@ void ObjectCore::onBattery(uint16_t mv, uint32_t now_ms) {
   service(now_ms);
 }
 
-void ObjectCore::onButton(uint32_t now_ms) {
+void ObjectCore::onButton(uint32_t now_ms) { (void)triggerManualTest(now_ms); }
+
+uint32_t ObjectCore::triggerManualTest(uint32_t now_ms) {
   now_ = now_ms;
-  emit(QUAL_EVENT, kCodeButton, 0, 0);
+  uint32_t evno = 0;
+  if (emitChecked(QUAL_EVENT, kCodeButton, 0, 0)) {
+    evno = q_.lastEvno();
+  } else {
+    evno = q_.findLatestEvno(QUAL_EVENT, kCodeButton, 0, 0);
+    if (evno != 0) {
+      if (!pending_) {
+        arm(now_ms, 0);
+      } else if (unanswered_ > cfg_.fast_retries) {
+        uint32_t wait = 0;
+        if (have_tx_) {
+          uint32_t since = now_ms - last_tx_ms_;
+          if (since < fast_ms_) wait = fast_ms_ - since;
+        }
+        uint32_t el = now_ms - arm_ms_;
+        uint32_t left = el >= wait_ms_ ? 0 : wait_ms_ - el;
+        if (wait < left) arm(now_ms, wait);
+      }
+    }
+  }
   service(now_ms);
+  return evno;
 }
 
 void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
+  (void)onFrameResult(f, n, now_ms);
+}
+
+ObjectCore::RxKind ObjectCore::onFrameResult(const uint8_t* f, size_t n, uint32_t now_ms) {
   now_ = now_ms;
   uint32_t evno = 0;
+  RxKind kind = RxKind::Ignored;
   switch (sess_.onFrame(f, n, &evno)) {
     case ObjectSession::Rx::HandshakeDone:
+      kind = RxKind::HandshakeDone;
       dropBadHead();
       if (q_.size() > 0) {
         sendData(now_ms);   // ответная передача, не попытка
@@ -108,8 +136,10 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
       }
       break;
     case ObjectSession::Rx::Ack: {
+      kind = RxKind::Ack;
       ever_acked_ = true;
       last_ack_ms_ = now_ms;
+      if (evno > last_ack_evno_) last_ack_evno_ = evno;
       size_t before = q_.size();
       bool progress;
       if (evno > q_.lastEvno()) {
@@ -119,6 +149,7 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
         progress = q_.size() < before;
       }
       if (!progress && before > 0) break;   // повтор старого ACK: только время связи
+      last_retries_ = unanswered_ > 0 ? (uint8_t)(unanswered_ - 1) : 0;
       unanswered_ = 0;
       dropBadHead();
       if (q_.size() > 0) {
@@ -133,6 +164,7 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
       break;
     }
     case ObjectSession::Rx::NoSession:
+      kind = RxKind::NoSession;
       if (!have_nosess_ || now_ms - last_nosess_ms_ >= kNoSessGapMs) {
         have_nosess_ = true;
         last_nosess_ms_ = now_ms;
@@ -147,6 +179,7 @@ void ObjectCore::onFrame(const uint8_t* f, size_t n, uint32_t now_ms) {
       break;
   }
   service(now_ms);
+  return kind;
 }
 
 bool ObjectCore::dropQueue() {
@@ -166,6 +199,11 @@ ObjectStatus ObjectCore::status() const {
   s.last_ack_ms = last_ack_ms_;
   s.ever_acked = ever_acked_;
   s.queued = q_.size();
+  s.unanswered = unanswered_;
+  s.last_retries = last_retries_;
+  s.last_ack_evno = last_ack_evno_;
+  s.epoch = q_.epoch();
+  s.attempts = attempts_;
   return s;
 }
 
@@ -254,6 +292,7 @@ void ObjectCore::attempt(uint32_t now) {
     sendHs1(now);
   else
     sendData(now);
+  attempts_++;
   if (unanswered_ < 0xFF) unanswered_++;
   armNext(now);
 }

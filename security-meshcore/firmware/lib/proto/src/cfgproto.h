@@ -37,7 +37,7 @@ struct CfgHandlers {
   virtual bool eraseAll() = 0;
   virtual bool provisioned() = 0;
   virtual ProvisionResult provisionBase(const uint8_t priv[32], const NetCode& n, uint8_t rr,
-                                        uint8_t line) = 0;
+                                        uint8_t line, uint8_t base_id) = 0;
   virtual size_t queuedEvents() = 0;   // недоставленные события в очереди прибора (во flash)
   virtual bool dropQueue() = 0;        // удаляет их, нумерация сохраняется; false — ошибка записи
   virtual SecurityStatus security() const { return SecurityStatus{}; }

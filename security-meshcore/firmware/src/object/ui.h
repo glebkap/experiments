@@ -1,49 +1,74 @@
-// Экран OLED 128×64 (SSD1306, I2C 0x3C, питание Vext).
-// Настроенный прибор: номер объекта, семь значков входов, «связь: N с назад» или «связь: нет»
-// («радио: отказ», если модуль радио не запустился), число событий в очереди. В верхней строке справа:
-// ключей взятия нет — ничего; один — «взят» или «снят»; несколько — «взят K/N» (K из N разделов-ключей на охране).
-// Ненастроенный: «не настроен».
-// Кадр рисуется в буфер; за вызов loop() передаётся не больше одной изменившейся страницы
-// (128 байт, ~3 мс), чтобы не задерживать цикл.
+// Экран OLED 128×64 объектового прибора (английский интерфейс, управление кнопкой PRG).
+// Страницы:
+// - Status (Page 1): номер объекта, ARMED/DISARM, 7 входов (1..7 + иконки), Link, Bat (V + %), Queue.
+// - Radio  (Page 2): уровень сигнала (5 полосок), RSSI, SNR, Last ACK, Retries.
+// - Loop Diagnostics (2x PRG): живое состояние входов 1..4 (мВ/В) и 5..7 (HIGH/LOW), обрыв/КЗ.
+// - Link Test (hold 3s PRG): отправка E601, прогресс и результат подтверждения базового (не ЦО).
+// При удержании PRG рисуется полоса прогресса; отрисовка постраничная (~3 мс за loop).
 #pragma once
 
+#include <button.h>
 #include <inputs.h>
+#include <object_core.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <ui_model.h>
+
+#include "../common/oled_display.h"
 
 struct UiView {
   bool configured;
   uint16_t object;
   sm::Loop in[sm::INPUT_COUNT];
-  bool off[sm::INPUT_COUNT];   // назначение off: только номер входа
+  sm::Contact contact[sm::INPUT_COUNT];
+  sm::Purpose purpose[sm::INPUT_COUNT];
+  uint16_t mv[sm::INPUT_COUNT];
+  bool part_armed[sm::INPUT_COUNT];
+  uint16_t batt_mv;
   bool ever_acked;
   uint32_t ack_age_s;
   size_t queued;
-  bool radio_ok;               // модуль радио запустился
-  uint8_t keys;                // входов arm_key
-  uint8_t keys_armed;          // сколько из их разделов на охране
+  uint8_t retries;
+  bool radio_ok;
+  bool has_rx;
+  int16_t last_rssi;
+  int16_t last_snr_db10;
+  uint8_t keys;
+  uint8_t keys_armed;
+  bool hold_active;
+  uint8_t hold_pct;
 };
 
 class Ui {
  public:
-  // false — экран не ответил (прибор работает и без него).
+  // false — экран не ответил или всегда выключен (прибор работает без него).
   bool begin(uint16_t screen_s, uint32_t now_ms);
-  // Нажатие кнопки: включает экран. true — экран уже был включён (нажатие — для прибора).
-  bool press(uint32_t now_ms);
-  bool isOn() const { return ok_ && on_; }
+
+  // Пробуждение экрана при удержании кнопки (для полосы прогресса).
+  void onHoldProgress(bool holding, uint32_t now_ms);
+
+  // Обработка жеста PRG. true — запустить ручной тест связи E601.
+  bool onButton(sm::ButtonEvent ev, bool configured, uint32_t now_ms);
+
+  void startLinkTest(uint32_t target_evno, uint32_t epoch, uint32_t start_attempts, bool radio_ok,
+                     uint32_t now_ms);
+  void updateLinkTest(const sm::ObjectStatus& st, bool has_rx, int16_t last_rssi,
+                      uint8_t fast_retries, uint32_t now_ms);
+
+  bool isOn() const { return disp_.isOn(); }
   void loop(uint32_t now_ms, const UiView& v);
 
  private:
+  void syncPower();
   void compose(const UiView& v);
-  void power(bool on);
-  void sendPage(uint8_t page);
+  void drawUnconfigured(const UiView& v);
+  void drawStatus(const UiView& v);
+  void drawRadio(const UiView& v);
+  void drawDiag(const UiView& v, uint8_t page_idx);
+  void drawLinkTest();
 
-  bool ok_ = false;
-  bool on_ = false;
-  uint16_t screen_s_ = 0;
-  uint32_t wake_ms_ = 0;
+  OledDisplay disp_;
+  sm::ObjectUiController ctrl_;
   bool drawn_ = false;
   uint32_t draw_ms_ = 0;
-  uint8_t shadow_[128 * 64 / 8] = {};   // что уже на экране
-  uint8_t dirty_ = 0;                   // страницы, отличающиеся от shadow_
 };

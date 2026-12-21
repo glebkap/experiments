@@ -318,17 +318,26 @@ def test_provision_base_secret_file_and_local_rr_line_validation(device, tmp_pat
     secret = smcfg.format_secret(priv)
     sf = tmp_path / "secret.txt"
     sf.write_text(secret + "\n", encoding="utf-8")
-    d = device({"ok": True})
-    # Неверные rr/line отклоняются до обращения к порту.
+    d = device({"ok": True}, {"ok": True})
+    # Неверные rr/line/base-id отклоняются до обращения к порту.
     assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
                        "--rr", "100", "--line", "1"]) == 1
     assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
                        "--rr", "1", "--line", "10"]) == 1
+    assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
+                       "--rr", "1", "--line", "1", "--base-id", "256"]) == 1
+    assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
+                       "--rr", "1", "--line", "1", "--base-id", "-1"]) == 1
     assert d.requests == []
-    # Чтение секрета из файла работает штатно.
+    # Чтение секрета из файла работает штатно (без --base-id поле не передаётся; с --base-id передаётся).
     assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
                        "--rr", "5", "--line", "2"]) == 0
-    assert d.requests == [{"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2}]
+    assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
+                       "--rr", "5", "--line", "2", "--base-id", "42"]) == 0
+    assert d.requests == [
+        {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2},
+        {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2, "base_id": 42},
+    ]
 
 
 def test_set_object_rejects_bad_object_locally_and_reply_of_requires_bool_ok(device, capsys):

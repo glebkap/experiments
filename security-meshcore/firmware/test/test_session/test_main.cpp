@@ -155,11 +155,13 @@ void test_tampered_header_or_body_ignored() {
       memcpy(t, f, n);
       t[i] ^= (uint8_t)(1u << bit);
       BaseOut r = baseRx(net.base, t, n);
-      if (i >= 2 && i < 6) {
-        // Изменённый sid неизвестен: базовый отвечает NOSESS, но данные не принимает.
+      if (i >= 3 && i < 6) {
+        // Изменённые sid[1..3] при своём base_id (sid[0]) неизвестны: NOSESS, данные не приняты.
         TEST_ASSERT_TRUE(r.rx == BaseSessions::Rx::Reply);
         TEST_ASSERT_EQUAL_HEX8(kNoSess, r.out[0]);
       } else {
+        // i == 2 меняет base_id (sid[0]) — чужая база, молча игнорируется без NOSESS;
+        // остальной заголовок/тело — битая метка или формат.
         TEST_ASSERT_TRUE(r.rx == BaseSessions::Rx::Ignored);
       }
     }
@@ -213,15 +215,20 @@ void test_replayed_hs1_does_not_kill_live_session() {
 
 void test_unknown_sid_gets_nosess() {
   Net net;
-  // Кадр DATA правильной длины с выдуманным sid.
-  uint8_t f[2 + 8 + 4 + 16] = {kData, 8 + 4 + 16, 0xDE, 0xAD, 0xBE, 0xEF, 1, 0, 0, 0};
+  // Кадр DATA правильной длины с выдуманным sid, принадлежащим этой базе (sid[0] == base_id == 0).
+  uint8_t f[2 + 8 + 4 + 16] = {kData, 8 + 4 + 16, 0x00, 0xAD, 0xBE, 0xEF, 1, 0, 0, 0};
   BaseOut r = baseRx(net.base, f, sizeof(f));
   TEST_ASSERT_TRUE(r.rx == BaseSessions::Rx::Reply);
   TEST_ASSERT_EQUAL(2 + kNoSessBody, r.out_len);
-  const uint8_t expect[6] = {kNoSess, 4, 0xDE, 0xAD, 0xBE, 0xEF};
+  const uint8_t expect[6] = {kNoSess, 4, 0x00, 0xAD, 0xBE, 0xEF};
   TEST_ASSERT_EQUAL_MEMORY(expect, r.out, 6);
   uint8_t ack[kMaxFrame];
-  TEST_ASSERT_EQUAL(0, net.base.sealAck(0xEFBEADDEu, 1, ack));
+  TEST_ASSERT_EQUAL(0, net.base.sealAck(0xEFBEAD00u, 1, ack));
+
+  // Кадр DATA с чужим base_id (sid[0] != 0) игнорируется без NOSESS.
+  uint8_t foreign[2 + 8 + 4 + 16] = {kData, 8 + 4 + 16, 0x05, 0xAD, 0xBE, 0xEF, 1, 0, 0, 0};
+  BaseOut rf = baseRx(net.base, foreign, sizeof(foreign));
+  TEST_ASSERT_TRUE(rf.rx == BaseSessions::Rx::Ignored);
 
   // Прибор без сеанса игнорирует NOSESS; с сеансом — только NOSESS со своим sid.
   Dev dev(net, 1);
@@ -372,6 +379,45 @@ void test_oversize_plaintext_rejected() {
   TEST_ASSERT_EQUAL_MEMORY(pt, r.pt, kMaxPlain);
 }
 
+void test_multi_base_id_isolation_and_failover() {
+  Net net;
+  FakeRng r1(701), r2(702), r3(703);
+  BaseSessions base1(net.base_kp, r1, BaseSessions::kMaxSessions, 1);
+  BaseSessions base2(net.base_kp, r2, BaseSessions::kMaxSessions, 2);
+  Dev dev(net, 1);
+
+  // Прибор знакомится с обеими базами (широковещательный HS1), но принимает HS2 от base1 первым.
+  uint8_t hs1[kMaxFrame];
+  size_t n = dev.s.startHandshake(hs1);
+  BaseOut h1 = baseRx(base1, hs1, n);
+  BaseOut h2 = baseRx(base2, hs1, n);
+  TEST_ASSERT_TRUE(h1.rx == BaseSessions::Rx::Reply && h1.out[0] == kHs2);
+  TEST_ASSERT_TRUE(h2.rx == BaseSessions::Rx::Reply && h2.out[0] == kHs2);
+
+  uint32_t ev = 0;
+  TEST_ASSERT_TRUE(dev.s.onFrame(h1.out, h1.out_len, &ev) == ObjectSession::Rx::HandshakeDone);
+  TEST_ASSERT_TRUE(dev.s.onFrame(h2.out, h2.out_len, &ev) == ObjectSession::Rx::Ignored);
+
+  // DATA уходит в эфир: base1 принимает (sid[0]==1), base2 игнорирует без NOSESS.
+  uint8_t df[kMaxFrame];
+  size_t dn = dev.s.sealData((const uint8_t*)"ping", 4, df);
+  TEST_ASSERT_EQUAL_UINT8(1, df[2]);
+  BaseOut d1 = baseRx(base1, df, dn);
+  BaseOut d2 = baseRx(base2, df, dn);
+  TEST_ASSERT_TRUE(d1.rx == BaseSessions::Rx::Data && d1.d.first);
+  TEST_ASSERT_EQUAL_UINT8(1, (uint8_t)(d1.d.sid & 0xFF));
+  TEST_ASSERT_TRUE(d2.rx == BaseSessions::Rx::Ignored);
+  ackRoundtrip(dev, base1, d1.d.sid, 1);
+
+  // Перезапуск base1 с тем же base_id=1 даёт NOSESS; base2 по-прежнему молчит.
+  BaseSessions base1_restarted(net.base_kp, r3, BaseSessions::kMaxSessions, 1);
+  dn = dev.s.sealData((const uint8_t*)"ping2", 5, df);
+  BaseOut dr1 = baseRx(base1_restarted, df, dn);
+  BaseOut dr2 = baseRx(base2, df, dn);
+  TEST_ASSERT_TRUE(dr1.rx == BaseSessions::Rx::Reply && dr1.out[0] == kNoSess);
+  TEST_ASSERT_TRUE(dr2.rx == BaseSessions::Rx::Ignored);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_handshake_then_data_then_ack);
@@ -385,5 +431,6 @@ int main() {
   RUN_TEST(test_ctr_exhaustion);
   RUN_TEST(test_garbage_frames_never_crash);
   RUN_TEST(test_oversize_plaintext_rejected);
+  RUN_TEST(test_multi_base_id_isolation_and_failover);
   return UNITY_END();
 }

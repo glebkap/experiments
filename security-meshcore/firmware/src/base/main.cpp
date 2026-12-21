@@ -3,9 +3,11 @@
 // Настроен — радио MeshCore и BaseCore; USB-порт с первого байта принадлежит SurgardLink:
 // никакого JSON и текста, только строки Sur-Gard наружу и 0x06/0x15 внутрь.
 // Вернуть прибор в «не настроен» можно только esptool erase_flash и новой прошивкой.
-// Экран выключен (Vext не включается), Wi-Fi и BLE не используются.
+// Экран OLED 128×64 и кнопка PRG (GPIO0) активны (постраничная отрисовка без задержек);
+// Wi-Fi и BLE не используются.
 #include <Arduino.h>
 #include <base_core.h>
+#include <button.h>
 #include <cfgproto.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -16,6 +18,7 @@
 #include <noise_ik.h>
 #include <optional>
 #include <sealing_kv.h>
+#include <soc/usb_serial_jtag_struct.h>
 #include <string.h>
 #include <target.h>
 
@@ -24,6 +27,7 @@
 #include "../common/nvs_kv.h"
 #include "../common/mesh_transport.h"
 #include "../common/usb_lines.h"
+#include "ui.h"
 
 namespace {
 
@@ -32,10 +36,12 @@ constexpr char kVer[] = "0.1.0";
 // Ключи хранилища (d<n>, q<n>, qh — у BaseCore).
 constexpr char kKeyBase[] = "basekey";   // 32 байта закрытого ключа сети (пишется последним)
 constexpr char kKeyNet[] = "net";        // код сети в двоичном виде (43 байта, как SMN1-…)
-constexpr char kKeyCfg[] = "bcfg";       // version u8 | rr u8 | line u8
+constexpr char kKeyCfg[] = "bcfg";       // v1: ver|rr|line (3 Б); v2: ver|rr|line|base_id (4 Б)
 
-constexpr uint8_t kCfgVersion = 1;
-constexpr size_t kCfgLen = 3;
+constexpr uint8_t kCfgVersionV1 = 1;
+constexpr uint8_t kCfgVersion = 2;
+constexpr size_t kCfgLenV1 = 3;
+constexpr size_t kCfgLen = 4;
 constexpr size_t kNetLen = sm::kNetCodeBinLen;
 
 // Радио не запустилось: в порт ничего не пишется, через 30 с перезапуск.
@@ -57,6 +63,13 @@ std::optional<sm::SealingKv> sealed_kv;
 sm::KvStore* kv_store = &raw_kv;
 sm::SecurityStatus sec_status;
 UsbLines usb;
+BaseUi ui;
+sm::Button btn;
+
+constexpr uint32_t kUsbGraceMs = 5000;
+uint32_t last_sof_idx = 0;
+uint32_t last_usb_ms = 0;
+bool usb_seen = false;
 
 char line[sm::kCfgMaxLine + 16];
 char out[256];
@@ -73,11 +86,22 @@ bool loadNet(sm::NetCode* n) {
 bool loadCfg(sm::BaseCfg* c) {
   uint8_t b[kCfgLen];
   size_t len = 0;
-  if (!kv_store->get(kKeyCfg, b, sizeof b, &len) || len != kCfgLen || b[0] != kCfgVersion) return false;
-  if (b[1] > 99 || b[2] > 9) return false;
-  c->rr = b[1];
-  c->line = b[2];
-  return true;
+  if (!kv_store->get(kKeyCfg, b, sizeof b, &len)) return false;
+  if (len == kCfgLen && b[0] == kCfgVersion) {
+    if (b[1] > 99 || b[2] > 9) return false;
+    c->rr = b[1];
+    c->line = b[2];
+    c->base_id = b[3];
+    return true;
+  }
+  if (len == kCfgLenV1 && b[0] == kCfgVersionV1) {
+    if (b[1] > 99 || b[2] > 9) return false;
+    c->rr = b[1];
+    c->line = b[2];
+    c->base_id = 0;
+    return true;
+  }
+  return false;
 }
 
 // Настроен: все три записи читаются и годны, открытый ключ из basekey равен net.base_pub.
@@ -125,13 +149,13 @@ class Handlers final : public sm::CfgHandlers {
   // not_empty, ничего не пишется; выход — erase_flash. Сначала net и bcfg, затем qh (initStore)
   // и последним basekey: сбой до qh не оставляет «осиротевший» qh, а сбой basekey откатывает qh.
   sm::ProvisionResult provisionBase(const uint8_t priv[32], const sm::NetCode& n, uint8_t rr,
-                                    uint8_t ln) override {
+                                    uint8_t ln, uint8_t base_id) override {
     uint8_t probe[256];
     size_t probe_len = 0;
     if (kv_store->get("qh", probe, sizeof probe, &probe_len)) return sm::ProvisionResult::NotEmpty;
     uint8_t nb[kNetLen];
     if (!sm::encodeNetBin(n, nb) || !kv_store->put(kKeyNet, nb, sizeof nb)) return sm::ProvisionResult::Store;
-    const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln};
+    const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln, base_id};
     if (!kv_store->put(kKeyCfg, cb, sizeof cb)) return sm::ProvisionResult::Store;
     switch (sm::BaseCore::initStore(*kv_store)) {
       case sm::BaseCore::InitStore::NotEmpty: return sm::ProvisionResult::NotEmpty;
@@ -205,6 +229,7 @@ UsjFifo usj_fifo;
 sm::HostGate host(usj_fifo);
 MeshTransport* radio = nullptr;
 sm::BaseCore* core = nullptr;
+uint8_t active_base_id = 0;
 bool provisioned_mode = false;
 bool fatal_fault = false;
 uint32_t started_ms = 0;
@@ -229,7 +254,49 @@ void selftest(uint32_t now) {
 #endif
 
 void onRadioFrame(const uint8_t* f, size_t n, void*) {
-  if (core != nullptr) core->onFrame(f, n, millis());
+  if (core == nullptr) return;
+  uint32_t now = millis();
+  if (radio != nullptr && radio->hasRx())
+    core->onFrame(f, n, now, radio->lastRssi(), radio->lastSnrDb10());
+  else
+    core->onFrame(f, n, now);
+}
+
+bool usbActive(uint32_t now) {
+  uint32_t sof = USB_SERIAL_JTAG.fram_num.sof_frame_index;
+  if (HWCDC::isPlugged() || sof != last_sof_idx) {
+    last_sof_idx = sof;
+    last_usb_ms = now;
+    usb_seen = true;
+  }
+  return usb_seen && (uint32_t)(now - last_usb_ms) < kUsbGraceMs;
+}
+
+void serviceUi(uint32_t now) {
+  sm::ButtonEvent ev = btn.poll(digitalRead(PIN_USER_BTN) == LOW, now);
+  bool holding = btn.holding(now);
+  ui.onHoldProgress(holding, now);
+  size_t ev_cnt = core != nullptr ? core->eventLogCount() : 0;
+  ui.onButton(ev, ev_cnt, now);
+
+  BaseUiView v{};
+  v.provisioned = provisioned_mode;
+  v.fatal_fault = fatal_fault;
+  v.radio_ok = radio != nullptr;
+  v.usb_ok = usbActive(now);
+  v.base_id = active_base_id;
+  v.hold_active = holding;
+  v.hold_pct = btn.holdPercent(now);
+  if (core != nullptr) {
+    v.stalled = core->stalled();
+    v.sc_ok = core->scOk(now);
+    v.sc_ever_ack = core->scEverAck();
+    v.devices_24h = core->devices24h(now);
+    v.sc_queue = core->queued();
+    v.stats = core->stats24h(now);
+    v.core = core;
+  }
+  ui.loop(now, v);
 }
 
 }  // namespace
@@ -238,10 +305,8 @@ void setup() {
   esp_log_level_set("*", ESP_LOG_NONE);   // порт несёт только протокол с первого байта
   rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
   board.begin();
-  // board.begin() включает Vext (на этой плате — низким уровнем, см. docs/stand.md);
-  // экран базовому не нужен.
-  pinMode(PIN_VEXT_EN, OUTPUT);
-  digitalWrite(PIN_VEXT_EN, HIGH);
+  pinMode(PIN_USER_BTN, INPUT_PULLUP);
+  ui.begin(millis());
   uint8_t kek[32];
   bool sec_ok = hwSecurityInit(&sec_status, kek);
   // На базовом allow_erase=false: сбой NVS/HMAC никогда не стирает очередь и не возвращает
@@ -262,6 +327,7 @@ void setup() {
   sm::NetCode net;
   sm::KeyPair kp;
   provisioned_mode = loadSettings(&cfg, &net, &kp);
+  if (provisioned_mode) active_base_id = cfg.base_id;
 
   // ПОРЯДОК: радио — до Serial.begin(). При сбое запуска MeshCore печатает в Serial
   // «ERROR: radio init failed», а до Serial.begin() HWCDC::write ничего не отправляет.
@@ -278,6 +344,7 @@ void setup() {
 
   usb.begin();
   Serial.setTxTimeoutMs(kTxTimeoutMs);
+  last_sof_idx = USB_SERIAL_JTAG.fram_num.sof_frame_index;
   if (!provisioned_mode) return;
 
   static sm::BaseCore base(cfg, kp, *radio, rng, *kv_store, host);
@@ -290,26 +357,31 @@ void setup() {
 }
 
 void loop() {
+  uint32_t now = millis();
   if (fatal_fault) {
-    if ((uint32_t)(millis() - started_ms) >= kRadioRetryMs) ESP.restart();
+    serviceUi(now);
+    if ((uint32_t)(now - started_ms) >= kRadioRetryMs) ESP.restart();
     delay(10);
     return;
   }
   if (!provisioned_mode) {
     serveUsb();
+    serviceUi(millis());
     return;
   }
   if (radio == nullptr) {
-    if ((uint32_t)(millis() - started_ms) >= kRadioRetryMs) ESP.restart();
+    serviceUi(now);
+    if ((uint32_t)(now - started_ms) >= kRadioRetryMs) ESP.restart();
     delay(10);
     return;
   }
   radio->loop();
-  uint32_t now = millis();
+  now = millis();
   host.pump(now);   // свежий now_ до core->tick() (исключает устаревшее taken_at_)
   core->tick(now);
 #if SM_SELFTEST
   selftest(now);
 #endif
   host.pump(millis());
+  serviceUi(millis());
 }

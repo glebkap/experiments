@@ -515,10 +515,15 @@ static void test_random_frames_injected() {
         if (shaped) {
           f[0] = type;
           f[1] = (uint8_t)(n - kHdrLen);
+          // Половине DATA-мусора ставим base_id этого базового (чтобы точно проверить NOSESS),
+          // остальным — чужой base_id (должны молча игнорироваться без NOSESS).
+          if (type == kData) {
+            f[2] = (junk.next() & 1) ? w.bcfg.base_id : (uint8_t)(w.bcfg.base_id ^ 0x5Au);
+          }
         }
         if (junk.next() & 1) {
           w.up.inject(f);
-          if (shaped && type == kData) up_data++;
+          if (shaped && type == kData && f[2] == w.bcfg.base_id) up_data++;
           if (shaped && type == kHs1) up_hs1++;
         } else {
           w.down.inject(f);
@@ -629,7 +634,7 @@ struct SimCfg : CfgHandlers {
   void fillState(JsonObject) override {}
   bool eraseAll() override { return false; }
   bool provisioned() override { return true; }
-  ProvisionResult provisionBase(const uint8_t*, const NetCode&, uint8_t, uint8_t) override {
+  ProvisionResult provisionBase(const uint8_t*, const NetCode&, uint8_t, uint8_t, uint8_t) override {
     return ProvisionResult::Store;
   }
   size_t queuedEvents() override { return d.core->status().queued; }
@@ -899,6 +904,95 @@ static void test_base_stalls_on_unreadable_head_then_resumes() {
   }
 }
 
+// 16. Два активных базовых в одной сети с разными base_id (1 и 2): прибор привязывается
+//     к первому ответившему, второй не шлёт NOSESS и не срывает сеанс; при отключении первого
+//     прибор сам переходит на второй и доставляет новые события без потерь.
+static void test_two_active_bases_different_ids_coexist_and_failover() {
+  uint32_t now = 0;
+  FakeRng key_rng(9001);
+  KeyPair base_kp = keysFromRng(key_rng);
+  FakeRng r1(9002), r2(9003), rd(9004);
+  MemKv kv1, kv2, kvd;
+  TEST_ASSERT_TRUE(BaseCore::initStore(kv1) == BaseCore::InitStore::Ok);
+  TEST_ASSERT_TRUE(BaseCore::initStore(kv2) == BaseCore::InitStore::Ok);
+  FakeHost host1, host2;
+
+  struct CaptureRadio : Radio {
+    std::vector<std::vector<uint8_t>> q;
+    size_t nosess_cnt = 0;
+    bool send(const uint8_t* f, size_t n) override {
+      if (n >= 1 && f[0] == kNoSess) nosess_cnt++;
+      q.emplace_back(f, f + n);
+      return true;
+    }
+  };
+  CaptureRadio up, down1, down2;
+
+  BaseCfg cfg1{1, 1, 1};
+  BaseCfg cfg2{2, 1, 2};
+  BaseCore base1(cfg1, base_kp, down1, r1, kv1, host1);
+  BaseCore base2(cfg2, base_kp, down2, r2, kv2, host2);
+
+  ObjectCfg ocfg = cfgFor(4200);
+  KeyPair dev_kp = keysFromRng(rd);
+  ObjectCore dev(ocfg, dev_kp, base_kp.pub, up, rd, kvd);
+  dev.begin(now);
+  uint16_t mv[INPUT_COUNT];
+  for (size_t i = 0; i < INPUT_COUNT; i++) mv[i] = World::normalMv(ocfg.in[i]);
+
+  bool base1_alive = true;
+  auto pump = [&](uint32_t ms) {
+    uint32_t end = now + ms;
+    while (now < end) {
+      now += 100;
+      auto uq = std::move(up.q);
+      up.q.clear();
+      for (const auto& f : uq) {
+        if (base1_alive) base1.onFrame(f.data(), f.size(), now);
+        base2.onFrame(f.data(), f.size(), now);
+      }
+      auto d1 = std::move(down1.q);
+      down1.q.clear();
+      for (const auto& f : d1) dev.onFrame(f.data(), f.size(), now);
+      auto d2 = std::move(down2.q);
+      down2.q.clear();
+      for (const auto& f : d2) dev.onFrame(f.data(), f.size(), now);
+
+      for (uint8_t i = 0; i < INPUT_COUNT; i++) dev.onSample(i, mv[i], now);
+      dev.tick(now);
+      if (base1_alive) base1.tick(now);
+      base2.tick(now);
+    }
+  };
+
+  // Доставка стартового E305 и тревоги через base1: base2 не шлёт NOSESS и не дублирует.
+  pump(15000);
+  TEST_ASSERT_EQUAL(0, (int)dev.status().queued);
+  TEST_ASSERT_EQUAL(0, (int)down1.nosess_cnt);
+  TEST_ASSERT_EQUAL(0, (int)down2.nosess_cnt);
+  TEST_ASSERT_EQUAL(1, (int)host1.events().size());
+  TEST_ASSERT_EQUAL(0, (int)host2.events().size());
+
+  mv[0] = World::alarmMv(ocfg.in[0]);
+  pump(500);
+  mv[0] = World::normalMv(ocfg.in[0]);
+  pump(10000);
+  TEST_ASSERT_EQUAL(0, (int)dev.status().queued);
+  TEST_ASSERT_EQUAL(0, (int)down2.nosess_cnt);
+  TEST_ASSERT_EQUAL(2, (int)host1.events().size());
+  TEST_ASSERT_EQUAL(0, (int)host2.events().size());
+
+  // Отключаем base1: после быстрых повторов прибор перезнакомится с base2 и доставит новую тревогу.
+  base1_alive = false;
+  mv[1] = World::alarmMv(ocfg.in[1]);
+  pump(500);
+  mv[1] = World::normalMv(ocfg.in[1]);
+  pump(120000);
+  TEST_ASSERT_EQUAL(0, (int)dev.status().queued);
+  TEST_ASSERT_EQUAL(0, (int)down2.nosess_cnt);
+  TEST_ASSERT_EQUAL(1, (int)host2.events().size());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_exactly_once_with_30pct_loss_both_ways);
@@ -917,5 +1011,6 @@ int main(int, char**) {
   RUN_TEST(test_base_stalls_on_unreadable_head_then_resumes);
   RUN_TEST(test_device_queue_lost_four_events_before_first_exchange);
   RUN_TEST(test_erase_and_set_known_device_events_arrive);
+  RUN_TEST(test_two_active_bases_different_ids_coexist_and_failover);
   return UNITY_END();
 }

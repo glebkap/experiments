@@ -3,7 +3,7 @@
 
   smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14
   smcfg.py info PORT
-  smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1
+  smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1 [--base-id 1]
   smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json]
                         [--arm-input N --arm-level high|low] [--drop-queue]
   smcfg.py get PORT
@@ -289,6 +289,8 @@ def cmd_provision_base(a):
         return _fail("--rr: номер приёмника 0…99")
     if not 0 <= a.line <= 9:
         return _fail("--line: номер линии 0…9")
+    if not 0 <= a.base_id <= 255:
+        return _fail("--base-id: ID базовой 0…255")
     try:
         secret_str = _load_secret_arg(a)
     except ValueError as e:
@@ -303,8 +305,10 @@ def cmd_provision_base(a):
         return _fail("неверный код сети: %s" % e)
     if public_key(priv) != net["base_pub"]:
         return _fail("секретный ключ и код сети относятся к разным сетям")
-    return _run(a.port, {"cmd": "provision", "secret": secret_str, "net": a.net, "rr": a.rr, "line": a.line},
-                _explain_provision)
+    req = {"cmd": "provision", "secret": secret_str, "net": a.net, "rr": a.rr, "line": a.line}
+    if a.base_id != 0:
+        req["base_id"] = a.base_id
+    return _run(a.port, req, _explain_provision)
 
 
 def _explain_provision(r):
@@ -428,6 +432,7 @@ def main(argv=None):
     s.add_argument("--net", required=True)
     s.add_argument("--rr", type=int, default=1, help="номер приёмника Sur-Gard, 0…99")
     s.add_argument("--line", type=int, default=1, help="номер линии Sur-Gard, 0…9")
+    s.add_argument("--base-id", type=int, default=0, help="ID базовой станции в сети, 0…255 (для 2+ базовых)")
     s.set_defaults(fn=cmd_provision_base)
 
     s = sub.add_parser("set-object", help="записать настройки объектового прибора")

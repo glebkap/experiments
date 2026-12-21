@@ -1017,6 +1017,7 @@ async function provisionBaseDevice() {
   clearBaseAlerts();
   const secretStr = $("base-secret").value.trim();
   const netStr = $("base-net").value.trim();
+  const baseId = parseInt($("base-id").value, 10);
   const rr = parseInt($("base-rr").value, 10);
   const line = parseInt($("base-line").value, 10);
 
@@ -1036,6 +1037,10 @@ async function provisionBaseDevice() {
     showBaseError("Секретный ключ и код сети относятся к разным сетям.");
     return;
   }
+  if (!Number.isInteger(baseId) || baseId < 0 || baseId > 255) {
+    showBaseError("ID базовой станции должен быть от 0 до 255.");
+    return;
+  }
   if (!Number.isInteger(rr) || rr < 0 || rr > 99) {
     showBaseError("Номер приёмника RR должен быть от 0 до 99.");
     return;
@@ -1050,7 +1055,7 @@ async function provisionBaseDevice() {
 
   try {
     const r = await appState.baseSerial.request(
-      { cmd: "provision", secret: secretStr, net: netStr, rr, line },
+      { cmd: "provision", secret: secretStr, net: netStr, rr, line, base_id: baseId },
       5000
     );
     if (!r || r.ok !== true) {
@@ -1066,7 +1071,7 @@ async function provisionBaseDevice() {
     appState.baseInfo = null;
     updateBaseUI("Настроен (режим Sur-Gard)", "badge-ok");
     showBaseOk(
-      `Базовый прибор настроен (приёмник RR=${String(rr).padStart(2, "0")}, линия L=${line}) и перезапустился в режим Sur-Gard. ` +
+      `Базовый прибор настроен (ID=${baseId}, приёмник RR=${String(rr).padStart(2, "0")}, линия L=${line}) и перезапустился в режим Sur-Gard. ` +
       `Подключите его по USB к ПК с Центром охраны (источник Sur-Gard, 38400 7E1).`
     );
   } catch (e) {

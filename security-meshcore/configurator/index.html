@@ -324,6 +324,10 @@
 
         <div class="grid-3 mt-sm">
           <label class="field">
+            <span>ID базовой станции (0–255)</span>
+            <input type="number" id="base-id" min="0" max="255" value="1">
+          </label>
+          <label class="field">
             <span>Номер приёмника Sur-Gard (RR, 0–99)</span>
             <input type="number" id="base-rr" min="0" max="99" value="1">
           </label>
@@ -332,6 +336,9 @@
             <input type="number" id="base-line" min="0" max="9" value="1">
           </label>
         </div>
+        <p class="muted small mt-sm">
+          Если в одной радиосети одновременно работают несколько базовых станций, задайте каждой свой уникальный ID (0–255) — он отображается на экране базовой и не даёт базам срывать сеансы друг друга.
+        </p>
 
         <div class="alert alert-danger hidden mt-sm" id="base-action-error" role="alert"></div>
         <div class="alert alert-ok hidden mt-sm" id="base-action-ok" role="status"></div>

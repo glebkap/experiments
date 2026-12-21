@@ -75,6 +75,8 @@ void SurgardLink::send(uint16_t object, const Event& e) {
 
 bool SurgardLink::tick(uint32_t now) {
   bool confirmed = rejected_;
+  last_confirmed_by_ack_ = false;
+  if (rejected_) error_count_++;
   rejected_ = false;
   if (fresh_) {
     sent_at_ = now;
@@ -87,20 +89,33 @@ bool SurgardLink::tick(uint32_t now) {
       if (c == ACK) {
         state_ = IDLE;
         confirmed = true;
+        last_confirmed_by_ack_ = true;
+        ever_ack_ = true;
+        last_ack_ms_ = now;
         nak = false;
       } else if (c == NAK) {
         nak = true;
+        error_count_++;
       }
     } else if (state_ == HB_WAIT) {
-      if (c == ACK || c == NAK) state_ = IDLE;  // ответ на контроль связи не повторяется
+      if (c == ACK) {
+        state_ = IDLE;
+        ever_ack_ = true;
+        last_ack_ms_ = now;
+      } else if (c == NAK) {
+        state_ = IDLE;  // ответ на контроль связи не повторяется
+        error_count_++;
+      }
     }
     // в IDLE байты отбрасываются
   }
   if (state_ == EVENT && nak) writeLine(pending_, now);
 
   if (state_ == EVENT && (uint32_t)(now - sent_at_) >= REPLY_MS) {
+    error_count_++;
     writeLine(pending_, now);
   } else if (state_ == HB_WAIT && (uint32_t)(now - sent_at_) >= REPLY_MS) {
+    error_count_++;
     state_ = IDLE;
   }
 

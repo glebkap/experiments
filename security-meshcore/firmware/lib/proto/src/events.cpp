@@ -141,6 +141,14 @@ bool EventQueue::latestMatches(uint8_t qual, uint16_t code, uint8_t part, uint16
   return false;
 }
 
+uint32_t EventQueue::findLatestEvno(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) const {
+  for (size_t i = count_; i > 0; i--) {
+    const Event& p = q_[i - 1];
+    if (p.code == code && p.part == part && p.zone == zone) return p.qual == qual ? p.evno : 0;
+  }
+  return 0;
+}
+
 uint32_t EventQueue::push(uint8_t qual, uint16_t code, uint8_t part, uint16_t zone) {
   if (last_ >= kLastEvno) return 0;
   // Повтор последнего недоставленного состояния зоны не ставится (решение владельца от

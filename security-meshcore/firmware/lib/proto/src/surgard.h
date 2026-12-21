@@ -35,6 +35,14 @@ class SurgardLink {
   // true — отправленное событие подтверждено (0x06) или отброшено как негодное; один раз на событие.
   bool tick(uint32_t now_ms);
 
+  // Телеметрия связи с ЦО для экрана базового прибора.
+  static constexpr uint32_t kLinkOkWindowMs = 75000;  // 2.5 периода heartbeat (30 с)
+  bool everAck() const { return ever_ack_; }
+  bool scOk(uint32_t now_ms) const { return ever_ack_ && (uint32_t)(now_ms - last_ack_ms_) < kLinkOkWindowMs; }
+  uint32_t lastAckMs() const { return last_ack_ms_; }
+  uint32_t errorCount() const { return error_count_; }
+  bool lastConfirmedByAck() const { return last_confirmed_by_ack_; }
+
  private:
   enum State : uint8_t { IDLE, EVENT, HB_WAIT };
   void writeLine(const uint8_t* line, uint32_t now);
@@ -45,8 +53,12 @@ class SurgardLink {
   bool fresh_ = false;      // событие отправлено, таймер стартует с ближайшего tick
   bool rejected_ = false;   // негодное событие, ближайший tick вернёт true
   bool hb_started_ = false;
+  bool ever_ack_ = false;
+  bool last_confirmed_by_ack_ = false;
   uint32_t sent_at_ = 0;    // момент последней записи (события или контроля связи)
   uint32_t last_hb_ = 0;
+  uint32_t last_ack_ms_ = 0;
+  uint32_t error_count_ = 0;
   uint8_t pending_[SG_LINE_LEN];
 };
 

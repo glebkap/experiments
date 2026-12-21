@@ -65,16 +65,20 @@ class BaseSessions {
  public:
   static constexpr size_t kMaxSessions = 64;
 
-  // capacity приводится к 1…64.
-  BaseSessions(const KeyPair& base, Rng& rng, size_t capacity = kMaxSessions);
+  // capacity приводится к 1…64. base_id кладётся в sid[0]; чужие DATA (sid[0] != base_id)
+  // игнорируются без NOSESS, чтобы несколько базовых в одной сети не срывали сеансы друг друга.
+  BaseSessions(const KeyPair& base, Rng& rng, size_t capacity = kMaxSessions, uint8_t base_id = 0);
   ~BaseSessions();
   BaseSessions(const BaseSessions&) = delete;
   BaseSessions& operator=(const BaseSessions&) = delete;
+  uint8_t baseId() const { return base_id_; }
 
   enum class Rx { Ignored, Reply, Data };
-  // Reply: в out готовый кадр HS2 или NOSESS, длина в *out_len.
+  // Reply: в out готовый кадр HS2 или NOSESS, длина в *out_len; для HS1 (out[0]==kHs2)
+  // при ненулевом hs1_pub копирует 32-байтный открытый ключ прибора.
   // Data: в pt (не меньше kMaxPlain байт) открытый текст, в d — чей он.
-  Rx onFrame(const uint8_t* f, size_t n, uint8_t* out, size_t* out_len, uint8_t* pt, RxData* d);
+  Rx onFrame(const uint8_t* f, size_t n, uint8_t* out, size_t* out_len, uint8_t* pt, RxData* d,
+             uint8_t* hs1_pub = nullptr);
   // Кадр ACK для рабочего сеанса sid; 0, если сеанса нет или actr исчерпан.
   size_t sealAck(uint32_t sid, uint32_t evno, uint8_t* out);
 #ifdef UNIT_TEST
@@ -93,7 +97,7 @@ class BaseSessions {
     uint64_t stamp;      // момент последнего использования
   };
 
-  Rx onHs1(const Frame& fr, uint8_t* out, size_t* out_len);
+  Rx onHs1(const Frame& fr, uint8_t* out, size_t* out_len, uint8_t* hs1_pub);
   Rx onData(const uint8_t* f, const Frame& fr, uint8_t* out, size_t* out_len, uint8_t* pt,
             RxData* d);
   int find(const uint8_t sid[4]) const;
@@ -103,6 +107,7 @@ class BaseSessions {
   KeyPair base_;
   Rng& rng_;
   size_t cap_;
+  uint8_t base_id_;
   uint64_t clock_;
   Slot slots_[kMaxSessions];
 };

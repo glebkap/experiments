@@ -94,7 +94,18 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
   }
   mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_DATA, ch_, frame, n);
   if (pkt == nullptr) return false;
-  sendFlood(pkt);
+  // При нескольких базовых в одной сети ответ HS2 отправляем со случайной задержкой 0..400 мс,
+  // чтобы их ответы на широковещательный HS1 не сталкивались одновременно в эфире.
+  uint32_t delay_ms = 0;
+  if (frame[0] == sm::kHs2) {
+    uint8_t rnd[2];
+    if (rng_ != nullptr)
+      rng_->fill(rnd, sizeof rnd);
+    else
+      esp_fill_random(rnd, sizeof rnd);
+    delay_ms = (uint32_t)((unsigned)rnd[0] | ((unsigned)rnd[1] << 8)) % 401u;
+  }
+  sendFlood(pkt, delay_ms);
   return true;
 }
 
@@ -147,6 +158,8 @@ void MeshTransport::onFrame(void (*cb)(const uint8_t* f, size_t n, void* ctx), v
 
 int16_t MeshTransport::lastRssi() const { return rssi_; }
 
+int16_t MeshTransport::lastSnrDb10() const { return snr_db10_; }
+
 uint32_t MeshTransport::fastRetryMs() const { return fast_retry_ms_; }
 
 bool MeshTransport::allowPacketForward(const mesh::Packet*) { return false; }
@@ -165,5 +178,8 @@ void MeshTransport::onGroupDataRecv(mesh::Packet*, uint8_t type, const mesh::Gro
                                     uint8_t* data, size_t len) {
   if (type != PAYLOAD_TYPE_GRP_DATA) return;
   rssi_ = (int16_t)radio_driver.getLastRSSI();
+  float snr = radio_driver.getLastSNR();
+  snr_db10_ = (int16_t)(snr >= 0.0f ? (snr * 10.0f + 0.5f) : (snr * 10.0f - 0.5f));
+  has_rx_ = true;
   if (cb_ != nullptr) cb_(data, len, ctx_);
 }

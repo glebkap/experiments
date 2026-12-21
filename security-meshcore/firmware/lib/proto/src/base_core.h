@@ -37,14 +37,47 @@
 namespace sm {
 
 struct BaseCfg {
-  uint8_t rr;
-  uint8_t line;
+  uint8_t rr = 0;
+  uint8_t line = 0;
+  uint8_t base_id = 0;  // 0..255; кладётся в sid[0] для разграничения нескольких базовых в сети
+};
+
+struct BaseStatsSnapshot {
+  uint32_t received;
+  uint32_t duplicates;
+  uint32_t sent_to_sc;
+  uint32_t sc_errors;
+  uint32_t radio_errors;
+};
+
+struct BaseEventView {
+  uint16_t object;
+  uint8_t qual;
+  uint16_t code;
+  uint8_t part;
+  uint16_t zone;
+  int16_t rssi;
+  bool has_rssi;
+  bool sc_acked;
+};
+
+struct RfPacketEntry {
+  uint16_t object;   // 0 — HS1 от ещё незнакомого прибора
+  int16_t rssi;
+  int16_t snr_db10;  // десятые дБ (напр. +75 = +7.5 dB)
+  uint32_t rx_ms;
+  bool is_hs1;
 };
 
 class BaseCore {
  public:
   static constexpr size_t kMaxTable = 512;
   static constexpr size_t kMaxQueue = 1000;
+  static constexpr size_t kEventLogCap = 10;
+  static constexpr size_t kRfLogCap = 8;
+  static constexpr size_t kStatsHours = 24;
+  static constexpr uint32_t kHourMs = 3600000u;
+  static constexpr uint32_t kDayMs = 86400000u;
 
   // Ёмкости приводятся к 1…kMaxTable и 1…kMaxQueue. Таблица и очередь восстанавливаются из kv.
   BaseCore(const BaseCfg& cfg, const KeyPair& base, Radio& radio, Rng& rng, KvStore& kv,
@@ -60,18 +93,25 @@ class BaseCore {
   BaseCore& operator=(const BaseCore&) = delete;
 
   void onFrame(const uint8_t* f, size_t n, uint32_t now_ms);
+  void onFrame(const uint8_t* f, size_t n, uint32_t now_ms, int16_t rssi, int16_t snr_db10);
   void tick(uint32_t now_ms);
   bool injectForSelftest(uint16_t object, const Event& e);  // только для сборки SM_SELFTEST и тестов
   size_t queued() const { return (size_t)(tail_ - head_); }
-  // Голова непустой очереди не читается (нет ключа, ошибка чтения, неверная длина): голова не
-  // пропускается, qh не меняется. Пока остановлен — в ЦО ничего (ни событий, ни контроля
-  // связи), кадры приборов не обрабатываются (ни HS2, ни таблицы, ни ACK); голова
-  // перечитывается не чаще раза в секунду, прочиталась — работа продолжается по порядку.
-  // Остановка, найденная при запуске (load), действует так же. То же при запуске, если qh нет,
-  // не читается, неверной длины или негоден (длина очереди больше ёмкости): очередь
-  // неизвестна, qh перечитывается раз в секунду; пока он неизвестен, enqueue и
-  // injectForSelftest отказывают без записи в хранилище.
   bool stalled() const { return stalled_; }
+
+  // Телеметрия и журналы для OLED-экранов базового прибора.
+  bool scOk(uint32_t now_ms) const { return !stalled_ && link_.scOk(now_ms); }
+  bool scEverAck() const { return link_.everAck(); }
+  size_t devices24h(uint32_t now_ms) const;
+  BaseStatsSnapshot stats24h(uint32_t now_ms) const;
+  size_t eventLogCount() const { return ev_log_count_; }
+  // idx = 0 — самое свежее событие.
+  bool eventLogAt(size_t idx, BaseEventView* out) const;
+  size_t rfLogCount() const { return rf_log_count_; }
+  // idx = 0 — самый свежий пакет.
+  bool rfLogAt(size_t idx, RfPacketEntry* out) const;
+  uint32_t rfRxCount() const { return rf_rx_count_; }
+  void noteRadioError(uint32_t now_ms);
 #ifdef UNIT_TEST
   void debugSetSessionActr(uint32_t sid, uint32_t v) { sessions_.debugSetActr(sid, v); }  // только для тестов
 #endif
@@ -80,14 +120,30 @@ class BaseCore {
   struct Dev {
     bool used;
     bool dirty;          // запись d не удалась, RAM новее хранилища
+    bool seen_live;      // был на связи в текущем запуске (в пределах 24 ч)
     uint8_t pub[32];
     uint16_t object;
     uint32_t last_evno;
     uint32_t seen;
     uint32_t epoch;
+    uint32_t last_rx_ms;
   };
 
-  void onReport(const RxData& d, const uint8_t* pt);
+  struct EvLogRec {
+    uint32_t queue_seq;
+    uint16_t object;
+    uint8_t qual;
+    uint16_t code;
+    uint8_t part;
+    uint16_t zone;
+    int16_t rssi;
+    bool has_rssi;
+  };
+
+  void onFrameImpl(const uint8_t* f, size_t n, uint32_t now_ms, bool has_rf, int16_t rssi,
+                   int16_t snr_db10);
+  void onReport(const RxData& d, const uint8_t* pt, uint32_t now_ms, bool has_rf, int16_t rssi,
+                int16_t snr_db10);
   int findDev(const uint8_t pub[32]) const;
   size_t pickSlot() const;                 // свободная или с наименьшим seen
   void compactSeen();                      // перенумерация seen перед переполнением uint32_t
@@ -99,8 +155,12 @@ class BaseCore {
   void loadDevs();                         // таблица приборов из kv (с дедупликацией pub)
   void stall(uint32_t now_ms);
   uint32_t slot(uint32_t n) const;        // ячейка кольца очереди: n % queue_cap_
-  void sendAck(uint32_t sid, uint32_t evno);
+  void sendAck(uint32_t sid, uint32_t evno, uint32_t now_ms);
   void load();
+  void advanceStats(uint32_t now_ms);
+  void pruneDevices24h(uint32_t now_ms);
+  void logEvent(uint32_t queue_seq, uint16_t object, const Event& e, bool has_rssi, int16_t rssi);
+  void logRf(uint16_t object, int16_t rssi, int16_t snr_db10, uint32_t now_ms, bool is_hs1);
 
   BaseCfg cfg_;
   Radio& radio_;
@@ -117,6 +177,26 @@ class BaseCore {
   bool retry_armed_ = false;   // retry_ms_ задан (остановка при load — первая попытка на первом tick)
   uint32_t retry_ms_ = 0;
   Dev devs_[kMaxTable];
+
+  // Скользящая статистика за 24 часа (почасовые бакеты).
+  BaseStatsSnapshot buckets_[kStatsHours];
+  size_t bucket_idx_ = 0;
+  bool stats_clock_init_ = false;
+  uint32_t bucket_start_ms_ = 0;
+  uint32_t last_sc_err_count_ = 0;
+  bool prune_init_ = false;
+  uint32_t last_prune_ms_ = 0;
+
+  // Кольцевой журнал последних 10 событий.
+  EvLogRec ev_log_[kEventLogCap];
+  size_t ev_log_next_ = 0;
+  size_t ev_log_count_ = 0;
+
+  // Кольцевой буфер мониторинга радиоэфира.
+  RfPacketEntry rf_log_[kRfLogCap];
+  size_t rf_log_next_ = 0;
+  size_t rf_log_count_ = 0;
+  uint32_t rf_rx_count_ = 0;
 };
 
 }  // namespace sm

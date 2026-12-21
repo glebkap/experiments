@@ -25,7 +25,7 @@ struct StubHandlers : CfgHandlers {
   bool is_prov = false;
   uint8_t prov_priv[32];
   NetCode prov_net;
-  uint8_t prov_rr = 0, prov_line = 0;
+  uint8_t prov_rr = 0, prov_line = 0, prov_base_id = 0;
   bool fail_store = false;
   bool not_empty = false;            // provisionBase: в хранилище очередь прежней настройки
   size_t queued = 0;                 // события в очереди прибора
@@ -72,11 +72,12 @@ struct StubHandlers : CfgHandlers {
   bool eraseAll() override { erases++; have_obj = false; have_key = false; return !fail_store; }
   bool provisioned() override { prov_checks++; return is_prov; }
   ProvisionResult provisionBase(const uint8_t priv[32], const NetCode& n, uint8_t rr,
-                                uint8_t line) override {
+                                uint8_t line, uint8_t base_id) override {
     provs++;
     if (not_empty) return ProvisionResult::NotEmpty;
     if (fail_store) return ProvisionResult::Store;
-    memcpy(prov_priv, priv, 32); prov_net = n; prov_rr = rr; prov_line = line; is_prov = true;
+    memcpy(prov_priv, priv, 32); prov_net = n; prov_rr = rr; prov_line = line;
+    prov_base_id = base_id; is_prov = true;
     return ProvisionResult::Ok;
   }
   size_t queuedEvents() override { queries++; return queued; }
@@ -385,9 +386,12 @@ void test_state_and_erase() {
 }
 
 static std::string provReq(const std::string& secret, const std::string& net, const char* rr = "1",
-                           const char* line = "1") {
-  return "{\"cmd\":\"provision\",\"secret\":\"" + secret + "\",\"net\":\"" + net + "\",\"rr\":" + rr +
-         ",\"line\":" + line + "}";
+                           const char* line = "1", const char* base_id = nullptr) {
+  std::string s = "{\"cmd\":\"provision\",\"secret\":\"" + secret + "\",\"net\":\"" + net +
+                  "\",\"rr\":" + rr + ",\"line\":" + line;
+  if (base_id != nullptr) s += std::string(",\"base_id\":") + base_id;
+  s += "}";
+  return s;
 }
 
 void test_provision_only_once() {
@@ -398,9 +402,15 @@ void test_provision_only_once() {
   TEST_ASSERT_EQUAL_MEMORY(kPriv, h.prov_priv, 32);
   TEST_ASSERT_EQUAL_UINT8(12, h.prov_rr);
   TEST_ASSERT_EQUAL_UINT8(3, h.prov_line);
+  TEST_ASSERT_EQUAL_UINT8(0, h.prov_base_id);
   TEST_ASSERT_EQUAL_UINT32(868950, h.prov_net.freq_khz);
   assertErr(h, provReq(secretStr(), netStr()), "provisioned", true);
   TEST_ASSERT_EQUAL(1, h.provs);
+
+  StubHandlers h2;
+  JsonDocument d2 = reply(h2, provReq(secretStr(), netStr(), "4", "2", "7"), true);
+  TEST_ASSERT_TRUE(d2["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_UINT8(7, h2.prov_base_id);
 }
 
 void test_provision_checks() {
@@ -416,6 +426,9 @@ void test_provision_checks() {
   assertErr(h, provReq(s, netStr(), "100"), "bad_cfg:rr", true);
   assertErr(h, provReq(s, netStr(), "1", "10"), "bad_cfg:line", true);
   assertErr(h, provReq(s, netStr(), "1", "-1"), "bad_cfg:line", true);
+  assertErr(h, provReq(s, netStr(), "1", "1", "256"), "bad_cfg:base_id", true);
+  assertErr(h, provReq(s, netStr(), "1", "1", "-1"), "bad_cfg:base_id", true);
+  assertErr(h, provReq(s, netStr(), "1", "1", "\"1\""), "bad_cfg:base_id", true);
   h.fail_store = true;
   assertErr(h, provReq(s, netStr()), "store", true);
   TEST_ASSERT_FALSE(h.is_prov);

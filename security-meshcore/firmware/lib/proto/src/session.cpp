@@ -95,8 +95,8 @@ size_t ObjectSession::sealData(const uint8_t* pt, size_t n, uint8_t* out) {
 
 // ---------------- BaseSessions ----------------
 
-BaseSessions::BaseSessions(const KeyPair& base, Rng& rng, size_t capacity)
-    : base_(base), rng_(rng), cap_(capacity), clock_(0) {
+BaseSessions::BaseSessions(const KeyPair& base, Rng& rng, size_t capacity, uint8_t base_id)
+    : base_(base), rng_(rng), cap_(capacity), base_id_(base_id), clock_(0) {
   if (cap_ < 1) cap_ = 1;
   if (cap_ > kMaxSessions) cap_ = kMaxSessions;
   for (size_t i = 0; i < kMaxSessions; i++) freeSlot(i);
@@ -138,15 +138,17 @@ size_t BaseSessions::pickSlot() {
 }
 
 BaseSessions::Rx BaseSessions::onFrame(const uint8_t* f, size_t n, uint8_t* out,
-                                       size_t* out_len, uint8_t* pt, RxData* d) {
+                                       size_t* out_len, uint8_t* pt, RxData* d,
+                                       uint8_t* hs1_pub) {
   Frame fr;
   if (!parseFrame(f, n, &fr)) return Rx::Ignored;
-  if (fr.type == kHs1) return onHs1(fr, out, out_len);
+  if (fr.type == kHs1) return onHs1(fr, out, out_len, hs1_pub);
   if (fr.type == kData) return onData(f, fr, out, out_len, pt, d);
   return Rx::Ignored;   // HS2, ACK, NOSESS
 }
 
-BaseSessions::Rx BaseSessions::onHs1(const Frame& fr, uint8_t* out, size_t* out_len) {
+BaseSessions::Rx BaseSessions::onHs1(const Frame& fr, uint8_t* out, size_t* out_len,
+                                     uint8_t* hs1_pub) {
   uint8_t e_priv[32];
   uint8_t prologue[kPrologueLen + 4];
   rng_.fill(e_priv, 32);
@@ -164,7 +166,8 @@ BaseSessions::Rx BaseSessions::onHs1(const Frame& fr, uint8_t* out, size_t* out_
   int tries = 0;
   do {
     if (tries++ == kSidTries) return Rx::Ignored;   // неисправный генератор
-    rng_.fill(sid, 4);
+    rng_.fill(sid + 1, 3);
+    sid[0] = base_id_;
   } while (find(sid) >= 0);
 
   if (hs.writeMsg2(sid, 4, out + kHdrLen + 4) != kMsg2Len) return Rx::Ignored;
@@ -183,11 +186,14 @@ BaseSessions::Rx BaseSessions::onHs1(const Frame& fr, uint8_t* out, size_t* out_
   out[1] = (uint8_t)kHs2Body;
   memcpy(out + kHdrLen, fr.body, 4);   // hs_id
   *out_len = kHdrLen + kHs2Body;
+  if (hs1_pub != nullptr) memcpy(hs1_pub, dev_pub, 32);
   return Rx::Reply;
 }
 
 BaseSessions::Rx BaseSessions::onData(const uint8_t* f, const Frame& fr, uint8_t* out,
                                       size_t* out_len, uint8_t* pt, RxData* d) {
+  // Кадр DATA принадлежит другой базовой станции в той же сети — игнорируем без NOSESS.
+  if (fr.body[0] != base_id_) return Rx::Ignored;
   int idx = find(fr.body);
   if (idx < 0) {
     *out_len = buildNoSess(fr.body, out);
