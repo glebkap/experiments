@@ -1,0 +1,60 @@
+{
+  "object": {
+    "version": "0.1.0",
+    "files": [
+      {
+        "address": "0x0",
+        "path": "object/bootloader.bin",
+        "size": 15104,
+        "sha256": "2a71d69b471e20c2bac7fb469f3c6a807b3ebee780e348e5889db0da849ca363"
+      },
+      {
+        "address": "0x8000",
+        "path": "object/partitions.bin",
+        "size": 3072,
+        "sha256": "6a483ff0652989bd850c8c4debc28c093f0eb487b0f2fe82e5eed78d7a2aade1"
+      },
+      {
+        "address": "0xe000",
+        "path": "object/boot_app0.bin",
+        "size": 8192,
+        "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+      },
+      {
+        "address": "0x10000",
+        "path": "object/firmware.bin",
+        "size": 579632,
+        "sha256": "024fd3d2a963df9241cca63e2ae3da979dd2a73d0be95aa3d0db42bf5fbf665d"
+      }
+    ]
+  },
+  "base": {
+    "version": "0.1.0",
+    "files": [
+      {
+        "address": "0x0",
+        "path": "base/bootloader.bin",
+        "size": 15104,
+        "sha256": "2a71d69b471e20c2bac7fb469f3c6a807b3ebee780e348e5889db0da849ca363"
+      },
+      {
+        "address": "0x8000",
+        "path": "base/partitions.bin",
+        "size": 3072,
+        "sha256": "6a483ff0652989bd850c8c4debc28c093f0eb487b0f2fe82e5eed78d7a2aade1"
+      },
+      {
+        "address": "0xe000",
+        "path": "base/boot_app0.bin",
+        "size": 8192,
+        "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+      },
+      {
+        "address": "0x10000",
+        "path": "base/firmware.bin",
+        "size": 571888,
+        "sha256": "5d94e48e7854fd37e3ccccbc9d437b52a9e84960d311bd23ab32c52b650f8834"
+      }
+    ]
+  }
+}

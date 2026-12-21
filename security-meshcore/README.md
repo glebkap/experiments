@@ -122,22 +122,46 @@ tools/remote.sh python ../tools/sc_sim.py /dev/ttyACM0 --duration 70 --json
 
 Подробности стенда и результаты проверок — в [docs/stand.md](docs/stand.md).
 
-## Веб-конфигуратор (macOS / Linux / Windows)
+## Веб-конфигуратор и распространение (macOS / Linux / Windows)
 
-Каталог `configurator/` — статическая веб-страница без серверной части (Web Serial API +
-локальный `esptool-js`, работает в Google Chrome и Microsoft Edge без интернета): создание сети,
-прошивка `object`/`base`, настройка режимов охраны и 7 входов с колонкой «Сейчас» в реальном
-времени.
+Каталог `configurator/` — самодостаточное статическое веб-приложение (Web Serial API +
+локальный `esptool-js` + собранные прошивки в `configurator/firmware/`). Работает полностью
+офлайн в **Google Chrome** или **Microsoft Edge**.
+
+### Пересборка прошивок (для разработчика)
 
 ```
 cd configurator
-./build_fw.sh             # собрать образы object/base через tools/remote.sh (videoRed) и обновить firmware/manifest.json
-python3 serve.py          # открыть http://127.0.0.1:8765 в Chrome/Edge
+./build_fw.sh             # собрать образы object/base и обновить firmware/manifest.json
 node --test tests/*.test.mjs
 ```
 
-Для раздачи по сети каталог `configurator/` (вместе с собранным `firmware/`) можно выложить
-на любой HTTPS-сервер или передать папкой для запуска `python3 serve.py`.
+### Как распространять
+
+Передайте инженерам/техникам каталог `configurator/` целиком (ZIP-архивом, на флешке или
+выложите на любой внутренний **HTTPS**-сервер — для Web Serial нужен либо `https://`, либо
+локальный `http://127.0.0.1`).
+
+Что входит в раздаваемый комплект `configurator/`:
+- `index.html`, `styles.css`, `js/`, `vendor/` — интерфейс и `esptool-js`;
+- `firmware/manifest.json`, `firmware/object/*.bin`, `firmware/base/*.bin` — готовые образы;
+- `start-windows.bat` + `serve.ps1` — запуск на Windows без установки Python;
+- `serve.py` — запуск на macOS / Linux / Windows (если есть Python 3).
+
+### Запуск у пользователя
+
+- **Windows (ничего ставить не нужно):** двойной клик по `start-windows.bat` — запустится
+  локальный сервер `http://127.0.0.1:8765` и откроется браузер (нужны Chrome или Edge).
+- **macOS / Linux:** выполнить `python3 serve.py` в каталоге `configurator/` и открыть
+  `http://127.0.0.1:8765` в Chrome или Edge.
+- **С HTTPS-сервера:** просто открыть URL страницы в Chrome/Edge; локальный запуск не нужен.
+
+**Безопасность при распространении:**
+- Техникам вместе с конфигуратором передавайте только **код сети (`SMN1-…`)** — он не секретен.
+- **Секретный ключ (`SMS1-…`)** храните отдельно у администратора и используйте только при
+  первичной настройке базовых приборов (каждой активной базе в одной сети задайте уникальный
+  **ID базовой станции 0–255**).
+- Каталог `configurator/tests/` и скрипт `build_fw.sh` при упаковке архива можно не включать.
 
 ## Этап 3 (сон и защита хранилища)
 
