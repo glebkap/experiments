@@ -36,12 +36,12 @@ archives: all
 	[(lambda name: (lambda z: ([z.write(os.path.join(r, fn), os.path.relpath(os.path.join(r, fn), "configurator")) for r, _, fs in os.walk(os.path.join("configurator", name)) for fn in sorted(fs) if "__pycache__" not in r and not fn.endswith(".pyc")], z.close()))(zipfile.ZipFile(os.path.join(dist, f"{name}-v{ver}.zip"), "w", zipfile.ZIP_DEFLATED)))(n) for n in ("base_configurator", "object_configurator")]; \
 	print(f"Archives ready:\n  {dist}/base_configurator-v{ver}.zip\n  {dist}/object_configurator-v{ver}.zip")' "$$VER" "$(DIST_DIR)"
 
-# Запуск объектового конфигуратора на Linux/macOS через uv
-run-object:
+# Запуск объектового конфигуратора на Linux/macOS через uv (зависит от make all)
+run-object: all
 	$(UV) run --no-project python configurator/object_configurator/serve.py $(ARGS)
 
-# Запуск базового конфигуратора на Linux/macOS через uv
-run-base:
+# Запуск базового конфигуратора на Linux/macOS через uv (зависит от make all)
+run-base: all
 	$(UV) run --no-project python configurator/base_configurator/serve.py $(ARGS)
 
 # Запуск всех модульных тестов (C++ native, Python tools, JS configurator)

@@ -10,6 +10,8 @@ import {
   radioWarnings,
   formatNetSummary,
   formatTxPowerLabel,
+  TX_POWER_MIN_DBM,
+  TX_POWER_MAX_DBM,
   TX_POWER_OPTIONS,
 } from "./netcode.js";
 import {
@@ -73,8 +75,24 @@ function populateTxSelect(sel, defaultDbm = 14) {
 
 function setTxSelectValue(sel, dbm) {
   if (!sel || !Number.isInteger(dbm)) return;
-  const clamped = Math.max(-9, Math.min(22, dbm));
+  const clamped = Math.max(TX_POWER_MIN_DBM, Math.min(TX_POWER_MAX_DBM, dbm));
   sel.value = String(clamped);
+}
+
+function renderRadioWarnings(el, freqKhz, txDbm) {
+  if (!el) return;
+  const warns = Number.isFinite(freqKhz) && Number.isFinite(txDbm) ? radioWarnings({ freqKhz, txDbm }) : [];
+  if (warns.length > 0) {
+    el.textContent = "";
+    for (const w of warns) {
+      const d = document.createElement("div");
+      d.textContent = w;
+      el.appendChild(d);
+    }
+    el.classList.remove("hidden");
+  } else {
+    el.classList.add("hidden");
+  }
 }
 
 function init() {
@@ -182,8 +200,10 @@ function applyNetcode(raw, persist = true) {
   if (baseNet && (!appState.baseNetEdited || !baseNet.value.trim())) {
     baseNet.value = trimmed;
     setTxSelectValue($("base-tx"), parsed.txDbm);
+    renderRadioWarnings($("base-radio-warnings"), parsed.freqKhz, parsed.txDbm);
   }
   setTxSelectValue($("cfg-tx"), parsed.txDbm);
+  renderRadioWarnings($("cfg-radio-warnings"), parsed.freqKhz, parsed.txDbm);
   if ($("tab-object")) updateObjectButtons();
 }
 
@@ -273,6 +293,15 @@ function setupObjectTab() {
     const show = e.target.checked;
     document.querySelectorAll(".adv-col").forEach((el) => el.classList.toggle("hidden", !show));
   });
+
+  const updateObjWarnings = () => {
+    if (!$("cfg-tx")) return;
+    const freqKhz = appState.netParsed ? appState.netParsed.freqKhz : 868950;
+    const txDbm = parseStrictInt($("cfg-tx").value);
+    renderRadioWarnings($("cfg-radio-warnings"), freqKhz, txDbm);
+  };
+  $("cfg-tx")?.addEventListener("change", updateObjWarnings);
+  updateObjWarnings();
 }
 
 function updateObjectConnectionUI(text, badgeClass) {
@@ -513,6 +542,7 @@ async function readObjectConfig() {
     }
     if (deviceNet) {
       setTxSelectValue($("cfg-tx"), deviceNet.txDbm);
+      renderRadioWarnings($("cfg-radio-warnings"), deviceNet.freqKhz, deviceNet.txDbm);
     }
     if (r.cfg) {
       appState.objCfg = cloneCfg(r.cfg);
@@ -681,11 +711,10 @@ async function saveObjectConfig(dropQueue) {
   }
 
   let netToSend = appState.netcode;
-  const txEl = $("cfg-tx");
-  if (txEl) {
-    const txDbm = parseStrictInt(txEl.value);
-    if (!Number.isInteger(txDbm) || txDbm < -9 || txDbm > 22) {
-      showObjError("Выберите корректную мощность передатчика (−9…22 дБм).");
+  if ($("cfg-tx")) {
+    const txDbm = parseStrictInt($("cfg-tx").value);
+    if (!Number.isInteger(txDbm) || txDbm < TX_POWER_MIN_DBM || txDbm > TX_POWER_MAX_DBM) {
+      showObjError(`Выберите корректную мощность передатчика (${TX_POWER_MIN_DBM}…${TX_POWER_MAX_DBM} дБм).`);
       return;
     }
     netToSend = formatNetcode({ ...appState.netParsed, txDbm });
@@ -970,6 +999,17 @@ function setupBaseTab() {
   $("btn-base-flash").addEventListener("click", flashBaseFromBundle);
   $("btn-base-flash-manual").addEventListener("click", flashBaseManual);
   $("btn-base-provision").addEventListener("click", provisionBaseDevice);
+  const updateBaseWarnings = () => {
+    const txDbm = parseStrictInt($("base-tx")?.value || "");
+    let freqKhz = 868950;
+    try {
+      freqKhz = parseNetcode($("base-net").value.trim()).freqKhz;
+    } catch {
+      if (appState.netParsed) freqKhz = appState.netParsed.freqKhz;
+    }
+    renderRadioWarnings($("base-radio-warnings"), freqKhz, txDbm);
+  };
+
   $("base-net").addEventListener("input", () => {
     appState.baseNetEdited = true;
     try {
@@ -978,7 +1018,10 @@ function setupBaseTab() {
     } catch {
       // неполный ввод
     }
+    updateBaseWarnings();
   });
+  $("base-tx")?.addEventListener("change", updateBaseWarnings);
+  updateBaseWarnings();
 
   $("btn-toggle-secret").addEventListener("click", () => {
     const inp = $("base-secret");
@@ -1219,15 +1262,15 @@ async function provisionBaseDevice() {
 
   let netToSend = netStr;
   let txDbm = parsedNet.txDbm;
-  const baseTxEl = $("base-tx");
-  if (baseTxEl) {
-    txDbm = parseStrictInt(baseTxEl.value);
-    if (!Number.isInteger(txDbm) || txDbm < -9 || txDbm > 22) {
-      showBaseError("Выберите корректную мощность передатчика (−9…22 дБм).");
+  if ($("base-tx")) {
+    txDbm = parseStrictInt($("base-tx").value);
+    if (!Number.isInteger(txDbm) || txDbm < TX_POWER_MIN_DBM || txDbm > TX_POWER_MAX_DBM) {
+      showBaseError(`Выберите корректную мощность передатчика (${TX_POWER_MIN_DBM}…${TX_POWER_MAX_DBM} дБм).`);
       return;
     }
     netToSend = formatNetcode({ ...parsedNet, txDbm });
   }
+  const summaryNet = parseNetcode(netToSend);
 
   appState.baseBusy = true;
   updateBaseUI("Запись…", "badge-warn");
@@ -1241,6 +1284,12 @@ async function provisionBaseDevice() {
       showBaseError(explainError(r?.err, r));
       return;
     }
+    // Сохраняем актуальный код сети (без секрета) в верхней панели, чтобы было удобно копировать техникам.
+    try {
+      applyNetcode(netToSend, true);
+    } catch {
+      // игнорируем
+    }
     // Стираем секрет из поля сразу после успешной записи.
     $("base-secret").value = "";
     $("base-secret").type = "password";
@@ -1250,7 +1299,7 @@ async function provisionBaseDevice() {
     appState.baseInfo = null;
     updateBaseUI("Настроен (режим Sur-Gard)", "badge-ok");
     showBaseOk(
-      `Базовый прибор настроен (ID=${baseId}, приёмник RR=${String(rr).padStart(2, "0")}, линия L=${line}, ${formatTxPowerLabel(txDbm)}) и перезапустился в режим Sur-Gard. ` +
+      `Базовый прибор настроен (ID=${baseId}, приёмник RR=${String(rr).padStart(2, "0")}, линия L=${line}, ${summaryNet ? formatNetSummary(summaryNet) : formatTxPowerLabel(txDbm)}) и перезапустился в режим Sur-Gard. ` +
       `Подключите его по USB к ПК с Центром охраны (источник Sur-Gard, 38400 7E1).`
     );
   } catch (e) {
@@ -1336,6 +1385,13 @@ function setupNewNetTab() {
     applyNetcode(net, true);
     const baseNet = $("base-net");
     if (baseNet) baseNet.value = net;
+    try {
+      const p = parseNetcode(net);
+      setTxSelectValue($("base-tx"), p.txDbm);
+      renderRadioWarnings($("base-radio-warnings"), p.freqKhz, p.txDbm);
+    } catch {
+      // игнорируем
+    }
     // Секрет подставляем только в поле памяти формы (в localStorage не сохраняется).
     const sec = $("nn-out-secret").value.trim();
     const baseSec = $("base-secret");

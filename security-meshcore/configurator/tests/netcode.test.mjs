@@ -123,9 +123,11 @@ test("createNetwork & secretMatchesNetcode (with and without region)", () => {
   assert.equal(p2.region, "#msk-01");
   assert.match(formatNetSummary(p1), /868\.95 МГц.*125 кГц.*SF9.*14 дБм \(25 мВт\)$/);
   assert.match(formatNetSummary(p2), /14 дБм \(25 мВт\) · регион #msk-01/);
-  assert.equal(TX_POWER_OPTIONS.length, 32); // -9..22 дБм
+  assert.equal(TX_POWER_OPTIONS.length, 40); // -9..30 дБм (до 1000 мВт)
   assert.equal(formatTxPowerLabel(14), "14 дБм (25 мВт)");
   assert.equal(formatTxPowerLabel(20), "20 дБм (100 мВт)");
+  assert.equal(formatTxPowerLabel(28), "28 дБм (631 мВт)");
+  assert.equal(formatTxPowerLabel(30), "30 дБм (1000 мВт)");
   assert.equal(formatTxPowerLabel(0), "0 дБм (1 мВт)");
   assert.equal(formatTxPowerLabel(-9), "−9 дБм (0.13 мВт)");
   assert.equal(normalizeRegion("  "), "");
@@ -135,11 +137,12 @@ test("createNetwork & secretMatchesNetcode (with and without region)", () => {
   assert.throws(() => normalizeRegion("a".repeat(30)), /длина/);
 });
 
-test("radioWarnings flags frequency outside RF band and power > 14 / > 22 dBm", () => {
+test("radioWarnings flags frequency outside RF band and power > 14 / > 28 dBm", () => {
   assert.deepEqual(radioWarnings({ freqKhz: 868950, txDbm: 14 }), []);
   assert.equal(radioWarnings({ freqKhz: 869618, txDbm: 14 }).length, 1);
   assert.equal(radioWarnings({ freqKhz: 868950, txDbm: 20 }).length, 1);
-  assert.equal(radioWarnings({ freqKhz: 868950, txDbm: 28 }).length, 2);
+  assert.equal(radioWarnings({ freqKhz: 868950, txDbm: 28 }).length, 1);
+  assert.equal(radioWarnings({ freqKhz: 868950, txDbm: 30 }).length, 2);
   assert.equal(radioWarnings({ freqKhz: 868950, txDbm: -12 }).length, 1);
   assert.throws(() => createNetwork({ randomBytes: new Uint8Array(16) }), /32/);
   assert.throws(() => fromHex("zzzz"), /hex/);

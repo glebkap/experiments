@@ -22,23 +22,27 @@ test("defaultCfg is valid", () => {
   assert.deepEqual(validateCfg(c), { ok: true });
 });
 
-test("validateCfg rejects bad object, EOL on digital inputs 5-7, duplicate arm_key, bad custom code", () => {
+test("validateCfg rejects bad object, unsupported EOL contacts, duplicate arm_key, bad custom code", () => {
   let c = defaultCfg(0);
   assert.equal(validateCfg(c).ok, false);
 
   c = defaultCfg(10000);
   assert.equal(validateCfg(c).ok, false);
 
-  // EOL on input 5 (index 4) rejected when active
+  // EOL / EOL2 отключены в конфигураторе (только NO / NC)
   c = defaultCfg(42);
-  c.inputs[4].purpose = "burglary";
-  c.inputs[4].contact = "eol";
+  c.inputs[0].purpose = "burglary";
+  c.inputs[0].contact = "eol";
   assert.equal(validateCfg(c).ok, false);
 
-  // EOL2 on input 4 (index 3) allowed
   c = defaultCfg(42);
   c.inputs[3].purpose = "burglary";
   c.inputs[3].contact = "eol2";
+  assert.equal(validateCfg(c).ok, false);
+
+  c = defaultCfg(42);
+  c.inputs[3].purpose = "burglary";
+  c.inputs[3].contact = "no";
   assert.equal(validateCfg(c).ok, true);
 
   // Custom requires code 100..999
@@ -158,7 +162,7 @@ test("base_configurator and object_configurator are independent, have no downloa
     assert.doesNotMatch(html, /download-bin/i);
   }
 
-  // Проверки базового конфигуратора
+  // Проверки базового конфигуратора (параметры сети из SMN1, мощность на лету до 30 дБм)
   assert.match(baseHtml, /id="base-id"[^>]*value="1"/);
   assert.match(baseHtml, /id="base-tx"/);
   assert.match(baseHtml, /id="nn-tx"/);
@@ -169,8 +173,9 @@ test("base_configurator and object_configurator are independent, have no downloa
   assert.match(baseHtml, /id="base-manual-addr"[^>]*value="0x0"/);
   assert.match(baseHtml, /id="nn-region"/);
 
-  // Проверки объектового конфигуратора
+  // Проверки объектового конфигуратора (мощность до 30 дБм, полная очистка flash, распиновка, без EOL)
   assert.match(objHtml, /id="cfg-tx"/);
+  assert.doesNotMatch(objHtml, /\bEOL\b/);
   assert.match(objHtml, /id="obj-flash-erase"/);
   assert.doesNotMatch(objHtml, /id="obj-flash-erase"[^>]*checked/);
   assert.match(objHtml, /id="obj-manual-addr"[^>]*value="0x0"/);

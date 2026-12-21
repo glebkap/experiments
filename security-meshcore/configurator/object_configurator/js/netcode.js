@@ -264,7 +264,7 @@ export function radioWarnings({ freqKhz, txDbm }) {
   }
   if (txDbm > 14) {
     warnings.push(
-      `Мощность ${txDbm} дБм выше 14 дБм (25 мВт). На Heltec V4.3 внешний усилитель дополнительно повышает мощность на антенне.`
+      `Мощность ${formatTxPowerLabel(txDbm)} выше безлицензионного предела РФ 14 дБм (25 мВт). На Heltec V4 внешний усилитель (PA) работает до ~28 дБм (631 мВт).`
     );
   }
   if (txDbm < -9) {
@@ -272,16 +272,16 @@ export function radioWarnings({ freqKhz, txDbm }) {
       `Мощность ${txDbm} дБм ниже минимальной для SX1262 (−9 дБм); прошивка ограничит её значением −9 дБм.`
     );
   }
-  if (txDbm > 22) {
+  if (txDbm > 28) {
     warnings.push(
-      `Микросхема SX1262 ограничивает выход на входе усилителя уровнем 22 дБм (задано ${txDbm} дБм).`
+      `Выходной усилитель Heltec V4 ограничивает реальную мощность на антенне уровнем ~28±1 дБм (~630–800 мВт); вход SX1262 зажимается на 22 дБм.`
     );
   }
   return warnings;
 }
 
 export const TX_POWER_MIN_DBM = -9;
-export const TX_POWER_MAX_DBM = 22;
+export const TX_POWER_MAX_DBM = 30;
 
 export function dbmToMw(dbm) {
   return Math.pow(10, dbm / 10);

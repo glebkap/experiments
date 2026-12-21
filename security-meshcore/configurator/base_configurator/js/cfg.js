@@ -30,8 +30,6 @@ export const PURPOSES = [
 export const CONTACTS = [
   { id: "nc", label: "Норм. замкнутый (NC)", analogOnly: false },
   { id: "no", label: "Норм. разомкнутый (NO)", analogOnly: false },
-  { id: "eol", label: "С резистором 10 кОм (EOL)", analogOnly: true },
-  { id: "eol2", label: "Двойной резистор (EOL2)", analogOnly: true },
 ];
 
 const PURPOSE_SET = new Set(PURPOSES.map((p) => p.id));

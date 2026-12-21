@@ -184,6 +184,8 @@
           </div>
         </div>
 
+        <div class="alert alert-warn hidden mt-sm" id="cfg-radio-warnings" role="status"></div>
+
         <details class="mt-sm">
           <summary>Дополнительные настройки прибора (батарея, экран)</summary>
           <div class="grid-3 mt-sm">
@@ -209,14 +211,14 @@
           </label>
         </div>
         <p class="muted small">
-          Входы 1–4 поддерживают АЦП (NO, NC, EOL, EOL2), входы 5–7 — цифровые (NO, NC).
+          Все 7 входов поддерживают сухие контакты (NO / NC, внутренняя подтяжка 3,3 В).
           Колонка «Сейчас» обновляется раз в секунду при подключённом приборе.
         </p>
 
         <details class="pinout-box mt-sm" open>
-          <summary>Распиновка платы Heltec WiFi LoRa 32 V4 (входы 1–7, GND, 3V3)</summary>
+          <summary>Распиновка платы Heltec WiFi LoRa 32 V4 (входы 1–7, GND)</summary>
           <div class="pinout-wrap">
-            <img src="./pinout.svg" alt="Распиновка Heltec WiFi LoRa 32 V4: входы 1–4 на GPIO 4, 6, 15, 16; входы 5–7 на GPIO 33, 47, 48; GND и 3V3" class="pinout-img">
+            <img src="./pinout.svg" alt="Распиновка Heltec WiFi LoRa 32 V4: входы 1–7 (GPIO 4, 6, 15, 16, 33, 47, 48) и GND" class="pinout-img">
           </div>
         </details>
 
