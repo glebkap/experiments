@@ -123,11 +123,10 @@ test("createNetwork & secretMatchesNetcode (with and without region)", () => {
   assert.equal(p2.region, "#msk-01");
   assert.match(formatNetSummary(p1), /868\.95 МГц.*125 кГц.*SF9.*14 дБм \(25 мВт\)$/);
   assert.match(formatNetSummary(p2), /14 дБм \(25 мВт\) · регион #msk-01/);
-  assert.equal(TX_POWER_OPTIONS.length, 40); // -9..30 дБм (до 1000 мВт)
+  assert.equal(TX_POWER_OPTIONS.length, 38); // -9..28 дБм (максимум Heltec V4: 28 дБм / 631 мВт)
   assert.equal(formatTxPowerLabel(14), "14 дБм (25 мВт)");
   assert.equal(formatTxPowerLabel(20), "20 дБм (100 мВт)");
   assert.equal(formatTxPowerLabel(28), "28 дБм (631 мВт)");
-  assert.equal(formatTxPowerLabel(30), "30 дБм (1000 мВт)");
   assert.equal(formatTxPowerLabel(0), "0 дБм (1 мВт)");
   assert.equal(formatTxPowerLabel(-9), "−9 дБм (0.13 мВт)");
   assert.equal(normalizeRegion("  "), "");

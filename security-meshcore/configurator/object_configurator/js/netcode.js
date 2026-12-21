@@ -281,7 +281,7 @@ export function radioWarnings({ freqKhz, txDbm }) {
 }
 
 export const TX_POWER_MIN_DBM = -9;
-export const TX_POWER_MAX_DBM = 30;
+export const TX_POWER_MAX_DBM = 28;
 
 export function dbmToMw(dbm) {
   return Math.pow(10, dbm / 10);
