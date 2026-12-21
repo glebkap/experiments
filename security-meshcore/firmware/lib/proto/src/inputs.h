@@ -21,7 +21,8 @@ struct InputCfg {
   uint16_t custom_code;
 };
 
-constexpr size_t INPUT_COUNT = 7;
+constexpr size_t LEGACY_INPUT_COUNT = 7;
+constexpr size_t INPUT_COUNT = 14;
 
 // Состояние шлейфа по напряжению в мВ (пороги — docs/stand.md).
 Loop classify(Contact c, uint16_t mv);

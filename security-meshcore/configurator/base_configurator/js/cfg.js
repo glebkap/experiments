@@ -1,17 +1,24 @@
 // Модель настроек объектового прибора (ObjectCfg), валидация и перевод ошибок протокола.
 // Границы и правила совпадают с firmware/lib/proto/src/cfgproto.cpp и inputs.cpp.
 
-export const INPUT_COUNT = 7;
-export const ANALOG_INPUT_COUNT = 4; // входы 1–4 (индексы 0–3) поддерживают EOL/EOL2
+export const INPUT_COUNT = 14;
+export const LEGACY_INPUT_COUNT = 7;
 
 export const INPUT_PINS = [
-  { idx: 0, num: 1, gpio: 4, analog: true },
-  { idx: 1, num: 2, gpio: 6, analog: true },
-  { idx: 2, num: 3, gpio: 15, analog: true },
-  { idx: 3, num: 4, gpio: 16, analog: true },
-  { idx: 4, num: 5, gpio: 33, analog: false },
-  { idx: 5, num: 6, gpio: 47, analog: false },
-  { idx: 6, num: 7, gpio: 48, analog: false },
+  { idx: 0,  num: 1,  gpio: 4,  header: "J3-15" },
+  { idx: 1,  num: 2,  gpio: 6,  header: "J3-17" },
+  { idx: 2,  num: 3,  gpio: 15, header: "верх" },
+  { idx: 3,  num: 4,  gpio: 16, header: "верх" },
+  { idx: 4,  num: 5,  gpio: 33, header: "J2-12" },
+  { idx: 5,  num: 6,  gpio: 47, header: "J2-13" },
+  { idx: 6,  num: 7,  gpio: 48, header: "J2-14" },
+  { idx: 7,  num: 8,  gpio: 3,  header: "J3-14" },
+  { idx: 8,  num: 9,  gpio: 38, header: "J3-11" },
+  { idx: 9,  num: 10, gpio: 39, header: "J3-10" },
+  { idx: 10, num: 11, gpio: 40, header: "J3-9" },
+  { idx: 11, num: 12, gpio: 41, header: "J3-8" },
+  { idx: 12, num: 13, gpio: 42, header: "J3-7" },
+  { idx: 13, num: 14, gpio: 44, header: "J2-5" },
 ];
 
 export const PURPOSES = [
@@ -60,13 +67,17 @@ export function defaultCfg(object = 1) {
 }
 
 export function cloneCfg(cfg) {
+  const src = Array.isArray(cfg.inputs) ? cfg.inputs : [];
+  const inputs = Array.from({ length: INPUT_COUNT }, (_, i) =>
+    src[i] ? { ...src[i] } : defaultInput(i)
+  );
   return {
     object: cfg.object,
     test_min: cfg.test_min,
     retries: cfg.retries,
     batt_mv: cfg.batt_mv,
     screen_s: cfg.screen_s,
-    inputs: cfg.inputs.map((x) => ({ ...x })),
+    inputs,
   };
 }
 
@@ -130,13 +141,6 @@ export function validateCfg(cfg) {
       continue;
     }
 
-    if (i >= ANALOG_INPUT_COUNT && (inp.contact === "eol" || inp.contact === "eol2")) {
-      return {
-        ok: false,
-        field: `input_${num}`,
-        error: `Вход ${num}: контакты EOL/EOL2 доступны только на входах 1–4.`,
-      };
-    }
     if (!intInRange(inp.zone, 1, 999)) {
       return { ok: false, field: `input_${num}`, error: `Вход ${num}: зона должна быть от 1 до 999.` };
     }

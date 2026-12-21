@@ -30,8 +30,10 @@ import serial
 
 BAUD = 115200
 REPLY_TIMEOUT_S = 3.0
-MAX_REQ_BYTES = 2048
+MAX_REQ_BYTES = 3072
 MAX_RX_BUF = 65536
+INPUT_COUNT = 14
+LEGACY_INPUT_COUNT = 7
 
 NET_PREFIX = "SMN1-"
 SECRET_PREFIX = "SMS1-"
@@ -201,11 +203,11 @@ def public_key(priv):
 # --- настройки прибора ---
 
 def default_cfg(obj):
-    """cfg по умолчанию (§6 проекта): все входы выключены."""
+    """cfg по умолчанию (§6 проекта): все 14 свободных входов Heltec V4 выключены."""
     return {
         "object": obj, "test_min": 30, "retries": 4, "batt_mv": 3500, "screen_s": 60,
         "inputs": [{"purpose": "off", "contact": "nc", "zone": i + 1, "part": 1, "debounce_ms": 300,
-                    "restore": True, "min_s": 30, "code": 0} for i in range(7)],
+                    "restore": True, "min_s": 30, "code": 0} for i in range(INPUT_COUNT)],
     }
 
 
@@ -370,10 +372,12 @@ def _explain_provision(r):
 
 
 def _apply_arm_key(cfg, n, level):
-    """Вход n (1…7) — ключ взятия/снятия: high — контакт nc, low — no. Текст отказа или None."""
+    """Вход n (1…14) — ключ взятия/снятия: high — контакт nc, low — no. Текст отказа или None."""
     ins = cfg.get("inputs")
-    if not isinstance(ins, list) or len(ins) != 7 or not all(isinstance(x, dict) for x in ins):
-        return "cfg: inputs должен быть списком из 7 объектов"
+    if not isinstance(ins, list) or len(ins) not in (LEGACY_INPUT_COUNT, INPUT_COUNT) or not all(isinstance(x, dict) for x in ins):
+        return "cfg: inputs должен быть списком из %d (или %d) объектов" % (INPUT_COUNT, LEGACY_INPUT_COUNT)
+    if n > len(ins):
+        return "--arm-input: номер входа %d превышает число входов в конфиге (%d)" % (n, len(ins))
     x = ins[n - 1]
     x["purpose"] = "arm_key"
     x["contact"] = "nc" if level == "high" else "no"
@@ -395,8 +399,8 @@ def cmd_set_object(a):
         return _fail("--object: номер объекта 1…9999")
     if (a.arm_input is None) != (a.arm_level is None):
         return _fail("--arm-input и --arm-level задаются только вместе")
-    if a.arm_input is not None and not 1 <= a.arm_input <= 7:
-        return _fail("--arm-input: номер входа 1…7")
+    if a.arm_input is not None and not 1 <= a.arm_input <= INPUT_COUNT:
+        return _fail("--arm-input: номер входа 1…%d" % INPUT_COUNT)
     try:
         parse_netcode(a.net)
     except ValueError as e:
@@ -490,7 +494,7 @@ def main(argv=None):
     s.add_argument("--net", required=True)
     s.add_argument("--object", type=int, required=True, help="номер объекта 1…9999")
     s.add_argument("--config", help="JSON-файл в форме cfg")
-    s.add_argument("--arm-input", type=int, help="вход-ключ взятия/снятия, 1…7 (только вместе с --arm-level)")
+    s.add_argument("--arm-input", type=int, help="вход-ключ взятия/снятия, 1…14 (только вместе с --arm-level)")
     s.add_argument("--arm-level", choices=["high", "low"],
                    help="high — на охране при разомкнутом контакте (высокий уровень), low — при замкнутом "
                         "на GND; без ключей — как в файле настроек, по умолчанию всегда под охраной")

@@ -18,7 +18,7 @@ import {
 test("defaultCfg is valid", () => {
   const c = defaultCfg(123);
   assert.equal(c.object, 123);
-  assert.equal(c.inputs.length, 7);
+  assert.equal(c.inputs.length, 14);
   assert.deepEqual(validateCfg(c), { ok: true });
 });
 

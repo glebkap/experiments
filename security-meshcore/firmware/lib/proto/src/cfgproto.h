@@ -12,7 +12,7 @@
 
 namespace sm {
 
-constexpr size_t kCfgMaxLine = 2048;   // длиннее — too_long без разбора
+constexpr size_t kCfgMaxLine = 3072;   // длиннее — too_long без разбора
 
 // Итог provisionBase: Store — ошибка записи (ответ store), NotEmpty — в хранилище очередь
 // прежней настройки, ничего не записано (ответ not_empty).

@@ -171,15 +171,7 @@
           </div>
           <div class="row mt-sm hidden" id="arm-pin-row">
             <label class="inline-label">Вход для ключа охраны:
-              <select id="arm-input-select">
-                <option value="1">Вход 1 (GPIO4)</option>
-                <option value="2">Вход 2 (GPIO6)</option>
-                <option value="3" selected>Вход 3 (GPIO15)</option>
-                <option value="4">Вход 4 (GPIO16)</option>
-                <option value="5">Вход 5 (GPIO33)</option>
-                <option value="6">Вход 6 (GPIO47)</option>
-                <option value="7">Вход 7 (GPIO48)</option>
-              </select>
+              <select id="arm-input-select"></select>
             </label>
           </div>
         </div>
@@ -204,21 +196,21 @@
       <!-- Шаг 4: Входы -->
       <div class="card">
         <div class="card-head">
-          <h2><span class="step">4</span> Входы (шлейфы 1–7)</h2>
+          <h2><span class="step">4</span> Входы (шлейфы 1–14, свободные GPIO Heltec V4)</h2>
           <label class="check small">
             <input type="checkbox" id="toggle-advanced-inputs">
             <span>Показать антидребезг / мин. интервал / восстановление</span>
           </label>
         </div>
         <p class="muted small">
-          Все 7 входов поддерживают сухие контакты (NO / NC, внутренняя подтяжка 3,3 В).
+          Все 14 свободных безопасных GPIO платы Heltec WiFi LoRa 32 V4 поддерживают сухие контакты (NO / NC, внутренняя подтяжка 3,3 В).
           Колонка «Сейчас» обновляется раз в секунду при подключённом приборе.
         </p>
 
         <details class="pinout-box mt-sm" open>
-          <summary>Распиновка платы Heltec WiFi LoRa 32 V4 (входы 1–7, GND)</summary>
+          <summary>Распиновка платы Heltec WiFi LoRa 32 V4 (14 входов GPIO, GND)</summary>
           <div class="pinout-wrap">
-            <img src="./pinout.svg" alt="Распиновка Heltec WiFi LoRa 32 V4: входы 1–7 (GPIO 4, 6, 15, 16, 33, 47, 48) и GND" class="pinout-img">
+            <img src="./pinout.svg" alt="Распиновка Heltec WiFi LoRa 32 V4: 14 свободных GPIO (входы 1–14: GPIO 4, 6, 15, 16, 33, 47, 48, 3, 38, 39, 40, 41, 42, 44) и GND" class="pinout-img">
           </div>
         </details>
 

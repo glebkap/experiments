@@ -73,6 +73,18 @@ function populateTxSelect(sel, defaultDbm = 14) {
   setTxSelectValue(sel, defaultDbm);
 }
 
+function populateArmPinSelect(sel) {
+  if (!sel) return;
+  sel.textContent = "";
+  for (const pin of INPUT_PINS) {
+    const o = document.createElement("option");
+    o.value = String(pin.num);
+    o.textContent = `Вход ${pin.num} (GPIO${pin.gpio}, ${pin.header})`;
+    if (pin.num === 3) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+
 function setTxSelectValue(sel, dbm) {
   if (!sel || !Number.isInteger(dbm)) return;
   const clamped = Math.max(TX_POWER_MIN_DBM, Math.min(TX_POWER_MAX_DBM, dbm));
@@ -103,6 +115,7 @@ function init() {
   populateTxSelect($("cfg-tx"), 14);
   populateTxSelect($("base-tx"), 14);
   populateTxSelect($("nn-tx"), 14);
+  populateArmPinSelect($("arm-input-select"));
 
   setupTabs();
   if ($("net-pill")) setupNetworkBar();
@@ -571,12 +584,10 @@ function renderInputsTable() {
     tr.id = `input-row-${i}`;
 
     const purposeOpts = PURPOSES.map((p) => `<option value="${p.id}">${p.label}</option>`).join("");
-    const contactOpts = CONTACTS.filter((c) => pin.analog || !c.analogOnly)
-      .map((c) => `<option value="${c.id}">${c.label}</option>`)
-      .join("");
+    const contactOpts = CONTACTS.map((c) => `<option value="${c.id}">${c.label}</option>`).join("");
 
     tr.innerHTML = `
-      <td><strong>${pin.num}</strong><div class="muted small">GPIO${pin.gpio}</div></td>
+      <td><strong>${pin.num}</strong><div class="muted small">GPIO${pin.gpio} (${pin.header})</div></td>
       <td><select id="in-purpose-${i}" aria-label="Вход ${pin.num}: назначение">${purposeOpts}</select></td>
       <td><select id="in-contact-${i}" aria-label="Вход ${pin.num}: контакт">${contactOpts}</select></td>
       <td><input type="number" id="in-zone-${i}" min="1" max="999" value="${pin.num}" aria-label="Вход ${pin.num}: зона"></td>

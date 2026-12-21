@@ -153,9 +153,22 @@ const char* parseCfg(JsonVariantConst v, ObjectCfg* c) {
   if (!getInt(v["screen_s"], 0, 0xFFFF, &c->screen_s)) return "screen_s";
   if (!v["inputs"].is<JsonArrayConst>()) return "inputs";
   JsonArrayConst in = v["inputs"];
-  if (in.size() != INPUT_COUNT) return "inputs";
-  for (size_t i = 0; i < INPUT_COUNT; i++)
+  size_t n_in = in.size();
+  if (n_in != INPUT_COUNT && n_in != LEGACY_INPUT_COUNT) return "inputs";
+  for (size_t i = 0; i < n_in; i++)
     if (!parseInput(in[i], (uint8_t)i, &c->in[i])) return "inputs";
+  // При передаче устаревшего списка из 7 входов остальные входы выключены со значениями по умолчанию.
+  for (size_t i = n_in; i < INPUT_COUNT; i++) {
+    InputCfg& x = c->in[i];
+    x.purpose = Purpose::Off;
+    x.contact = Contact::NC;
+    x.zone = (uint16_t)(i + 1);
+    x.part = 1;
+    x.debounce_ms = 300;
+    x.report_restore = true;
+    x.min_interval_s = 30;
+    x.custom_code = 0;
+  }
   if (!validObjectCfg(*c)) return "cfg";   // последний рубеж
   return nullptr;
 }

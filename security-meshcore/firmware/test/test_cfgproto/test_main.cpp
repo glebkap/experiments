@@ -154,11 +154,12 @@ static std::string netStr(const NetCode& c) {
 
 static std::string netStr() { return netStr(netFor(kPriv)); }
 
-// cfg по умолчанию из §6 с подстановками: "<obj>", "<in4>" — 4-й вход.
-static std::string cfgJson(const std::string& object = "1234", const std::string& in4 = "") {
+// cfg по умолчанию с подстановками: "<obj>", "<in4>" — 4-й вход.
+static std::string cfgJson(const std::string& object = "1234", const std::string& in4 = "",
+                           int count = (int)INPUT_COUNT) {
   std::string s = "{\"object\":" + object +
                   ",\"test_min\":30,\"retries\":4,\"batt_mv\":3500,\"screen_s\":60,\"inputs\":[";
-  for (int i = 0; i < 7; i++) {
+  for (int i = 0; i < count; i++) {
     if (i) s += ",";
     if (i == 4 && !in4.empty()) { s += in4; continue; }
     s += "{\"purpose\":\"off\",\"contact\":\"nc\",\"zone\":" + std::to_string(i + 1) +
@@ -239,7 +240,7 @@ void test_set_then_get_roundtrip() {
   TEST_ASSERT_EQUAL_STRING(netStr().c_str(), d["net"].as<const char*>());
   JsonDocument want_cfg;
   deserializeJson(want_cfg, cfgJson("9999", in4));
-  for (int i = 0; i < 7; i++)
+  for (size_t i = 0; i < INPUT_COUNT; i++)
     if (!want_cfg["inputs"][i]["code"].is<int>()) want_cfg["inputs"][i]["code"] = 0;
   TEST_ASSERT_TRUE(want_cfg == d["cfg"]);
 
@@ -249,6 +250,13 @@ void test_set_then_get_roundtrip() {
   d = reply(h, setReq(again, d["net"].as<const char*>()));
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
   TEST_ASSERT_EQUAL_MEMORY(&saved, &h.cfg, sizeof saved);
+
+  // Обратная совместимость: устаревший set с 7 входами принимается, входы 8..14 заполняются Off.
+  StubHandlers h7;
+  d = reply(h7, setReq(cfgJson("1234", "", 7), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_TRUE(h7.cfg.in[13].purpose == Purpose::Off);
+  TEST_ASSERT_EQUAL_UINT16(14, h7.cfg.in[13].zone);
 }
 
 // Два arm_key в одном разделе: каждый вход сам по себе верен, отказ даёт общая проверка
@@ -306,9 +314,9 @@ void test_set_rejects_bad_fields() {
   assertErr(h, swap("\"debounce_ms\":300", "\"debounce_ms\":-1"), "bad_cfg:inputs");
   assertErr(h, swap("\"restore\":true", "\"restore\":1"), "bad_cfg:inputs");
   assertErr(h, swap("\"purpose\":\"off\"", "\"purpose\":\"smoke\""), "bad_cfg:inputs");
-  assertErr(h, swap(",{\"purpose\":\"off\",\"contact\":\"nc\",\"zone\":7,\"part\":1,"
+  assertErr(h, swap(",{\"purpose\":\"off\",\"contact\":\"nc\",\"zone\":14,\"part\":1,"
                     "\"debounce_ms\":300,\"restore\":true,\"min_s\":30}", ""),
-            "bad_cfg:inputs");   // 6 входов
+            "bad_cfg:inputs");   // 13 входов (ни 7, ни 14)
   // custom без code
   assertErr(h, setReq(cfgJson("1", "{\"purpose\":\"custom\",\"contact\":\"nc\",\"zone\":5,\"part\":1,"
                                    "\"debounce_ms\":300,\"restore\":true,\"min_s\":30}"), netStr()),
@@ -355,12 +363,12 @@ void test_bad_json() {
 void test_line_too_long() {
   StubHandlers h;
   std::string s = "{\"cmd\":\"info\",\"pad\":\"";
-  s += std::string(2049 - s.size() - 2, 'x');
+  s += std::string((kCfgMaxLine + 1) - s.size() - 2, 'x');
   s += "\"}";
-  TEST_ASSERT_EQUAL(2049, s.size());
+  TEST_ASSERT_EQUAL(kCfgMaxLine + 1, s.size());
   assertErr(h, s, "too_long");
   TEST_ASSERT_EQUAL(0, h.calls());
-  s.erase(s.size() - 3, 1);   // 2048 байт — обычный запрос
+  s.erase(s.size() - 3, 1);   // kCfgMaxLine байт — обычный запрос
   JsonDocument d = reply(h, s);
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
 }

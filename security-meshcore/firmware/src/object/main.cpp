@@ -39,11 +39,13 @@ constexpr uint16_t kDefaultScreenS = 60;
 constexpr char kKeyDev[] = "devkey";   // 32 байта закрытого ключа прибора
 constexpr char kKeySet[] = "objset";   // настройки: сеть и ObjectCfg одной записью (v2 или v3)
 
-constexpr uint8_t kSetVersionV2 = 2;   // 1(ver) + 43(net без региона) + 93(cfg) = 137 Б
-constexpr uint8_t kSetVersionV3 = 3;   // 1(ver) + 1(net_len) + net(43..74) + 93(cfg) <= 169 Б
+constexpr uint8_t kSetVersionV2 = 2;   // 1(ver) + 43(net без региона) + 93(cfg 7 входов) = 137 Б
+constexpr uint8_t kSetVersionV3 = 3;   // 1(ver) + 1(net_len) + net(43..74) + 93(cfg 7 входов)
+constexpr uint8_t kSetVersionV4 = 4;   // 1(ver) + 1(net_len) + net(43..74) + 177(cfg 14 входов)
 constexpr size_t kInputRec = 12;
+constexpr size_t kCfgLegacyBinLen = 9 + kInputRec * sm::LEGACY_INPUT_COUNT;
 constexpr size_t kCfgBinLen = 9 + kInputRec * sm::INPUT_COUNT;
-constexpr size_t kSetV2Len = 1 + sm::kNetCodeBinLen + kCfgBinLen;
+constexpr size_t kSetV2Len = 1 + sm::kNetCodeBinLen + kCfgLegacyBinLen;
 constexpr size_t kSetMaxLen = 2 + sm::kNetCodeMaxBinLen + kCfgBinLen;
 
 EspRng rng;
@@ -93,7 +95,7 @@ int16_t last_valid_rssi = 0;
 int16_t last_valid_snr_db10 = 0;
 
 char line[sm::kCfgMaxLine + 16];
-char out[1536];
+char out[2560];
 
 }  // namespace
 
@@ -112,25 +114,17 @@ void put16(uint8_t* p, uint16_t v) {
 uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
 // Настройки — одна запись, пишется одним put (сеть и номер объекта не расходятся):
-// v2 (без региона): version(2) | net(43) | cfg(93)
-// v3 (с регионом):  version(3) | net_len u8 | net(net_len) | cfg(93)
-// cfg: object u16 | test_min u16 | retries u8 | batt_mv u16 | screen_s u16 |
-// 7 × (purpose u8, contact u8, zone u16, part u8, debounce_ms u16, restore u8, min_s u16, code u16)
+// v2 (устаревший, 7 входов, без региона): version(2) | net(43) | cfg(93)
+// v3 (устаревший, 7 входов, с регионом):  version(3) | net_len u8 | net(net_len) | cfg(93)
+// v4 (актуальный, 14 входов):             version(4) | net_len u8 | net(net_len) | cfg(177)
 size_t encodeSettings(const sm::ObjectCfg& c, const sm::NetCode& n, uint8_t rec[kSetMaxLen]) {
   uint8_t nb[sm::kNetCodeMaxBinLen];
   size_t nlen = sm::encodeNetBin(n, nb, sizeof nb);
   if (nlen == 0) return 0;
-  size_t off = 0;
-  if (nlen == sm::kNetCodeBinLen) {
-    rec[0] = kSetVersionV2;
-    memcpy(rec + 1, nb, nlen);
-    off = 1 + nlen;
-  } else {
-    rec[0] = kSetVersionV3;
-    rec[1] = (uint8_t)nlen;
-    memcpy(rec + 2, nb, nlen);
-    off = 2 + nlen;
-  }
+  rec[0] = kSetVersionV4;
+  rec[1] = (uint8_t)nlen;
+  memcpy(rec + 2, nb, nlen);
+  size_t off = 2 + nlen;
   uint8_t* b = rec + off;
   put16(b + 0, c.object);
   put16(b + 2, c.test_period_min);
@@ -157,17 +151,27 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
   const uint8_t* net_ptr = nullptr;
   size_t net_len = 0;
   const uint8_t* b = nullptr;
+  size_t in_count = sm::INPUT_COUNT;
   if (rec[0] == kSetVersionV2) {
     if (len != kSetV2Len) return false;
     net_ptr = rec + 1;
     net_len = sm::kNetCodeBinLen;
     b = rec + 1 + sm::kNetCodeBinLen;
+    in_count = sm::LEGACY_INPUT_COUNT;
   } else if (rec[0] == kSetVersionV3) {
+    if (len < 2 + sm::kNetCodeBinLen + kCfgLegacyBinLen) return false;
+    net_len = rec[1];
+    if (len != 2 + net_len + kCfgLegacyBinLen) return false;
+    net_ptr = rec + 2;
+    b = rec + 2 + net_len;
+    in_count = sm::LEGACY_INPUT_COUNT;
+  } else if (rec[0] == kSetVersionV4) {
     if (len < 2 + sm::kNetCodeBinLen + kCfgBinLen || len > kSetMaxLen) return false;
     net_len = rec[1];
     if (len != 2 + net_len + kCfgBinLen) return false;
     net_ptr = rec + 2;
     b = rec + 2 + net_len;
+    in_count = sm::INPUT_COUNT;
   } else {
     return false;
   }
@@ -180,7 +184,7 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
   r.fast_retries = b[4];
   r.batt_low_mv = get16(b + 5);
   r.screen_s = get16(b + 7);
-  for (size_t i = 0; i < sm::INPUT_COUNT; i++) {
+  for (size_t i = 0; i < in_count; i++) {
     const uint8_t* p = b + 9 + i * kInputRec;
     if (p[0] > (uint8_t)sm::Purpose::Custom || p[1] > (uint8_t)sm::Contact::EOL2 || p[7] > 1) return false;
     sm::InputCfg& x = r.in[i];
@@ -192,6 +196,17 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
     x.report_restore = p[7] == 1;
     x.min_interval_s = get16(p + 8);
     x.custom_code = get16(p + 10);
+  }
+  for (size_t i = in_count; i < sm::INPUT_COUNT; i++) {
+    sm::InputCfg& x = r.in[i];
+    x.purpose = sm::Purpose::Off;
+    x.contact = sm::Contact::NC;
+    x.zone = (uint16_t)(i + 1);
+    x.part = 1;
+    x.debounce_ms = 300;
+    x.report_restore = true;
+    x.min_interval_s = 30;
+    x.custom_code = 0;
   }
   if (!sm::validObjectCfg(r)) return false;
   *c = r;

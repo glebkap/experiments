@@ -127,17 +127,20 @@ void Ui::drawStatus(const UiView& v) {
 
   disp_.hline(9);
 
-  // 7 входов равномерно по 128px (шаг 18px, от x=1).
-  for (uint8_t i = 0; i < sm::INPUT_COUNT; i++) {
-    int col_x = 1 + i * 18;
-    char d[2] = {(char)('1' + i), '\0'};
-    disp_.text(col_x + 6, 11, d);
-    int ix = col_x + 5;
-    int iy = 21;
-    if (v.purpose[i] == sm::Purpose::Off) {
+  // Входы: если задействованы только 1..7 — рисуем 7 колонок с подписями;
+  // если активен хотя бы один из 8..14 — рисуем 2 ряда по 7 значков (верхний 1..7, нижний 8..14).
+  bool ext_active = false;
+  for (uint8_t i = 7; i < sm::INPUT_COUNT; i++) {
+    if (v.purpose[i] != sm::Purpose::Off) {
+      ext_active = true;
+      break;
+    }
+  }
+  auto drawIcon = [&](uint8_t idx, int ix, int iy) {
+    if (v.purpose[idx] == sm::Purpose::Off) {
       disp_.drawDash(ix, iy);
     } else {
-      switch (v.in[i]) {
+      switch (v.in[idx]) {
         case sm::Loop::Normal:
           disp_.drawCheck(ix, iy);
           break;
@@ -151,6 +154,20 @@ void Ui::drawStatus(const UiView& v) {
           disp_.drawCross(ix, iy);
           break;
       }
+    }
+  };
+  if (!ext_active) {
+    for (uint8_t i = 0; i < 7 && i < sm::INPUT_COUNT; i++) {
+      int col_x = 1 + i * 18;
+      char d[2] = {(char)('1' + i), '\0'};
+      disp_.text(col_x + 6, 11, d);
+      drawIcon(i, col_x + 5, 21);
+    }
+  } else {
+    for (uint8_t i = 0; i < 7 && i < sm::INPUT_COUNT; i++) {
+      int col_x = 1 + i * 18;
+      drawIcon(i, col_x + 5, 11);
+      if (i + 7 < sm::INPUT_COUNT) drawIcon((uint8_t)(i + 7), col_x + 5, 21);
     }
   }
 
@@ -224,7 +241,7 @@ void Ui::drawDiag(const UiView& v, uint8_t page_idx) {
   disp_.hline(9);
 
   uint8_t first = page_idx == 0 ? 0 : 4;
-  uint8_t last = page_idx == 0 ? 4 : sm::INPUT_COUNT;
+  uint8_t last = page_idx == 0 ? 4 : (sm::INPUT_COUNT < 7 ? (uint8_t)sm::INPUT_COUNT : 7);
   for (uint8_t i = first; i < last; i++) {
     int y = 13 + (i - first) * 12;
     const char* ctype = v.configured
