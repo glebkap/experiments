@@ -212,6 +212,19 @@ export function applyArmMode(cfg, mode, inputNum = 3) {
   return next;
 }
 
+export function validateBaseProvision({ baseId, rr, line }) {
+  if (!intInRange(baseId, 0, 255)) {
+    return { ok: false, field: "base_id", error: "ID базовой станции должен быть от 0 до 255." };
+  }
+  if (!intInRange(rr, 0, 99)) {
+    return { ok: false, field: "rr", error: "Номер приёмника RR должен быть от 0 до 99." };
+  }
+  if (!intInRange(line, 0, 9)) {
+    return { ok: false, field: "line", error: "Номер линии L должен быть от 0 до 9." };
+  }
+  return { ok: true };
+}
+
 export function loopLabel(state) {
   switch (state) {
     case "normal": return "норма";

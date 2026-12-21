@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   defaultCfg,
   validateCfg,
+  validateBaseProvision,
   detectArmMode,
   applyArmMode,
   explainError,
@@ -94,4 +98,27 @@ test("validateCfg validates integer bounds even on disabled (off) inputs", () =>
   assert.equal(validateCfg(c).ok, false);
   c.inputs[0].zone = 1;
   assert.equal(validateCfg(c).ok, true);
+});
+
+test("validateBaseProvision validates baseId (0..255), rr (0..99), line (0..9)", () => {
+  assert.deepEqual(validateBaseProvision({ baseId: 0, rr: 0, line: 0 }), { ok: true });
+  assert.deepEqual(validateBaseProvision({ baseId: 1, rr: 1, line: 1 }), { ok: true });
+  assert.deepEqual(validateBaseProvision({ baseId: 255, rr: 99, line: 9 }), { ok: true });
+  assert.equal(validateBaseProvision({ baseId: -1, rr: 1, line: 1 }).field, "base_id");
+  assert.equal(validateBaseProvision({ baseId: 256, rr: 1, line: 1 }).field, "base_id");
+  assert.equal(validateBaseProvision({ baseId: NaN, rr: 1, line: 1 }).field, "base_id");
+  assert.equal(validateBaseProvision({ baseId: 1.5, rr: 1, line: 1 }).field, "base_id");
+  assert.equal(validateBaseProvision({ baseId: 1, rr: 100, line: 1 }).field, "rr");
+  assert.equal(validateBaseProvision({ baseId: 1, rr: 1, line: 10 }).field, "line");
+  assert.match(explainError("bad_cfg:base_id"), /base_id/);
+});
+
+test("index.html contains all static element IDs referenced in app.js", () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const html = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
+  const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const usedIds = new Set([...appJs.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]));
+  const missing = [...usedIds].filter((id) => !htmlIds.has(id));
+  assert.deepEqual(missing, []);
 });

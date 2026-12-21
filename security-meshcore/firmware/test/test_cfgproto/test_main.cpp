@@ -411,6 +411,16 @@ void test_provision_only_once() {
   JsonDocument d2 = reply(h2, provReq(secretStr(), netStr(), "4", "2", "7"), true);
   TEST_ASSERT_TRUE(d2["ok"].as<bool>());
   TEST_ASSERT_EQUAL_UINT8(7, h2.prov_base_id);
+
+  StubHandlers h3;
+  JsonDocument d3 = reply(h3, provReq(secretStr(), netStr(), "0", "0", "0"), true);
+  TEST_ASSERT_TRUE(d3["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_UINT8(0, h3.prov_base_id);
+
+  StubHandlers h4;
+  JsonDocument d4 = reply(h4, provReq(secretStr(), netStr(), "99", "9", "255"), true);
+  TEST_ASSERT_TRUE(d4["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_UINT8(255, h4.prov_base_id);
 }
 
 void test_provision_checks() {
@@ -429,6 +439,9 @@ void test_provision_checks() {
   assertErr(h, provReq(s, netStr(), "1", "1", "256"), "bad_cfg:base_id", true);
   assertErr(h, provReq(s, netStr(), "1", "1", "-1"), "bad_cfg:base_id", true);
   assertErr(h, provReq(s, netStr(), "1", "1", "\"1\""), "bad_cfg:base_id", true);
+  assertErr(h, provReq(s, netStr(), "1", "1", "null"), "bad_cfg:base_id", true);
+  assertErr(h, provReq(s, netStr(), "1", "1", "true"), "bad_cfg:base_id", true);
+  assertErr(h, provReq(s, netStr(), "1", "1", "1.5"), "bad_cfg:base_id", true);
   h.fail_store = true;
   assertErr(h, provReq(s, netStr()), "store", true);
   TEST_ASSERT_FALSE(h.is_prov);

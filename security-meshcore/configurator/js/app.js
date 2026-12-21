@@ -17,6 +17,7 @@ import {
   defaultCfg,
   cloneCfg,
   validateCfg,
+  validateBaseProvision,
   detectArmMode,
   applyArmMode,
   loopLabel,
@@ -1037,16 +1038,9 @@ async function provisionBaseDevice() {
     showBaseError("Секретный ключ и код сети относятся к разным сетям.");
     return;
   }
-  if (!Number.isInteger(baseId) || baseId < 0 || baseId > 255) {
-    showBaseError("ID базовой станции должен быть от 0 до 255.");
-    return;
-  }
-  if (!Number.isInteger(rr) || rr < 0 || rr > 99) {
-    showBaseError("Номер приёмника RR должен быть от 0 до 99.");
-    return;
-  }
-  if (!Number.isInteger(line) || line < 0 || line > 9) {
-    showBaseError("Номер линии L должен быть от 0 до 9.");
+  const baseCheck = validateBaseProvision({ baseId, rr, line });
+  if (!baseCheck.ok) {
+    showBaseError(baseCheck.error);
     return;
   }
 

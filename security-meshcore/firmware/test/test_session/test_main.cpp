@@ -418,6 +418,44 @@ void test_multi_base_id_isolation_and_failover() {
   TEST_ASSERT_TRUE(dr2.rx == BaseSessions::Rx::Ignored);
 }
 
+void test_base_id_boundaries_0_and_255() {
+  Net net;
+  FakeRng r0(801), r255(802), rr255(803);
+  BaseSessions b0(net.base_kp, r0, BaseSessions::kMaxSessions, 0);
+  BaseSessions b255(net.base_kp, r255, BaseSessions::kMaxSessions, 255);
+  Dev d0(net, 10), d255(net, 11);
+
+  handshake(d0, b0);
+  handshake(d255, b255);
+
+  uint8_t f0[kMaxFrame], f255[kMaxFrame];
+  size_t n0 = d0.s.sealData((const uint8_t*)"z", 1, f0);
+  size_t n255 = d255.s.sealData((const uint8_t*)"m", 1, f255);
+  TEST_ASSERT_EQUAL_UINT8(0, f0[2]);
+  TEST_ASSERT_EQUAL_UINT8(255, f255[2]);
+
+  // Перекрёстная изоляция: b0 игнорирует 255, b255 игнорирует 0.
+  TEST_ASSERT_TRUE(baseRx(b0, f255, n255).rx == BaseSessions::Rx::Ignored);
+  TEST_ASSERT_TRUE(baseRx(b255, f0, n0).rx == BaseSessions::Rx::Ignored);
+
+  // Свои базы принимают данные.
+  BaseOut o0 = baseRx(b0, f0, n0);
+  BaseOut o255 = baseRx(b255, f255, n255);
+  TEST_ASSERT_TRUE(o0.rx == BaseSessions::Rx::Data && o0.d.first);
+  TEST_ASSERT_TRUE(o255.rx == BaseSessions::Rx::Data && o255.d.first);
+  TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)(o0.d.sid & 0xFF));
+  TEST_ASSERT_EQUAL_UINT8(255, (uint8_t)(o255.d.sid & 0xFF));
+
+  // Перезапущенная база с ID=255 шлёт NOSESS на f255, но игнорирует f0.
+  BaseSessions b255_re(net.base_kp, rr255, BaseSessions::kMaxSessions, 255);
+  n0 = d0.s.sealData((const uint8_t*)"z2", 2, f0);
+  n255 = d255.s.sealData((const uint8_t*)"m2", 2, f255);
+  TEST_ASSERT_TRUE(baseRx(b255_re, f0, n0).rx == BaseSessions::Rx::Ignored);
+  BaseOut nr = baseRx(b255_re, f255, n255);
+  TEST_ASSERT_TRUE(nr.rx == BaseSessions::Rx::Reply && nr.out[0] == kNoSess);
+  TEST_ASSERT_EQUAL_UINT8(255, nr.out[2]);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_handshake_then_data_then_ack);
@@ -432,5 +470,6 @@ int main() {
   RUN_TEST(test_garbage_frames_never_crash);
   RUN_TEST(test_oversize_plaintext_rejected);
   RUN_TEST(test_multi_base_id_isolation_and_failover);
+  RUN_TEST(test_base_id_boundaries_0_and_255);
   return UNITY_END();
 }
