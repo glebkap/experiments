@@ -5,32 +5,52 @@
 
 namespace sm {
 
+// Максимальная длина канонического имени региона MeshCore ("#<имя>", как RegionEntry::name[31]).
+constexpr size_t kMaxRegionLen = 30;
+
 struct NetCode {
   uint8_t base_pub[32];
-  uint32_t freq_khz;   // 150000..960000
-  uint16_t bw_hz100;   // 625, 1250, 2500, 5000
-  uint8_t sf;          // 5..12
-  uint8_t cr;          // 5..8
-  int8_t tx_dbm;       // без ограничений
+  uint32_t freq_khz;                     // 150000..960000
+  uint16_t bw_hz100;                     // 625, 1250, 2500, 5000
+  uint8_t sf;                            // 5..12
+  uint8_t cr;                            // 5..8
+  int8_t tx_dbm;                         // без ограничений
+  char region[kMaxRegionLen + 1] = {};   // "" — без региона (unscoped flood), иначе "#<имя>"
 };
 
 // Двоичное тело кода сети (оно же запись во flash прибора):
-// base_pub 32 | freq_khz LE32 | bw_hz100 LE16 | sf | cr | tx_dbm | CRC-16 LE по байтам 0..40.
+// Без региона (43 байта):
+//   base_pub 32 | freq_khz LE32 | bw_hz100 LE16 | sf | cr | tx_dbm | CRC-16 LE по байтам 0..40.
+// С регионом (46..74 байта):
+//   base_pub 32 | freq_khz LE32 | bw_hz100 LE16 | sf | cr | tx_dbm |
+//   region_len u8 (2..30) | region[region_len] | CRC-16 LE по байтам 0..(41+region_len).
 constexpr size_t kNetCodeBinLen = 43;
+constexpr size_t kNetCodeMaxBinLen = 41 + 1 + kMaxRegionLen + 2;   // 74 байта
 
 // Размеры результата без NUL: префикс (5) + base32 тела.
-constexpr size_t kNetCodeStrLen = 5 + 69;   // 43 байта -> 69 символов
-constexpr size_t kSecretStrLen = 5 + 55;    // 34 байта -> 55 символов
+constexpr size_t kNetCodeStrLen = 5 + 69;       // 43 байта -> 69 символов (без региона)
+constexpr size_t kNetCodeMaxStrLen = 5 + 119;   // 74 байта -> 119 символов (с регионом)
+constexpr size_t kSecretStrLen = 5 + 55;        // 34 байта -> 55 символов
 
 // CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, без отражения, xorout 0).
 uint16_t crc16Ccitt(const uint8_t* data, size_t n);
 
-// Поля частоты, полосы, SF и CR в допустимых границах.
+// Проверка имени региона: "" (не задан) или "#<имя>" длиной 2..30 из [A-Za-z0-9_-].
+bool regionValid(const char* region);
+// Нормализует ввод (убирает пробелы по краям, добавляет '#' к непустому имени);
+// при false out не меняется.
+bool normalizeRegion(const char* in, char out[kMaxRegionLen + 1]);
+
+// Поля частоты, полосы, SF, CR и региона в допустимых границах.
 bool netFieldsValid(const NetCode& c);
 
-// false, если поля вне границ; при false out не меняется.
+// Кодирует NetCode без региона в ровно 43 байта; false, если поля вне границ или задан регион.
+// При false out не меняется.
 bool encodeNetBin(const NetCode& c, uint8_t out[kNetCodeBinLen]);
-// false при длине не kNetCodeBinLen, неверной CRC или полях вне границ; при false out не меняется.
+// Кодирует NetCode (с регионом или без) в out[0..cap); возвращает число байт (43 или 46..74),
+// либо 0 при ошибке (out не меняется).
+size_t encodeNetBin(const NetCode& c, uint8_t* out, size_t cap);
+// false при неверной длине, неверной CRC или полях вне границ; при false out не меняется.
 bool decodeNetBin(const uint8_t* b, size_t len, NetCode* out);
 
 // Возвращают длину строки без NUL; 0, если cap мал или поля вне допустимых границ.

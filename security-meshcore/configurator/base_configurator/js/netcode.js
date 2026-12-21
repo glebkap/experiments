@@ -5,6 +5,9 @@ import { publicKey } from "./x25519.js";
 
 export const NET_PREFIX = "SMN1-";
 export const SECRET_PREFIX = "SMS1-";
+export const MAX_REGION_LEN = 30;
+const NET_BIN_MIN = 43;
+const NET_BIN_MAX = 41 + 1 + MAX_REGION_LEN + 2; // 74
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 export const BW_OPTIONS = [
@@ -58,7 +61,22 @@ function asciiLower(s) {
   return out;
 }
 
-function decodeBase32Prefixed(str, prefix, wantBytes) {
+export function normalizeRegion(region = "") {
+  if (region == null) return "";
+  if (typeof region !== "string") throw new Error("регион должен быть строкой");
+  let s = region.trim();
+  if (!s) return "";
+  if (!s.startsWith("#")) s = "#" + s;
+  if (s.length < 2 || s.length > MAX_REGION_LEN) {
+    throw new Error(`длина региона с '#' вне 2…${MAX_REGION_LEN} символов`);
+  }
+  if (!/^#[A-Za-z0-9_-]+$/.test(s)) {
+    throw new Error("регион допускает только латиницу, цифры, '-' и '_'");
+  }
+  return s;
+}
+
+function decodeBase32PrefixedRange(str, prefix, minBytes, maxBytes) {
   if (typeof str !== "string") throw new Error("ожидается строка");
   let start = 0;
   while (start < str.length && isSpace(str[start])) start++;
@@ -87,19 +105,23 @@ function decodeBase32Prefixed(str, prefix, wantBytes) {
     acc = (acc << 5) | v;
     bits += 5;
     if (bits >= 8) {
-      if (out.length >= wantBytes) throw new Error("строка длиннее нужного");
+      if (out.length >= maxBytes) throw new Error("строка длиннее нужного");
       bits -= 8;
       out.push((acc >> bits) & 0xff);
       acc &= (1 << bits) - 1;
     }
   }
-  if (out.length !== wantBytes || bits >= 5 || acc !== 0) {
+  if (out.length < minBytes || out.length > maxBytes || bits >= 5 || acc !== 0) {
     throw new Error("неверная длина строки");
   }
   return new Uint8Array(out);
 }
 
-function checkFields({ freqKhz, bwHz100, sf, cr, txDbm }) {
+function decodeBase32Prefixed(str, prefix, wantBytes) {
+  return decodeBase32PrefixedRange(str, prefix, wantBytes, wantBytes);
+}
+
+function checkFields({ freqKhz, bwHz100, sf, cr, txDbm, region = "" }) {
   if (!Number.isInteger(freqKhz) || freqKhz < 150000 || freqKhz > 960000) {
     throw new Error("частота вне 150000…960000 кГц");
   }
@@ -115,14 +137,17 @@ function checkFields({ freqKhz, bwHz100, sf, cr, txDbm }) {
   if (!Number.isInteger(txDbm) || txDbm < -128 || txDbm > 127) {
     throw new Error("мощность вне -128…127 дБм");
   }
+  return normalizeRegion(region);
 }
 
-export function formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm }) {
+export function formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm, region = "" }) {
   if (!(basePub instanceof Uint8Array) || basePub.length !== 32) {
     throw new Error("basePub — 32 байта");
   }
-  checkFields({ freqKhz, bwHz100, sf, cr, txDbm });
-  const b = new Uint8Array(43);
+  const reg = checkFields({ freqKhz, bwHz100, sf, cr, txDbm, region });
+  const regBytes = reg ? new TextEncoder().encode(reg) : new Uint8Array(0);
+  const totalLen = regBytes.length > 0 ? 41 + 1 + regBytes.length + 2 : NET_BIN_MIN;
+  const b = new Uint8Array(totalLen);
   b.set(basePub, 0);
   const dv = new DataView(b.buffer);
   dv.setUint32(32, freqKhz, true);
@@ -130,15 +155,35 @@ export function formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm }) {
   b[38] = sf;
   b[39] = cr;
   dv.setInt8(40, txDbm);
-  dv.setUint16(41, crc16(b.subarray(0, 41)), true);
+  let crcOff = 41;
+  if (regBytes.length > 0) {
+    b[41] = regBytes.length;
+    b.set(regBytes, 42);
+    crcOff = 42 + regBytes.length;
+  }
+  dv.setUint16(crcOff, crc16(b.subarray(0, crcOff)), true);
   return NET_PREFIX + encodeBase32(b);
 }
 
 export function parseNetcode(str) {
-  const b = decodeBase32Prefixed(str, NET_PREFIX, 43);
+  const b = decodeBase32PrefixedRange(str, NET_PREFIX, NET_BIN_MIN, NET_BIN_MAX);
   const dv = new DataView(b.buffer);
-  const wantCrc = dv.getUint16(41, true);
-  if (crc16(b.subarray(0, 41)) !== wantCrc) {
+  let crcOff = 41;
+  let region = "";
+  if (b.length !== NET_BIN_MIN) {
+    if (b.length < 46) throw new Error("неверная длина кода сети");
+    const rlen = b[41];
+    if (rlen < 2 || rlen > MAX_REGION_LEN || b.length !== 44 + rlen) {
+      throw new Error("неверная длина региона в коде сети");
+    }
+    region = new TextDecoder("ascii", { fatal: true }).decode(b.subarray(42, 42 + rlen));
+    if (!region.startsWith("#") || normalizeRegion(region) !== region) {
+      throw new Error("неверный регион в коде сети");
+    }
+    crcOff = 42 + rlen;
+  }
+  const wantCrc = dv.getUint16(crcOff, true);
+  if (crc16(b.subarray(0, crcOff)) !== wantCrc) {
     throw new Error("неверная контрольная сумма кода сети");
   }
   const parsed = {
@@ -148,6 +193,7 @@ export function parseNetcode(str) {
     sf: b[38],
     cr: b[39],
     txDbm: dv.getInt8(40),
+    region,
   };
   checkFields(parsed);
   return parsed;
@@ -191,6 +237,7 @@ export function createNetwork({
   sf = 9,
   cr = 5,
   txDbm = 14,
+  region = "",
   randomBytes = null,
 } = {}) {
   const priv = new Uint8Array(32);
@@ -203,7 +250,7 @@ export function createNetwork({
     globalThis.crypto.getRandomValues(priv);
   }
   const basePub = publicKey(priv);
-  const netcode = formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm });
+  const netcode = formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm, region });
   const secret = formatSecret(priv);
   return { secret, netcode, basePub };
 }
@@ -233,10 +280,40 @@ export function radioWarnings({ freqKhz, txDbm }) {
   return warnings;
 }
 
+export const TX_POWER_MIN_DBM = -9;
+export const TX_POWER_MAX_DBM = 22;
+
+export function dbmToMw(dbm) {
+  return Math.pow(10, dbm / 10);
+}
+
+export function formatTxPowerLabel(dbm) {
+  const mw = dbmToMw(dbm);
+  let mwStr;
+  if (mw >= 10) {
+    mwStr = String(Math.round(mw));
+  } else if (mw >= 1) {
+    mwStr = mw.toFixed(1).replace(/\.0$/, "");
+  } else {
+    mwStr = mw.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  }
+  const sign = dbm < 0 ? "−" : "";
+  return `${sign}${Math.abs(dbm)} дБм (${mwStr} мВт)`;
+}
+
+export const TX_POWER_OPTIONS = Array.from(
+  { length: TX_POWER_MAX_DBM - TX_POWER_MIN_DBM + 1 },
+  (_, i) => {
+    const dbm = TX_POWER_MIN_DBM + i;
+    return { dbm, label: formatTxPowerLabel(dbm) };
+  }
+);
+
 export function formatNetSummary(net) {
   const mhz = (net.freqKhz / 1000).toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
   const bw = (net.bwHz100 / 10).toString();
-  return `${mhz} МГц · BW ${bw} кГц · SF${net.sf} · CR 4/${net.cr} · ${net.txDbm} дБм`;
+  const reg = net.region ? ` · регион ${net.region}` : "";
+  return `${mhz} МГц · BW ${bw} кГц · SF${net.sf} · CR 4/${net.cr} · ${formatTxPowerLabel(net.txDbm)}${reg}`;
 }
 
 export function toHex(bytes) {

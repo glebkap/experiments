@@ -2,12 +2,15 @@
 // Хранит в localStorage ТОЛЬКО код сети (SMN1-…); секрет (SMS1-…) никогда не сохраняется.
 
 import {
+  formatNetcode,
   parseNetcode,
   parseSecret,
   secretMatchesNetcode,
   createNetwork,
   radioWarnings,
   formatNetSummary,
+  formatTxPowerLabel,
+  TX_POWER_OPTIONS,
 } from "./netcode.js";
 import {
   INPUT_COUNT,
@@ -25,7 +28,7 @@ import {
   explainError,
 } from "./cfg.js";
 import { DeviceSerial, webSerialSupported, requestBoardPort } from "./serial.js";
-import { loadFirmwareManifest, fetchFirmwareSegments, flashEsp32S3 } from "./flasher.js";
+import { loadFirmwareManifest, fetchFirmwareSegments, flashEsp32S3, eraseEsp32S3Flash } from "./flasher.js";
 
 const STORAGE_NET_KEY = "sm_netcode_v1";
 const STATE_POLL_MS = 1000;
@@ -56,10 +59,32 @@ const appState = {
 
 // -------------------- Инициализация --------------------
 
-async function init() {
+function populateTxSelect(sel, defaultDbm = 14) {
+  if (!sel) return;
+  sel.textContent = "";
+  for (const opt of TX_POWER_OPTIONS) {
+    const o = document.createElement("option");
+    o.value = String(opt.dbm);
+    o.textContent = opt.label;
+    sel.appendChild(o);
+  }
+  setTxSelectValue(sel, defaultDbm);
+}
+
+function setTxSelectValue(sel, dbm) {
+  if (!sel || !Number.isInteger(dbm)) return;
+  const clamped = Math.max(-9, Math.min(22, dbm));
+  sel.value = String(clamped);
+}
+
+function init() {
   if (!webSerialSupported()) {
     $("browser-warning")?.classList.remove("hidden");
   }
+
+  populateTxSelect($("cfg-tx"), 14);
+  populateTxSelect($("base-tx"), 14);
+  populateTxSelect($("nn-tx"), 14);
 
   setupTabs();
   if ($("net-pill")) setupNetworkBar();
@@ -73,8 +98,10 @@ async function init() {
     syncFormFromCfg();
   }
 
-  appState.manifest = await loadFirmwareManifest();
-  updateFirmwareBadges();
+  loadFirmwareManifest().then((m) => {
+    appState.manifest = m;
+    updateFirmwareBadges();
+  });
 }
 
 function formatFwInfo(info) {
@@ -154,7 +181,9 @@ function applyNetcode(raw, persist = true) {
   const baseNet = $("base-net");
   if (baseNet && (!appState.baseNetEdited || !baseNet.value.trim())) {
     baseNet.value = trimmed;
+    setTxSelectValue($("base-tx"), parsed.txDbm);
   }
+  setTxSelectValue($("cfg-tx"), parsed.txDbm);
   if ($("tab-object")) updateObjectButtons();
 }
 
@@ -192,7 +221,7 @@ function updateFirmwareBadges() {
       objBadge.textContent = `Образ v${m.object.version || "?"} готов`;
       objBadge.className = "badge badge-ok";
     } else {
-      objBadge.textContent = "Образ не собран (build_fw.sh)";
+      objBadge.textContent = "Образ не собран (make all)";
       objBadge.className = "badge badge-warn";
     }
   }
@@ -201,7 +230,7 @@ function updateFirmwareBadges() {
       baseBadge.textContent = `Образ v${m.base.version || "?"} готов`;
       baseBadge.className = "badge badge-ok";
     } else {
-      baseBadge.textContent = "Образ не собран (build_fw.sh)";
+      baseBadge.textContent = "Образ не собран (make all)";
       baseBadge.className = "badge badge-warn";
     }
   }
@@ -226,6 +255,7 @@ function setupObjectTab() {
 
   $("btn-obj-flash").addEventListener("click", () => flashObjectFromBundle());
   $("btn-obj-flash-manual").addEventListener("click", () => flashObjectManual());
+  $("btn-obj-erase-flash")?.addEventListener("click", () => eraseObjectFullFlash());
 
   $("btn-obj-read").addEventListener("click", readObjectConfig);
   $("btn-obj-save").addEventListener("click", () => saveObjectConfig(false));
@@ -264,6 +294,7 @@ function updateObjectButtons() {
   $("btn-obj-disconnect").disabled = busy;
   $("btn-obj-flash").disabled = busy;
   $("btn-obj-flash-manual").disabled = busy;
+  if ($("btn-obj-erase-flash")) $("btn-obj-erase-flash").disabled = busy;
   $("btn-obj-read").disabled = !readyObject || !appState.objInfo.provisioned;
   $("btn-obj-save").disabled = !readyObject;
   $("btn-obj-erase").disabled = !readyObject;
@@ -454,14 +485,34 @@ async function readObjectConfig() {
       return;
     }
     let netDiffNote = "";
+    let deviceNet = null;
+    if (r.net) {
+      try {
+        deviceNet = parseNetcode(r.net);
+      } catch {
+        // игнорируем
+      }
+    }
     if (r.net && !appState.netcode) {
       try {
         applyNetcode(r.net, true);
       } catch {
         // игнорируем
       }
-    } else if (r.net && appState.netcode && r.net.trim() !== appState.netcode.trim()) {
-      netDiffNote = " Внимание: прибор настроен на другую сеть (при записи переведётся в текущую сеть из верхней панели).";
+    } else if (deviceNet && appState.netParsed) {
+      const sameNet =
+        deviceNet.freqKhz === appState.netParsed.freqKhz &&
+        deviceNet.bwHz100 === appState.netParsed.bwHz100 &&
+        deviceNet.sf === appState.netParsed.sf &&
+        deviceNet.cr === appState.netParsed.cr &&
+        deviceNet.region === appState.netParsed.region &&
+        deviceNet.basePub.every((b, idx) => b === appState.netParsed.basePub[idx]);
+      if (!sameNet) {
+        netDiffNote = " Внимание: прибор настроен на другую сеть (при записи переведётся в текущую сеть из верхней панели).";
+      }
+    }
+    if (deviceNet) {
+      setTxSelectValue($("cfg-tx"), deviceNet.txDbm);
     }
     if (r.cfg) {
       appState.objCfg = cloneCfg(r.cfg);
@@ -617,8 +668,8 @@ async function saveObjectConfig(dropQueue) {
   clearObjectAlerts();
   $("obj-queue-conflict").classList.add("hidden");
 
-  if (!appState.netcode) {
-    showObjError("Сначала задайте код сети SMN1-… в верхней панели (код сети создаётся в конфигураторе базовой станции base.html).");
+  if (!appState.netcode || !appState.netParsed) {
+    showObjError("Сначала задайте код сети SMN1-… в верхней панели (код сети создаётся в базовом конфигураторе).");
     $("net-editor").classList.remove("hidden");
     return;
   }
@@ -629,7 +680,18 @@ async function saveObjectConfig(dropQueue) {
     return;
   }
 
-  const req = { cmd: "set", net: appState.netcode, cfg };
+  let netToSend = appState.netcode;
+  const txEl = $("cfg-tx");
+  if (txEl) {
+    const txDbm = parseStrictInt(txEl.value);
+    if (!Number.isInteger(txDbm) || txDbm < -9 || txDbm > 22) {
+      showObjError("Выберите корректную мощность передатчика (−9…22 дБм).");
+      return;
+    }
+    netToSend = formatNetcode({ ...appState.netParsed, txDbm });
+  }
+
+  const req = { cmd: "set", net: netToSend, cfg };
   if (dropQueue) req.queue = "drop";
 
   appState.objBusy = true;
@@ -707,7 +769,7 @@ async function flashObjectFromBundle() {
   if (appState.objBusy) return;
   clearObjectAlerts();
   if (!appState.manifest?.object) {
-    showObjError("В папке configurator/firmware/ нет собранного образа object.bin. Запустите ./build_fw.sh или выберите .bin вручную.");
+    showObjError("В папке firmware/ нет собранного образа object.bin. Запустите make all или выберите .bin вручную.");
     return;
   }
   try {
@@ -808,6 +870,75 @@ async function runObjectFlash(segments, eraseAll) {
   }
 }
 
+async function eraseObjectFullFlash() {
+  if (appState.objBusy) return;
+  if (
+    !confirm(
+      "Полностью стереть всю flash-память платы (прошивку, загрузчик, ключ прибора, настройки и очередь)?\n" +
+      "После очистки плату нужно будет прошить заново."
+    )
+  ) {
+    return;
+  }
+  clearObjectAlerts();
+  let port = appState.objPort;
+  if (!port) {
+    try {
+      port = await requestBoardPort();
+      appState.objPort = port;
+    } catch (e) {
+      if (e && e.name === "NotFoundError") return;
+      showObjError(`Не удалось выбрать порт: ${e.message || e}`);
+      return;
+    }
+  }
+
+  appState.objBusy = true;
+  stopObjectPolling();
+  updateObjectButtons();
+
+  const wrap = $("obj-flash-progress-wrap");
+  const fill = $("obj-flash-progress");
+  const bar = fill.parentElement;
+  const status = $("obj-flash-status");
+  const logEl = $("obj-flash-log");
+  wrap.classList.remove("hidden");
+  logEl.classList.remove("hidden");
+  logEl.textContent = "";
+  fill.style.width = "0%";
+  if (bar) bar.setAttribute("aria-valuenow", "0");
+  status.textContent = "Подготовка к полной очистке flash…";
+
+  try {
+    if (appState.objSerial.isOpen) await appState.objSerial.close();
+    if (appState.baseSerial.isOpen && appState.basePort === port) await disconnectBase();
+    await eraseEsp32S3Flash(port, {
+      onProgress(pct, text) {
+        fill.style.width = `${pct}%`;
+        if (bar) bar.setAttribute("aria-valuenow", String(pct));
+        status.textContent = `${pct}% — ${text}`;
+      },
+      onLog(chunk) {
+        logEl.textContent += chunk;
+        logEl.scrollTop = logEl.scrollHeight;
+      },
+    });
+    appState.objInfo = null;
+    appState.objState = null;
+    clearLiveCells();
+    $("obj-wrong-fw").classList.add("hidden");
+    updateObjectConnectionUI("Flash стёрта (нет прошивки)", "badge-warn");
+    status.textContent = "Flash полностью очищена";
+    showObjOk("Вся flash-память платы полностью стёрта. Теперь нажмите «Прошить объектовый прибор».");
+  } catch (e) {
+    showObjError(`Ошибка полной очистки flash: ${e.message || e}`);
+    status.textContent = "Ошибка очистки flash";
+  } finally {
+    appState.objBusy = false;
+    updateObjectButtons();
+  }
+}
+
 function clearObjectAlerts() {
   $("obj-action-error").classList.add("hidden");
   $("obj-action-ok").classList.add("hidden");
@@ -841,6 +972,12 @@ function setupBaseTab() {
   $("btn-base-provision").addEventListener("click", provisionBaseDevice);
   $("base-net").addEventListener("input", () => {
     appState.baseNetEdited = true;
+    try {
+      const p = parseNetcode($("base-net").value.trim());
+      setTxSelectValue($("base-tx"), p.txDbm);
+    } catch {
+      // неполный ввод
+    }
   });
 
   $("btn-toggle-secret").addEventListener("click", () => {
@@ -930,7 +1067,7 @@ async function flashBaseFromBundle() {
   if (appState.baseBusy) return;
   clearBaseAlerts();
   if (!appState.manifest?.base) {
-    showBaseError("В папке configurator/firmware/ нет собранного образа base.bin. Запустите ./build_fw.sh или выберите .bin вручную.");
+    showBaseError("В папке firmware/ нет собранного образа base.bin. Запустите make all или выберите .bin вручную.");
     return;
   }
   try {
@@ -1063,8 +1200,9 @@ async function provisionBaseDevice() {
     showBaseError("Неверный секретный ключ сети (SMS1-…). Проверьте опечатки.");
     return;
   }
+  let parsedNet;
   try {
-    parseNetcode(netStr);
+    parsedNet = parseNetcode(netStr);
   } catch (e) {
     showBaseError(`Неверный код сети: ${e.message}`);
     return;
@@ -1079,12 +1217,24 @@ async function provisionBaseDevice() {
     return;
   }
 
+  let netToSend = netStr;
+  let txDbm = parsedNet.txDbm;
+  const baseTxEl = $("base-tx");
+  if (baseTxEl) {
+    txDbm = parseStrictInt(baseTxEl.value);
+    if (!Number.isInteger(txDbm) || txDbm < -9 || txDbm > 22) {
+      showBaseError("Выберите корректную мощность передатчика (−9…22 дБм).");
+      return;
+    }
+    netToSend = formatNetcode({ ...parsedNet, txDbm });
+  }
+
   appState.baseBusy = true;
   updateBaseUI("Запись…", "badge-warn");
 
   try {
     const r = await appState.baseSerial.request(
-      { cmd: "provision", secret: secretStr, net: netStr, rr, line, base_id: baseId },
+      { cmd: "provision", secret: secretStr, net: netToSend, rr, line, base_id: baseId },
       5000
     );
     if (!r || r.ok !== true) {
@@ -1100,7 +1250,7 @@ async function provisionBaseDevice() {
     appState.baseInfo = null;
     updateBaseUI("Настроен (режим Sur-Gard)", "badge-ok");
     showBaseOk(
-      `Базовый прибор настроен (ID=${baseId}, приёмник RR=${String(rr).padStart(2, "0")}, линия L=${line}) и перезапустился в режим Sur-Gard. ` +
+      `Базовый прибор настроен (ID=${baseId}, приёмник RR=${String(rr).padStart(2, "0")}, линия L=${line}, ${formatTxPowerLabel(txDbm)}) и перезапустился в режим Sur-Gard. ` +
       `Подключите его по USB к ПК с Центром охраны (источник Sur-Gard, 38400 7E1).`
     );
   } catch (e) {
@@ -1154,6 +1304,7 @@ function setupNewNetTab() {
 
   $("nn-freq").addEventListener("input", updateWarnings);
   $("nn-tx").addEventListener("input", updateWarnings);
+  $("nn-tx").addEventListener("change", updateWarnings);
   updateWarnings();
 
   $("btn-newnet-gen").addEventListener("click", () => {
@@ -1165,7 +1316,8 @@ function setupNewNetTab() {
       const sf = parseStrictInt($("nn-sf").value);
       const cr = parseStrictInt($("nn-cr").value);
       const txDbm = parseStrictInt($("nn-tx").value);
-      const res = createNetwork({ freqKhz, bwHz100, sf, cr, txDbm });
+      const region = $("nn-region") ? $("nn-region").value : "";
+      const res = createNetwork({ freqKhz, bwHz100, sf, cr, txDbm, region });
       $("nn-out-secret").value = res.secret;
       $("nn-out-net").value = res.netcode;
       $("nn-result").classList.remove("hidden");

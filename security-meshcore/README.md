@@ -20,8 +20,15 @@
 ## Состав каталога
 
 ```
+VERSION                   текущая версия прошивок (автоинкремент патча при make all)
+Makefile                  docker-builder, all, archives, run-object, run-base, test, clean
 docs/                     проект, план, протокол, стенд
-configurator/             веб-конфигуратор с прошивкой (Chrome/Edge, macOS/Linux/Windows, офлайн)
+configurator/             два независимых веб-конфигуратора:
+  base_configurator/      создание сети и обслуживание базовых станций (Chrome/Edge, офлайн)
+  object_configurator/    прошивка и настройка объектовых приборов + схема распиновки
+  tests/                  JS-тесты конфигураторов (node --test)
+tools/Dockerfile          Docker-образ для сборки прошивок ESP32-S3 и тестов
+tools/docker_build_fw.sh  скрипт сборки однофайловых прошивок внутри Docker
 tools/smcfg.py            создание сети, настройка приборов по USB
 tools/harden.py           инспекция eFuse, прожиг ключа шифрования smkv (HMAC_UP) и план Flash Encryption
 tools/sc_sim.py           имитатор ЦО: приём строк Sur-Gard, ответы 0x06/0x15
@@ -39,10 +46,20 @@ firmware/src/kvbench/     измеритель хранилища на плат�
 firmware/test/            модульные тесты (Unity), по набору на модуль
 ```
 
-## Сборка и тесты
+## Сборка и тесты (Docker + Makefile)
 
-Нужны PlatformIO Core 6.1 и Python 3.8+ с pyserial (для инструментов ещё
-cryptography и pytest). Команды из каталога `firmware/`:
+Прошивки в репозиторий не коммитятся (исключены в `.gitignore`) и собираются внутри Docker:
+
+```
+make docker-builder   # собрать Docker-образ (tools/Dockerfile)
+make all              # увеличить патч-версию в VERSION и собрать object.bin/base.bin в configurator/firmware/ и подкаталоги конфигураторов
+make archives         # собрать zip-архивы обоих конфигураторов с прошивками в dist/ (зависит от make all)
+make test             # прогнать все тесты (native C++, pytest, node --test)
+make run-object       # запустить объектовый конфигуратор (uv run python ...)
+make run-base         # запустить базовый конфигуратор (uv run python ...)
+```
+
+Либо напрямую в каталоге `firmware/` при локальном PlatformIO Core 6.1:
 
 ```
 pio test -e native                    # модульные тесты на ПК
@@ -137,48 +154,31 @@ tools/remote.sh python ../tools/sc_sim.py /dev/ttyACM0 --duration 70 --json
 
 ## Веб-конфигуратор и распространение (macOS / Linux / Windows)
 
-Каталог `configurator/` — самодостаточное статическое веб-приложение (Web Serial API +
-локальный `esptool-js` + собранные прошивки в `configurator/firmware/`). Работает полностью
-офлайн в **Google Chrome** или **Microsoft Edge**.
+В каталоге `configurator/` находятся два **полностью независимых** статических веб-приложения
+(Web Serial API + локальный `esptool-js`, офлайн, **Google Chrome** / **Microsoft Edge**):
 
-Интерфейсы разделены по ролям:
-- **`index.html`** (`start-object.bat`) — **объектовый конфигуратор** для техников: прошивка и настройка объектовых приборов, входов и режима охраны (секретных ключей сети здесь нет).
-- **`base.html`** (`start-base.bat`) — **базовый конфигуратор** для администратора: создание радиосети (`SMS1-…`/`SMN1-…`) и обслуживание базовых станций (прошивка, запись ключей, ID базовой 0–255, Sur-Gard RR/L).
+- **`configurator/object_configurator/`** — для техников: прошивка и полная очистка flash объектовых приборов, настройка входов, мощности передатчика (дБм / мВт), режима охраны и интерактивная схема распиновки Heltec V4 (`pinout.svg`). Секретных ключей сети здесь нет.
+- **`configurator/base_configurator/`** — для администратора: создание радиосети (`SMS1-…`/`SMN1-…`, включая опциональный регион/scope MeshCore `#имя`) и обслуживание базовых станций (прошивка, запись ключей, ID базовой 0–255, Sur-Gard RR/L, мощность передатчика дБм / мВт).
 
-### Пересборка прошивок (для разработчика)
+### Сборка прошивок и архивов для передачи
 
 ```
-cd configurator
-./build_fw.sh             # собрать образы object/base и обновить firmware/manifest.json
-node --test tests/*.test.mjs
+make docker-builder   # один раз: собрать Docker-образ
+make all              # увеличить патч в VERSION, собрать object.bin + base.bin
+make archives         # собрать dist/base_configurator-v<VER>.zip и dist/object_configurator-v<VER>.zip
 ```
-
-### Как распространять
-
-Передайте каталог `configurator/` (ZIP-архивом, на флешке или выложите на любой внутренний
-**HTTPS**-сервер — для Web Serial нужен либо `https://`, либо локальный `http://127.0.0.1`).
-Техникам можно выдавать комплект вообще без `base.html`, `start-base.bat` и `firmware/base.bin`.
-
-Что входит в комплект `configurator/`:
-- `index.html` + `start-object.bat` — интерфейс объектового прибора;
-- `base.html` + `start-base.bat` — интерфейс базовой станции и создания сети;
-- `styles.css`, `js/`, `vendor/` — общие скрипты и `esptool-js`;
-- `firmware/manifest.json`, `firmware/object.bin`, `firmware/base.bin` — единые файлы прошивок (адрес `0x0`, перепрошивка не меняет настройки в `smkv`);
-- `serve.ps1` — локальный сервер для Windows без Python;
-- `serve.py` — локальный сервер для macOS / Linux / Windows (`python3 serve.py` или `python3 serve.py --base`).
 
 ### Запуск у пользователя
 
-- **Windows (ничего ставить не нужно):** распаковать, например, в `C:\meshcore-configurator` и запустить:
-  - `start-object.bat` — объектовый прибор (`http://127.0.0.1:8765/`);
-  - `start-base.bat` — базовая станция и создание сети (`http://127.0.0.1:8765/base.html`).
-- **macOS / Linux:** `python3 serve.py` (объектовый) или `python3 serve.py --base` (базовый).
-- **С HTTPS-сервера:** открыть `https://…/index.html` или `https://…/base.html` в Chrome/Edge.
+- **Windows (ничего ставить не нужно):** распаковать нужный архив и запустить `start.bat`:
+  - `object_configurator/start.bat` → `http://127.0.0.1:8765/`;
+  - `base_configurator/start.bat` → `http://127.0.0.1:8766/`.
+- **macOS / Linux:** `make run-object` / `make run-base` (через `uv`) или `python3 serve.py` внутри соответствующего каталога.
+- **С HTTPS-сервера:** выложить содержимое `object_configurator/` или `base_configurator/` и открыть в Chrome/Edge.
 
 **Безопасность при распространении:**
-- Техникам вместе с объектовым конфигуратором передавайте только **код сети (`SMN1-…`)** — он не секретен.
-- **Секретный ключ (`SMS1-…`)** храните отдельно у администратора и используйте только в `base.html` (каждой активной базе в одной сети задайте уникальный **ID базовой станции 0–255**).
-- Каталог `configurator/tests/` и скрипт `build_fw.sh` при упаковке архива можно не включать.
+- Техникам передавайте только `object_configurator-v<VER>.zip` и **код сети (`SMN1-…`)** — он не секретен.
+- **Секретный ключ (`SMS1-…`)** и `base_configurator-v<VER>.zip` храните у администратора (каждой активной базе в одной сети задайте уникальный **ID базовой станции 0–255**).
 
 ## Этап 3 (сон и защита хранилища)
 

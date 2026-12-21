@@ -40,12 +40,14 @@ extern RADIO_CLASS radio;
 
 MeshTransport::MeshTransport() : mesh::Mesh(radio_driver, ms_clock, mesh_rng, rtc_clock, pool, tables) {
   memset(&ch_, 0, sizeof ch_);
+  memset(&scope_, 0, sizeof scope_);
 }
 
 bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   ready_ = false;
   asleep_ = false;
   rng_ = rng;
+  memset(&scope_, 0, sizeof scope_);
   if (!sm::netFieldsValid(net)) return false;
   if (!radio_init()) {
     board.loRaFEMControl.setSleepModeEnable();
@@ -63,13 +65,21 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   crypto_wipe(h, sizeof h);
   mesh::Utils::sha256(ch_.hash, sizeof ch_.hash, ch_.secret, kChannelSecret);
 
+  if (net.region[0] != '\0') {
+    // Ключ публичного хэштег-региона MeshCore: SHA-256("#name")[0..15] (как TransportKeyStore::getAutoKeyFor).
+    mesh::Utils::sha256(scope_.key, sizeof scope_.key,
+                        (const uint8_t*)net.region, (int)strlen(net.region));
+  }
+
   mesh::Mesh::begin();
   radio_driver.setParams(net.freq_khz / 1000.0f, net.bw_hz100 / 10.0f, net.sf, net.cr);
   int8_t tx_dbm = net.tx_dbm;
   if (tx_dbm < kMinTxDbm) tx_dbm = kMinTxDbm;
   if (tx_dbm > kMaxTxDbm) tx_dbm = kMaxTxDbm;
   radio_driver.setTxPower(tx_dbm);
-  uint32_t rtt = radio_driver.getEstAirtimeFor(kMaxReqRaw) + radio_driver.getEstAirtimeFor(kMaxRespRaw);
+  int scope_extra = scope_.isNull() ? 0 : 4;   // transport_codes[2] (4 байта) при ROUTE_TYPE_TRANSPORT_FLOOD
+  uint32_t rtt = radio_driver.getEstAirtimeFor(kMaxReqRaw + scope_extra) +
+                 radio_driver.getEstAirtimeFor(kMaxRespRaw + scope_extra);
   fast_retry_ms_ = rtt + rtt / 2 + kRttMarginMs;
   ready_ = true;
   return true;
@@ -105,7 +115,14 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
       esp_fill_random(rnd, sizeof rnd);
     delay_ms = (uint32_t)((unsigned)rnd[0] | ((unsigned)rnd[1] << 8)) % 401u;
   }
-  sendFlood(pkt, delay_ms);
+  if (scope_.isNull()) {
+    sendFlood(pkt, delay_ms);
+  } else {
+    uint16_t codes[2];
+    codes[0] = scope_.calcTransportCode(pkt);
+    codes[1] = 0;
+    sendFlood(pkt, codes, delay_ms);
+  }
   return true;
 }
 

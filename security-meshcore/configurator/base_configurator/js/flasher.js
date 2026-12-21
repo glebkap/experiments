@@ -141,3 +141,68 @@ export async function flashEsp32S3(
     }
   }
 }
+
+/**
+ * Полностью стирает всю flash-память ESP32-S3 (включая загрузчик, прошивку, ключи, настройки и очередь).
+ */
+export async function eraseEsp32S3Flash(port, { onProgress = null, onLog = null } = {}) {
+  if (!port) throw new Error("Порт не выбран.");
+
+  const log = (text) => {
+    if (onLog && text) onLog(String(text));
+  };
+
+  const terminal = {
+    clean() {},
+    writeLine(data) {
+      log(data + "\n");
+    },
+    write(data) {
+      log(data);
+    },
+  };
+
+  const transport = new Transport(port, false);
+  const loader = new ESPLoader({
+    transport,
+    baudrate: 115200,
+    romBaudrate: 115200,
+    terminal,
+  });
+
+  let connected = false;
+  try {
+    log("Подключение к загрузчику ESP32-S3…\n");
+    if (onProgress) onProgress(10, "Подключение к загрузчику ESP32-S3…");
+    const chip = await loader.main("default_reset");
+    connected = true;
+    log(`Обнаружен чип: ${chip}\n`);
+
+    if (onProgress) onProgress(40, "Полная очистка flash…");
+    log("Выполняется eraseFlash() (полная очистка flash)…\n");
+    await loader.eraseFlash();
+
+    if (onProgress) onProgress(100, "Flash полностью стёрта");
+    log("Flash-память полностью очищена.\n");
+    try {
+      await transport.setDTR(false);
+      await transport.setRTS(true);
+      await new Promise((r) => setTimeout(r, 100));
+      await transport.setRTS(false);
+    } catch {
+      await loader.after("hard_reset");
+    }
+    return { chip };
+  } finally {
+    if (connected) {
+      try {
+        await Promise.race([
+          transport.disconnect(),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
+      } catch {
+        // игнорируем ошибку закрытия
+      }
+    }
+  }
+}

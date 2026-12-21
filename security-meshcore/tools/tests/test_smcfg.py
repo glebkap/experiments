@@ -88,7 +88,21 @@ def test_newnet_strings_parse_back(capsys):
     priv = smcfg.parse_secret(secret[0])
     n = smcfg.parse_netcode(net[0])
     assert n["base_pub"] == pub_of(priv)
-    assert (n["freq_khz"], n["bw_hz100"], n["sf"], n["cr"], n["tx_dbm"]) == (868950, 625, 9, 5, -3)
+    assert (n["freq_khz"], n["bw_hz100"], n["sf"], n["cr"], n["tx_dbm"], n["region"]) == (
+        868950, 625, 9, 5, -3, ""
+    )
+
+
+def test_newnet_with_region_parses_back(capsys):
+    rc = smcfg.main(["newnet", "--freq-khz", "868950", "--bw", "125", "--sf", "9", "--cr", "5",
+                     "--tx", "14", "--region", "msk-1"])
+    assert rc == 0
+    words = capsys.readouterr().out.split()
+    net = [w for w in words if w.startswith("SMN1-")]
+    assert len(net) == 1
+    n = smcfg.parse_netcode(net[0])
+    assert n["region"] == "#msk-1"
+    assert smcfg.main(["newnet", "--region", "bad region!"]) == 1
 
 
 def test_netcode_matches_cpp_vectors():
@@ -96,11 +110,12 @@ def test_netcode_matches_cpp_vectors():
     assert len(v["netcodes"]) >= 3 and len(v["secrets"]) >= 2
     for e in v["netcodes"]:
         pub = bytes.fromhex(e["base_pub"])
-        s = smcfg.format_netcode(pub, e["freq_khz"], e["bw_hz100"], e["sf"], e["cr"], e["tx_dbm"])
+        reg = e.get("region", "")
+        s = smcfg.format_netcode(pub, e["freq_khz"], e["bw_hz100"], e["sf"], e["cr"], e["tx_dbm"], region=reg)
         assert s == e["str"]
         n = smcfg.parse_netcode(e["str"])
         assert n == {"base_pub": pub, "freq_khz": e["freq_khz"], "bw_hz100": e["bw_hz100"],
-                     "sf": e["sf"], "cr": e["cr"], "tx_dbm": e["tx_dbm"]}
+                     "sf": e["sf"], "cr": e["cr"], "tx_dbm": e["tx_dbm"], "region": reg}
         # те же правила разбора, что у C++: регистр, пробелы и «-» внутри, опечатка
         assert smcfg.parse_netcode(" " + e["str"][:20].lower() + "- " + e["str"][20:] + "\n") == n
         bad = e["str"][:30] + ("B" if e["str"][30] == "A" else "A") + e["str"][31:]

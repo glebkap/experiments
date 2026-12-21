@@ -37,7 +37,7 @@
     <div class="alert alert-danger hidden" id="browser-warning" role="alert">
       <strong>Web Serial недоступен.</strong>
       Откройте эту страницу в <strong>Google Chrome</strong> или <strong>Microsoft Edge</strong> по адресу
-      <code>https://…</code> или локально через <code>start-object.bat</code> / <code>python3 serve.py</code> (<code>http://127.0.0.1:8765</code>).
+      <code>https://…</code> или локально через <code>start.bat</code> / <code>make run-object</code> / <code>python3 serve.py</code> (<code>http://127.0.0.1:8765</code>).
     </div>
 
     <!-- ===================== ОБЪЕКТОВЫЙ ПРИБОР ===================== -->
@@ -93,7 +93,7 @@
         </p>
         <div class="row wrap">
           <button class="btn btn-secondary" id="btn-obj-flash" type="button">Прошить объектовый прибор</button>
-          <a class="btn btn-ghost" id="btn-obj-download-bin" href="./firmware/object.bin" download="security-meshcore-object.bin">Скачать object.bin (esptool, 0x0)</a>
+          <button class="btn btn-danger-outline" id="btn-obj-erase-flash" type="button">Полностью стереть flash</button>
         </div>
         <div class="row wrap mt-sm">
           <label class="check">
@@ -137,6 +137,10 @@
           <label class="field">
             <span>Быстрых повторов (1–8)</span>
             <input type="number" id="cfg-retries" min="1" max="8" value="4">
+          </label>
+          <label class="field">
+            <span>Мощность передатчика (дБм / мВт)</span>
+            <select id="cfg-tx"></select>
           </label>
         </div>
 
@@ -208,6 +212,13 @@
           Входы 1–4 поддерживают АЦП (NO, NC, EOL, EOL2), входы 5–7 — цифровые (NO, NC).
           Колонка «Сейчас» обновляется раз в секунду при подключённом приборе.
         </p>
+
+        <details class="pinout-box mt-sm" open>
+          <summary>Распиновка платы Heltec WiFi LoRa 32 V4 (входы 1–7, GND, 3V3)</summary>
+          <div class="pinout-wrap">
+            <img src="./pinout.svg" alt="Распиновка Heltec WiFi LoRa 32 V4: входы 1–4 на GPIO 4, 6, 15, 16; входы 5–7 на GPIO 33, 47, 48; GND и 3V3" class="pinout-img">
+          </div>
+        </details>
 
         <div class="table-wrap">
           <table class="inputs-table" id="inputs-table">

@@ -147,7 +147,7 @@ static NetCode netFor(const uint8_t priv[32]) {
 }
 
 static std::string netStr(const NetCode& c) {
-  char s[96];
+  char s[kNetCodeMaxStrLen + 1];
   TEST_ASSERT_TRUE(formatNetCode(c, s, sizeof s) > 0);
   return s;
 }

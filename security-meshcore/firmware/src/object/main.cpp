@@ -29,18 +29,22 @@
 
 namespace {
 
-constexpr char kVer[] = "0.1.0";
+#ifndef SM_FW_VERSION
+#define SM_FW_VERSION "0.1.0"
+#endif
+constexpr char kVer[] = SM_FW_VERSION;
 constexpr uint16_t kDefaultScreenS = 60;
 
 // Ключи хранилища (evq — у EventQueue).
 constexpr char kKeyDev[] = "devkey";   // 32 байта закрытого ключа прибора
-constexpr char kKeySet[] = "objset";   // настройки: сеть и ObjectCfg одной записью, версия kSetVersion
+constexpr char kKeySet[] = "objset";   // настройки: сеть и ObjectCfg одной записью (v2 или v3)
 
-constexpr uint8_t kSetVersion = 2;
+constexpr uint8_t kSetVersionV2 = 2;   // 1(ver) + 43(net без региона) + 93(cfg) = 137 Б
+constexpr uint8_t kSetVersionV3 = 3;   // 1(ver) + 1(net_len) + net(43..74) + 93(cfg) <= 169 Б
 constexpr size_t kInputRec = 12;
-constexpr size_t kNetLen = sm::kNetCodeBinLen;   // двоичное тело кода сети (как SMN1-…)
-constexpr size_t kCfgOff = 1 + kNetLen;          // начало полей ObjectCfg в записи
-constexpr size_t kSetLen = kCfgOff + 9 + kInputRec * sm::INPUT_COUNT;
+constexpr size_t kCfgBinLen = 9 + kInputRec * sm::INPUT_COUNT;
+constexpr size_t kSetV2Len = 1 + sm::kNetCodeBinLen + kCfgBinLen;
+constexpr size_t kSetMaxLen = 2 + sm::kNetCodeMaxBinLen + kCfgBinLen;
 
 EspRng rng;
 NvsKv raw_kv;
@@ -108,13 +112,26 @@ void put16(uint8_t* p, uint16_t v) {
 uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
 // Настройки — одна запись, пишется одним put (сеть и номер объекта не расходятся):
-// version u8 | net (kNetLen байт, двоичное тело кода сети) |
-// object u16 | test_min u16 | retries u8 | batt_mv u16 | screen_s u16 |
+// v2 (без региона): version(2) | net(43) | cfg(93)
+// v3 (с регионом):  version(3) | net_len u8 | net(net_len) | cfg(93)
+// cfg: object u16 | test_min u16 | retries u8 | batt_mv u16 | screen_s u16 |
 // 7 × (purpose u8, contact u8, zone u16, part u8, debounce_ms u16, restore u8, min_s u16, code u16)
-bool encodeSettings(const sm::ObjectCfg& c, const sm::NetCode& n, uint8_t rec[kSetLen]) {
-  rec[0] = kSetVersion;
-  if (!sm::encodeNetBin(n, rec + 1)) return false;
-  uint8_t* b = rec + kCfgOff;
+size_t encodeSettings(const sm::ObjectCfg& c, const sm::NetCode& n, uint8_t rec[kSetMaxLen]) {
+  uint8_t nb[sm::kNetCodeMaxBinLen];
+  size_t nlen = sm::encodeNetBin(n, nb, sizeof nb);
+  if (nlen == 0) return 0;
+  size_t off = 0;
+  if (nlen == sm::kNetCodeBinLen) {
+    rec[0] = kSetVersionV2;
+    memcpy(rec + 1, nb, nlen);
+    off = 1 + nlen;
+  } else {
+    rec[0] = kSetVersionV3;
+    rec[1] = (uint8_t)nlen;
+    memcpy(rec + 2, nb, nlen);
+    off = 2 + nlen;
+  }
+  uint8_t* b = rec + off;
   put16(b + 0, c.object);
   put16(b + 2, c.test_period_min);
   b[4] = c.fast_retries;
@@ -132,14 +149,30 @@ bool encodeSettings(const sm::ObjectCfg& c, const sm::NetCode& n, uint8_t rec[kS
     put16(p + 8, x.min_interval_s);
     put16(p + 10, x.custom_code);
   }
-  return true;
+  return off + kCfgBinLen;
 }
 
 bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCode* n) {
-  if (len != kSetLen || rec[0] != kSetVersion) return false;
+  if (len < 1) return false;
+  const uint8_t* net_ptr = nullptr;
+  size_t net_len = 0;
+  const uint8_t* b = nullptr;
+  if (rec[0] == kSetVersionV2) {
+    if (len != kSetV2Len) return false;
+    net_ptr = rec + 1;
+    net_len = sm::kNetCodeBinLen;
+    b = rec + 1 + sm::kNetCodeBinLen;
+  } else if (rec[0] == kSetVersionV3) {
+    if (len < 2 + sm::kNetCodeBinLen + kCfgBinLen || len > kSetMaxLen) return false;
+    net_len = rec[1];
+    if (len != 2 + net_len + kCfgBinLen) return false;
+    net_ptr = rec + 2;
+    b = rec + 2 + net_len;
+  } else {
+    return false;
+  }
   sm::NetCode nc;
-  if (!sm::decodeNetBin(rec + 1, kNetLen, &nc)) return false;
-  const uint8_t* b = rec + kCfgOff;
+  if (!sm::decodeNetBin(net_ptr, net_len, &nc)) return false;
   sm::ObjectCfg r;
   memset(&r, 0, sizeof r);
   r.object = get16(b + 0);
@@ -167,7 +200,7 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
 }
 
 bool loadSettings(sm::ObjectCfg* c, sm::NetCode* n) {
-  uint8_t b[kSetLen];
+  uint8_t b[kSetMaxLen];
   size_t len = 0;
   return kv_store->get(kKeySet, b, sizeof b, &len) && decodeSettings(b, len, c, n);
 }
@@ -245,8 +278,9 @@ class Handlers final : public sm::CfgHandlers {
   bool loadObject(sm::ObjectCfg* c, sm::NetCode* n) override { return loadSettings(c, n); }
 
   bool saveObject(const sm::ObjectCfg& c, const sm::NetCode& n) override {
-    uint8_t b[kSetLen];
-    return encodeSettings(c, n, b) && kv_store->put(kKeySet, b, sizeof b);
+    uint8_t b[kSetMaxLen];
+    size_t len = encodeSettings(c, n, b);
+    return len > 0 && kv_store->put(kKeySet, b, len);
   }
 
   // Настройки, от имени которых ядро ставит события в очередь (загружены при запуске).

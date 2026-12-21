@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Создание сети и настройка приборов по USB (протокол — docs/protocol.md, «Настройка по USB»).
 
-  smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14
+  smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14 [--region "#msk"]
   smcfg.py info PORT
   smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1 [--base-id 1]
   smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json]
@@ -60,8 +60,32 @@ def _ascii_lower(ch):
     return chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
 
 
-def _decode(s, prefix, want):
-    """<prefix><base32> -> ровно want байт; ValueError при любой ошибке."""
+MAX_REGION_LEN = 30
+_NET_BIN_MIN = 43
+_NET_BIN_MAX = 41 + 1 + MAX_REGION_LEN + 2   # 74
+
+
+def normalize_region(region):
+    """Нормализует имя региона MeshCore: '' (не задан) или '#<имя>' (2..30 символов [A-Za-z0-9_-])."""
+    if region is None:
+        return ""
+    if not isinstance(region, str):
+        raise ValueError("регион должен быть строкой")
+    s = region.strip()
+    if not s:
+        return ""
+    if not s.startswith("#"):
+        s = "#" + s
+    if not (2 <= len(s) <= MAX_REGION_LEN):
+        raise ValueError("длина региона с '#' вне 2…%d символов" % MAX_REGION_LEN)
+    for ch in s[1:]:
+        if not (ch.isascii() and (ch.isalnum() or ch in "-_")):
+            raise ValueError("регион допускает только латиницу, цифры, '-' и '_'")
+    return s
+
+
+def _decode_range(s, prefix, min_want, max_want):
+    """<prefix><base32> -> [min_want..max_want] байт; ValueError при любой ошибке."""
     if not isinstance(s, str):
         raise ValueError("не строка")
     s = s.lstrip(_SPACE)
@@ -84,17 +108,22 @@ def _decode(s, prefix, want):
         acc = (acc << 5) | v
         bits += 5
         if bits >= 8:
-            if len(out) >= want:
+            if len(out) >= max_want:
                 raise ValueError("строка длиннее нужного")
             out.append(acc >> (bits - 8))
             bits -= 8
             acc &= (1 << bits) - 1
-    if len(out) != want or bits >= 5 or acc != 0:
+    if not (min_want <= len(out) <= max_want) or bits >= 5 or acc != 0:
         raise ValueError("неверная длина строки")
     return bytes(out)
 
 
-def _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm):
+def _decode(s, prefix, want):
+    """<prefix><base32> -> ровно want байт; ValueError при любой ошибке."""
+    return _decode_range(s, prefix, want, want)
+
+
+def _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm, region=""):
     if not 150000 <= freq_khz <= 960000:
         raise ValueError("частота вне 150000…960000 кГц")
     if bw_hz100 not in (625, 1250, 2500, 5000):
@@ -105,27 +134,48 @@ def _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm):
         raise ValueError("CR вне 5…8")
     if not -128 <= tx_dbm <= 127:
         raise ValueError("мощность вне -128…127 дБм")
+    return normalize_region(region)
 
 
-def format_netcode(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm):
+def format_netcode(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm, region=""):
     """Код сети SMN1-…; ValueError, если поля вне границ."""
     if len(base_pub) != 32:
         raise ValueError("base_pub — 32 байта")
-    _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm)
+    reg = _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm, region)
     b = bytes(base_pub) + freq_khz.to_bytes(4, "little") + bw_hz100.to_bytes(2, "little") + \
         bytes([sf, cr, tx_dbm & 0xFF])
+    if reg:
+        rb = reg.encode("ascii")
+        b += bytes([len(rb)]) + rb
     return _encode(NET_PREFIX, b + _crc16(b).to_bytes(2, "little"))
 
 
 def parse_netcode(s):
-    """SMN1-… -> dict(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm); ValueError при ошибке."""
-    b = _decode(s, NET_PREFIX, 43)
-    if _crc16(b[:41]) != int.from_bytes(b[41:43], "little"):
+    """SMN1-… -> dict(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm, region); ValueError при ошибке."""
+    b = _decode_range(s, NET_PREFIX, _NET_BIN_MIN, _NET_BIN_MAX)
+    if len(b) == _NET_BIN_MIN:
+        crc_off = 41
+        region = ""
+    else:
+        if len(b) < 46:
+            raise ValueError("неверная длина кода сети")
+        rlen = b[41]
+        if not (2 <= rlen <= MAX_REGION_LEN) or len(b) != 44 + rlen:
+            raise ValueError("неверная длина региона в коде сети")
+        try:
+            region = b[42:42 + rlen].decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("неверная кодировка региона в коде сети")
+        if not region.startswith("#") or normalize_region(region) != region:
+            raise ValueError("неверный регион в коде сети")
+        crc_off = 42 + rlen
+    if _crc16(b[:crc_off]) != int.from_bytes(b[crc_off:crc_off + 2], "little"):
         raise ValueError("неверная контрольная сумма кода сети")
     tx = b[40] - 256 if b[40] >= 128 else b[40]
     r = {"base_pub": b[:32], "freq_khz": int.from_bytes(b[32:36], "little"),
-         "bw_hz100": int.from_bytes(b[36:38], "little"), "sf": b[38], "cr": b[39], "tx_dbm": tx}
-    _check_fields(r["freq_khz"], r["bw_hz100"], r["sf"], r["cr"], r["tx_dbm"])
+         "bw_hz100": int.from_bytes(b[36:38], "little"), "sf": b[38], "cr": b[39],
+         "tx_dbm": tx, "region": region}
+    _check_fields(r["freq_khz"], r["bw_hz100"], r["sf"], r["cr"], r["tx_dbm"], r["region"])
     return r
 
 
@@ -260,7 +310,7 @@ def cmd_newnet(a):
         return _fail("--bw: 62.5, 125, 250 или 500")
     priv = secrets.token_bytes(32)
     try:
-        net = format_netcode(public_key(priv), a.freq_khz, bw, a.sf, a.cr, a.tx)
+        net = format_netcode(public_key(priv), a.freq_khz, bw, a.sf, a.cr, a.tx, region=a.region)
     except ValueError as e:
         return _fail(str(e))
     print("Секретный ключ сети (только для provision-base, хранить в тайне): " + format_secret(priv))
@@ -418,6 +468,7 @@ def main(argv=None):
     s.add_argument("--sf", type=int, default=9)
     s.add_argument("--cr", type=int, default=5)
     s.add_argument("--tx", type=int, default=14, help="мощность, дБм")
+    s.add_argument("--region", default="", help="регион/scope MeshCore (напр. #msk; по умолчанию не задан)")
     s.set_defaults(fn=cmd_newnet)
 
     s = sub.add_parser("info", help="вид прошивки, версия, настроен ли прибор")

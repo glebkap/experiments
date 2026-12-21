@@ -13,7 +13,7 @@ import {
   applyArmMode,
   explainError,
   loopLabel,
-} from "../js/cfg.js";
+} from "../object_configurator/js/cfg.js";
 
 test("defaultCfg is valid", () => {
   const c = defaultCfg(123);
@@ -126,43 +126,88 @@ test("parseStrictInt rejects floats, scientific notation, and trailing garbage",
   assert.equal(Number.isNaN(parseStrictInt(" ")), true);
 });
 
-test("single-file firmware manifest, base.html, and index.html preserve settings on reflash", () => {
+test("base_configurator and object_configurator are independent, have no download buttons, and support full flash erase & region", () => {
   const dir = path.dirname(fileURLToPath(import.meta.url));
-  const baseHtml = fs.readFileSync(path.join(dir, "..", "base.html"), "utf8");
-  const objHtml = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
+  const baseDir = path.join(dir, "..", "base_configurator");
+  const objDir = path.join(dir, "..", "object_configurator");
+  const baseHtml = fs.readFileSync(path.join(baseDir, "index.html"), "utf8");
+  const objHtml = fs.readFileSync(path.join(objDir, "index.html"), "utf8");
+
+  // Независимые файлы в обеих поддиректориях
+  for (const d of [baseDir, objDir]) {
+    for (const rel of [
+      "index.html",
+      "styles.css",
+      "serve.py",
+      "serve.ps1",
+      "start.bat",
+      "js/app.js",
+      "js/cfg.js",
+      "js/flasher.js",
+      "js/netcode.js",
+      "js/serial.js",
+      "js/x25519.js",
+      "vendor/esptool-js.bundle.js",
+    ]) {
+      assert.equal(fs.existsSync(path.join(d, rel)), true, `missing ${d}/${rel}`);
+    }
+    const html = fs.readFileSync(path.join(d, "index.html"), "utf8");
+    // Нет ссылок на родительскую директорию и нет кнопок скачивания прошивки
+    assert.doesNotMatch(html, /\.\.\//);
+    assert.doesNotMatch(html, /\bdownload=/i);
+    assert.doesNotMatch(html, /download-bin/i);
+  }
+
+  // Проверки базового конфигуратора
   assert.match(baseHtml, /id="base-id"[^>]*value="1"/);
+  assert.match(baseHtml, /id="base-tx"/);
+  assert.match(baseHtml, /id="nn-tx"/);
   assert.match(baseHtml, /38400 7E1/);
   assert.doesNotMatch(baseHtml, /115200 8N1/);
-  assert.match(baseHtml, /firmware\/base\.bin/);
   assert.match(baseHtml, /id="base-flash-erase"/);
   assert.doesNotMatch(baseHtml, /id="base-flash-erase"[^>]*checked/);
   assert.match(baseHtml, /id="base-manual-addr"[^>]*value="0x0"/);
-  assert.match(objHtml, /firmware\/object\.bin/);
+  assert.match(baseHtml, /id="nn-region"/);
+
+  // Проверки объектового конфигуратора
+  assert.match(objHtml, /id="cfg-tx"/);
   assert.match(objHtml, /id="obj-flash-erase"/);
   assert.doesNotMatch(objHtml, /id="obj-flash-erase"[^>]*checked/);
   assert.match(objHtml, /id="obj-manual-addr"[^>]*value="0x0"/);
+  assert.match(objHtml, /id="btn-obj-erase-flash"/);
+  assert.match(objHtml, /src="\.\/pinout\.svg"/);
+  assert.equal(fs.existsSync(path.join(objDir, "pinout.svg")), true);
 
-  const manifest = JSON.parse(
-    fs.readFileSync(path.join(dir, "..", "firmware", "manifest.json"), "utf8")
-  );
-  for (const role of ["base", "object"]) {
-    assert.equal(manifest[role].address, "0x0");
-    assert.equal(manifest[role].path, `${role}.bin`);
-    assert.equal("files" in manifest[role], false);
-    const binPath = path.join(dir, "..", "firmware", manifest[role].path);
-    assert.equal(fs.existsSync(binPath), true);
-    const buf = fs.readFileSync(binPath);
-    assert.equal(buf.length, manifest[role].size);
-    assert.equal(buf[0], 0xe9);
-    assert.equal(buf.length < 0xc90000, true); // не перекрывает раздел smkv (0xc90000)
+  // Если прошивки собраны (make all), проверяем валидность образов и манифестов
+  const manifestPath = path.join(dir, "..", "firmware", "manifest.json");
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    for (const [role, sub] of [
+      ["base", baseDir],
+      ["object", objDir],
+    ]) {
+      assert.equal(manifest[role].address, "0x0");
+      assert.equal(manifest[role].path, `${role}.bin`);
+      assert.equal("files" in manifest[role], false);
+      for (const fwDir of [path.join(dir, "..", "firmware"), path.join(sub, "firmware")]) {
+        const binPath = path.join(fwDir, manifest[role].path);
+        assert.equal(fs.existsSync(binPath), true, `missing ${binPath}`);
+        const buf = fs.readFileSync(binPath);
+        assert.equal(buf.length, manifest[role].size);
+        assert.equal(buf[0], 0xe9);
+        assert.equal(buf.length < 0xc90000, true); // не перекрывает раздел smkv (0xc90000)
+      }
+    }
   }
 });
 
-test("index.html (object) and base.html (base+newnet) are properly split and cover all app.js IDs", () => {
+test("object_configurator and base_configurator are properly split and cover all app.js IDs", () => {
   const dir = path.dirname(fileURLToPath(import.meta.url));
-  const objHtml = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
-  const baseHtml = fs.readFileSync(path.join(dir, "..", "base.html"), "utf8");
-  const appJs = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
+  const objHtml = fs.readFileSync(path.join(dir, "..", "object_configurator", "index.html"), "utf8");
+  const baseHtml = fs.readFileSync(path.join(dir, "..", "base_configurator", "index.html"), "utf8");
+  const appJsObj = fs.readFileSync(path.join(dir, "..", "object_configurator", "js", "app.js"), "utf8");
+  const appJsBase = fs.readFileSync(path.join(dir, "..", "base_configurator", "js", "app.js"), "utf8");
+  assert.equal(appJsObj, appJsBase);
 
   const objIds = new Set([...objHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
   const baseIds = new Set([...baseHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
@@ -176,7 +221,7 @@ test("index.html (object) and base.html (base+newnet) are properly split and cov
   assert.equal(baseIds.has("tab-object"), false);
 
   const allHtmlIds = new Set([...objIds, ...baseIds]);
-  const usedIds = new Set([...appJs.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]));
+  const usedIds = new Set([...appJsObj.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]));
   const missing = [...usedIds].filter((id) => !allHtmlIds.has(id));
   assert.deepEqual(missing, []);
 });

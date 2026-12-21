@@ -268,7 +268,7 @@ void doGet(CfgHandlers& h, JsonObject r) {
   ObjectCfg cfg;
   NetCode net;
   if (!h.loadObject(&cfg, &net)) return fail(r, "empty");
-  char s[kNetCodeStrLen + 1];
+  char s[kNetCodeMaxStrLen + 1];
   if (formatNetCode(net, s, sizeof s) == 0) return fail(r, "store");
   r["net"] = s;
   if (!writeCfg(cfg, r["cfg"].to<JsonObject>())) return fail(r, "store");

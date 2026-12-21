@@ -4,9 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { x25519, publicKey } from "../js/x25519.js";
+import { x25519, publicKey } from "../base_configurator/js/x25519.js";
 import {
   crc16,
+  normalizeRegion,
   formatNetcode,
   parseNetcode,
   formatSecret,
@@ -15,9 +16,11 @@ import {
   createNetwork,
   radioWarnings,
   formatNetSummary,
+  formatTxPowerLabel,
+  TX_POWER_OPTIONS,
   fromHex,
   toHex,
-} from "../js/netcode.js";
+} from "../base_configurator/js/netcode.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const vectorsPath = path.resolve(__dirname, "../../tools/tests/vectors.json");
@@ -37,6 +40,7 @@ test("crc16 check value (123456789 -> 0x29B1)", () => {
 
 test("netcode & secret match shared C++/Python vectors.json", () => {
   for (const v of vectors.netcodes) {
+    const region = v.region || "";
     const formatted = formatNetcode({
       basePub: fromHex(v.base_pub),
       freqKhz: v.freq_khz,
@@ -44,6 +48,7 @@ test("netcode & secret match shared C++/Python vectors.json", () => {
       sf: v.sf,
       cr: v.cr,
       txDbm: v.tx_dbm,
+      region,
     });
     assert.equal(formatted, v.str);
 
@@ -54,6 +59,7 @@ test("netcode & secret match shared C++/Python vectors.json", () => {
     assert.equal(parsed.sf, v.sf);
     assert.equal(parsed.cr, v.cr);
     assert.equal(parsed.txDbm, v.tx_dbm);
+    assert.equal(parsed.region, region);
   }
 
   for (const v of vectors.secrets) {
@@ -105,12 +111,28 @@ test("netcode and secret reject bad CRC, typos, whitespace inside, out-of-range 
   );
 });
 
-test("createNetwork & secretMatchesNetcode", () => {
+test("createNetwork & secretMatchesNetcode (with and without region)", () => {
   const net1 = createNetwork({ freqKhz: 868950, bwHz100: 1250, sf: 9, cr: 5, txDbm: 14 });
-  const net2 = createNetwork({ freqKhz: 868950, bwHz100: 1250, sf: 9, cr: 5, txDbm: 14 });
+  const net2 = createNetwork({ freqKhz: 868950, bwHz100: 1250, sf: 9, cr: 5, txDbm: 14, region: "msk-01" });
   assert.equal(secretMatchesNetcode(net1.secret, net1.netcode), true);
   assert.equal(secretMatchesNetcode(net1.secret, net2.netcode), false);
-  assert.match(formatNetSummary(parseNetcode(net1.netcode)), /868\.95 МГц.*125 кГц.*SF9.*14 дБм/);
+  assert.equal(secretMatchesNetcode(net2.secret, net2.netcode), true);
+  const p1 = parseNetcode(net1.netcode);
+  const p2 = parseNetcode(net2.netcode);
+  assert.equal(p1.region, "");
+  assert.equal(p2.region, "#msk-01");
+  assert.match(formatNetSummary(p1), /868\.95 МГц.*125 кГц.*SF9.*14 дБм \(25 мВт\)$/);
+  assert.match(formatNetSummary(p2), /14 дБм \(25 мВт\) · регион #msk-01/);
+  assert.equal(TX_POWER_OPTIONS.length, 32); // -9..22 дБм
+  assert.equal(formatTxPowerLabel(14), "14 дБм (25 мВт)");
+  assert.equal(formatTxPowerLabel(20), "20 дБм (100 мВт)");
+  assert.equal(formatTxPowerLabel(0), "0 дБм (1 мВт)");
+  assert.equal(formatTxPowerLabel(-9), "−9 дБм (0.13 мВт)");
+  assert.equal(normalizeRegion("  "), "");
+  assert.equal(normalizeRegion("test_1"), "#test_1");
+  assert.throws(() => normalizeRegion("#"), /длина/);
+  assert.throws(() => normalizeRegion("bad region"), /латиницу/);
+  assert.throws(() => normalizeRegion("a".repeat(30)), /длина/);
 });
 
 test("radioWarnings flags frequency outside RF band and power > 14 / > 22 dBm", () => {

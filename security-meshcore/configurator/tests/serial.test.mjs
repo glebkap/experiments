@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { DeviceSerial, parseReplyLine } from "../js/serial.js";
+import { DeviceSerial, parseReplyLine } from "../object_configurator/js/serial.js";
 
 function makeFakePort(onWrite) {
   let rxController = null;

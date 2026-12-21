@@ -37,7 +37,7 @@
     <div class="alert alert-danger hidden" id="browser-warning" role="alert">
       <strong>Web Serial недоступен.</strong>
       Откройте эту страницу в <strong>Google Chrome</strong> или <strong>Microsoft Edge</strong> по адресу
-      <code>https://…</code> или локально через <code>start-base.bat</code> / <code>python3 serve.py --page base.html</code> (<code>http://127.0.0.1:8765/base.html</code>).
+      <code>https://…</code> или локально через <code>start.bat</code> / <code>make run-base</code> / <code>python3 serve.py</code> (<code>http://127.0.0.1:8766</code>).
     </div>
 
     <nav class="tabs" role="tablist">
@@ -71,7 +71,6 @@
 
         <div class="row wrap mt-sm">
           <button class="btn btn-secondary" id="btn-base-flash" type="button">Прошить базовый</button>
-          <a class="btn btn-ghost" id="btn-base-download-bin" href="./firmware/base.bin" download="security-meshcore-base.bin">Скачать base.bin (esptool, 0x0)</a>
         </div>
         <div class="row wrap mt-sm">
           <label class="check">
@@ -79,7 +78,7 @@
             <span>Стереть flash перед записью (сбросит ключи, настройки и очередь для повторной настройки)</span>
           </label>
         </div>
-        <p class="muted small mt-sm">Перепрошивка единым файлом <code>base.bin</code> (адрес <code>0x0</code>) не затрагивает раздел <code>smkv</code> — ключи и настройки сохраняются. Для <code>esptool</code>: <code>esptool --chip esp32s3 --port PORT write_flash 0x0 base.bin</code>.</p>
+        <p class="muted small mt-sm">Перепрошивка единым файлом <code>base.bin</code> (адрес <code>0x0</code>) не затрагивает раздел <code>smkv</code> — ключи и настройки сохраняются.</p>
 
         <details class="manual-bin">
           <summary>Прошить свой файл <code>.bin</code> (вручную)</summary>
@@ -130,9 +129,14 @@
             <span>Номер линии Sur-Gard (L, 0–9)</span>
             <input type="number" id="base-line" min="0" max="9" value="1">
           </label>
+          <label class="field">
+            <span>Мощность передатчика (дБм / мВт)</span>
+            <select id="base-tx"></select>
+          </label>
         </div>
         <p class="muted small mt-sm">
           Если в одной радиосети одновременно работают несколько базовых станций, задайте каждой свой уникальный ID (0–255) — он отображается на экране базовой и не даёт базам срывать сеансы друг друга.
+          Мощность подставляется из кода сети и может быть изменена для конкретной базовой станции.
         </p>
 
         <div class="alert alert-danger hidden mt-sm" id="base-action-error" role="alert"></div>
@@ -193,10 +197,18 @@
             </select>
           </label>
           <label class="field">
-            <span>Мощность, дБм (−9…22)</span>
-            <input type="number" id="nn-tx" min="-9" max="22" value="14">
+            <span>Мощность передатчика (дБм / мВт)</span>
+            <select id="nn-tx"></select>
+          </label>
+          <label class="field">
+            <span>Регион MeshCore (необязательно, напр. <code>#msk</code>)</span>
+            <input type="text" id="nn-region" maxlength="30" placeholder="не задан (обычный flood)" autocomplete="off" spellcheck="false">
           </label>
         </div>
+        <p class="muted small mt-sm">
+          По умолчанию регион не задан — пакеты идут обычным MeshCore flood (как штатная сеть без ограничений по региону).
+          Задайте имя региона (латиница, цифры, <code>-</code>, <code>_</code>), только если ваши ретрансляторы закрыты по региону (<code>region denyf *</code> / <code>flood.max.unscoped 0</code>).
+        </p>
 
         <div class="alert alert-warn hidden mt-sm" id="nn-warnings" role="status"></div>
         <div class="alert alert-danger hidden mt-sm" id="nn-error" role="alert"></div>

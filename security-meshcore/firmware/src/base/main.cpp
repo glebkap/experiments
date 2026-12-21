@@ -31,18 +31,21 @@
 
 namespace {
 
-constexpr char kVer[] = "0.1.0";
+#ifndef SM_FW_VERSION
+#define SM_FW_VERSION "0.1.0"
+#endif
+constexpr char kVer[] = SM_FW_VERSION;
 
 // Ключи хранилища (d<n>, q<n>, qh — у BaseCore).
 constexpr char kKeyBase[] = "basekey";   // 32 байта закрытого ключа сети (пишется последним)
-constexpr char kKeyNet[] = "net";        // код сети в двоичном виде (43 байта, как SMN1-…)
+constexpr char kKeyNet[] = "net";        // код сети в двоичном виде (43 или 46..74 байта, как SMN1-…)
 constexpr char kKeyCfg[] = "bcfg";       // v1: ver|rr|line (3 Б); v2: ver|rr|line|base_id (4 Б)
 
 constexpr uint8_t kCfgVersionV1 = 1;
 constexpr uint8_t kCfgVersion = 2;
 constexpr size_t kCfgLenV1 = 3;
 constexpr size_t kCfgLen = 4;
-constexpr size_t kNetLen = sm::kNetCodeBinLen;
+constexpr size_t kNetMaxLen = sm::kNetCodeMaxBinLen;
 
 // Радио не запустилось: в порт ничего не пишется, через 30 с перезапуск.
 constexpr uint32_t kRadioRetryMs = 30000;
@@ -78,7 +81,7 @@ bool restart_pending = false;
 // --- записи хранилища ---
 
 bool loadNet(sm::NetCode* n) {
-  uint8_t b[kNetLen];
+  uint8_t b[kNetMaxLen];
   size_t len = 0;
   return kv_store->get(kKeyNet, b, sizeof b, &len) && sm::decodeNetBin(b, len, n);
 }
@@ -153,8 +156,9 @@ class Handlers final : public sm::CfgHandlers {
     uint8_t probe[256];
     size_t probe_len = 0;
     if (kv_store->get("qh", probe, sizeof probe, &probe_len)) return sm::ProvisionResult::NotEmpty;
-    uint8_t nb[kNetLen];
-    if (!sm::encodeNetBin(n, nb) || !kv_store->put(kKeyNet, nb, sizeof nb)) return sm::ProvisionResult::Store;
+    uint8_t nb[kNetMaxLen];
+    size_t nlen = sm::encodeNetBin(n, nb, sizeof nb);
+    if (nlen == 0 || !kv_store->put(kKeyNet, nb, nlen)) return sm::ProvisionResult::Store;
     const uint8_t cb[kCfgLen] = {kCfgVersion, rr, ln, base_id};
     if (!kv_store->put(kKeyCfg, cb, sizeof cb)) return sm::ProvisionResult::Store;
     switch (sm::BaseCore::initStore(*kv_store)) {

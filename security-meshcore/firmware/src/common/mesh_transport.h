@@ -9,6 +9,7 @@
 #pragma once
 
 #include <Mesh.h>
+#include <helpers/TransportKeyStore.h>
 #include <netcode.h>
 #include <ports.h>
 #include <stddef.h>
@@ -48,6 +49,7 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
                        uint8_t* data, size_t len) override;
 
   mesh::GroupChannel ch_;
+  TransportKey scope_;
   sm::Rng* rng_ = nullptr;
   void (*cb_)(const uint8_t*, size_t, void*) = nullptr;
   void* ctx_ = nullptr;
