@@ -281,7 +281,7 @@ void doProvision(JsonVariantConst req, CfgHandlers& h, JsonObject r) {
   if (sec == nullptr || !parseSecret(sec, priv)) return fail(r, "bad_secret");
   const char* err = nullptr;
   NetCode net;
-  uint8_t rr = 0, line = 0, base_id = 0;
+  uint8_t rr = 0, line = 0, base_id = 1;
   if (!getNet(req["net"], &net)) {
     err = "bad_net";
   } else {

@@ -72,6 +72,13 @@ export function cloneCfg(cfg) {
   };
 }
 
+export function parseStrictInt(raw) {
+  const s = String(raw ?? "").trim();
+  if (!/^-?\d+$/.test(s)) return NaN;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : NaN;
+}
+
 function intInRange(v, min, max) {
   return Number.isInteger(v) && v >= min && v <= max;
 }

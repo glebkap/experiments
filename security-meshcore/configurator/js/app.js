@@ -16,6 +16,7 @@ import {
   CONTACTS,
   defaultCfg,
   cloneCfg,
+  parseStrictInt,
   validateCfg,
   validateBaseProvision,
   detectArmMode,
@@ -316,7 +317,7 @@ async function probeObjectDevice() {
     if (info.fw !== "object") {
       wrongEl.textContent =
         `На этой плате прошивка «${info.fw}», а не объектового прибора. ` +
-        `Прошейте её объектовой прошивкой (шаг 2) или перейдите на вкладку «Пультовой прибор».`;
+        `Прошейте её объектовой прошивкой (шаг 2) или откройте конфигуратор базовой станции (base.html).`;
       wrongEl.classList.remove("hidden");
       updateObjectButtons();
       return;
@@ -563,18 +564,18 @@ function syncFormFromCfg() {
 
 function readFormIntoCfg() {
   const c = {
-    object: parseInt($("cfg-object").value, 10),
-    test_min: parseInt($("cfg-test-min").value, 10),
-    retries: parseInt($("cfg-retries").value, 10),
-    batt_mv: parseInt($("cfg-batt-mv").value, 10),
-    screen_s: parseInt($("cfg-screen-s").value, 10),
+    object: parseStrictInt($("cfg-object").value),
+    test_min: parseStrictInt($("cfg-test-min").value),
+    retries: parseStrictInt($("cfg-retries").value),
+    batt_mv: parseStrictInt($("cfg-batt-mv").value),
+    screen_s: parseStrictInt($("cfg-screen-s").value),
     inputs: [],
   };
   for (let i = 0; i < INPUT_COUNT; i++) {
     const purpose = $(`in-purpose-${i}`).value;
     const isOff = purpose === "off";
     const safeInt = (id, fallback, min, max) => {
-      const v = parseInt($(id).value, 10);
+      const v = parseStrictInt($(id).value);
       if (isOff && (!Number.isInteger(v) || v < min || v > max)) return fallback;
       return v;
     };
@@ -586,7 +587,7 @@ function readFormIntoCfg() {
       debounce_ms: safeInt(`in-deb-${i}`, 300, 0, 65535),
       restore: Boolean($(`in-rest-${i}`).checked),
       min_s: safeInt(`in-mins-${i}`, 30, 0, 65535),
-      code: purpose === "custom" ? parseInt($(`in-code-${i}`).value, 10) : 0,
+      code: purpose === "custom" ? parseStrictInt($(`in-code-${i}`).value) : 0,
     });
   }
   appState.objCfg = c;
@@ -617,7 +618,7 @@ async function saveObjectConfig(dropQueue) {
   $("obj-queue-conflict").classList.add("hidden");
 
   if (!appState.netcode) {
-    showObjError("Сначала задайте код сети SMN1-… в верхней панели (или создайте сеть на вкладке «Создать сеть»).");
+    showObjError("Сначала задайте код сети SMN1-… в верхней панели (код сети создаётся в конфигураторе базовой станции base.html).");
     $("net-editor").classList.remove("hidden");
     return;
   }
@@ -1028,9 +1029,9 @@ async function provisionBaseDevice() {
   clearBaseAlerts();
   const secretStr = $("base-secret").value.trim();
   const netStr = $("base-net").value.trim();
-  const baseId = parseInt($("base-id").value, 10);
-  const rr = parseInt($("base-rr").value, 10);
-  const line = parseInt($("base-line").value, 10);
+  const baseId = parseStrictInt($("base-id").value);
+  const rr = parseStrictInt($("base-rr").value);
+  const line = parseStrictInt($("base-line").value);
 
   try {
     parseSecret(secretStr);
@@ -1084,9 +1085,9 @@ async function provisionBaseDevice() {
     appState.baseBusy = false;
     if (appState.baseSerial.isOpen && appState.baseInfo) {
       updateBaseUI(`Базовый v${appState.baseInfo.ver} (${appState.baseInfo.provisioned ? "настроен" : "чистый"})`, "badge-ok");
-    } else if (!appState.baseSerial.isOpen && !appState.baseInfo) {
-      // уже выставлено «Настроен (режим Sur-Gard)» или «Не подключено»
-      $("btn-base-provision").disabled = true;
+    } else {
+      // Пересчитываем состояние всех кнопок после снятия baseBusy (подключение/прошивка снова доступны).
+      updateBaseUI($("base-conn-badge").textContent, appState.baseBadgeClass);
     }
   }
 }
@@ -1111,7 +1112,7 @@ function showBaseOk(msg) {
 function setupNewNetTab() {
   const updateWarnings = () => {
     const freqKhz = Math.round(parseFloat($("nn-freq").value) * 1000);
-    const txDbm = parseInt($("nn-tx").value, 10);
+    const txDbm = parseStrictInt($("nn-tx").value);
     const warns = Number.isFinite(freqKhz) && Number.isFinite(txDbm) ? radioWarnings({ freqKhz, txDbm }) : [];
     const el = $("nn-warnings");
     if (warns.length > 0) {
@@ -1136,10 +1137,10 @@ function setupNewNetTab() {
     errEl.classList.add("hidden");
     try {
       const freqKhz = Math.round(parseFloat($("nn-freq").value) * 1000);
-      const bwHz100 = parseInt($("nn-bw").value, 10);
-      const sf = parseInt($("nn-sf").value, 10);
-      const cr = parseInt($("nn-cr").value, 10);
-      const txDbm = parseInt($("nn-tx").value, 10);
+      const bwHz100 = parseStrictInt($("nn-bw").value);
+      const sf = parseStrictInt($("nn-sf").value);
+      const cr = parseStrictInt($("nn-cr").value);
+      const txDbm = parseStrictInt($("nn-tx").value);
       const res = createNetwork({ freqKhz, bwHz100, sf, cr, txDbm });
       $("nn-out-secret").value = res.secret;
       $("nn-out-net").value = res.netcode;

@@ -39,7 +39,7 @@ namespace sm {
 struct BaseCfg {
   uint8_t rr = 0;
   uint8_t line = 0;
-  uint8_t base_id = 0;  // 0..255; кладётся в sid[0] для разграничения нескольких базовых в сети
+  uint8_t base_id = 1;  // 0..255; кладётся в sid[0] для разграничения нескольких базовых в сети
 };
 
 struct BaseStatsSnapshot {

@@ -229,7 +229,7 @@ UsjFifo usj_fifo;
 sm::HostGate host(usj_fifo);
 MeshTransport* radio = nullptr;
 sm::BaseCore* core = nullptr;
-uint8_t active_base_id = 0;
+uint8_t active_base_id = 1;
 bool provisioned_mode = false;
 bool fatal_fault = false;
 uint32_t started_ms = 0;

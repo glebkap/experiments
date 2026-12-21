@@ -272,7 +272,7 @@ def test_provision_base_checks_pair_locally(device, capsys):
                      "--rr", "2", "--line", "3"])
     assert rc == 0
     assert d.requests == [{"cmd": "provision", "secret": secret, "net": make_net(priv),
-                           "rr": 2, "line": 3}]
+                           "rr": 2, "line": 3, "base_id": 1}]
     out = capsys.readouterr()
     assert secret[5:] not in out.out and secret[5:] not in out.err
 
@@ -285,7 +285,7 @@ def test_provision_base_not_empty_explains(device, capsys):
                      "--rr", "1", "--line", "1"])
     assert rc != 0
     assert d.requests == [{"cmd": "provision", "secret": secret, "net": make_net(priv),
-                           "rr": 1, "line": 1}]
+                           "rr": 1, "line": 1, "base_id": 1}]
     err = capsys.readouterr().err
     assert "not_empty" in err
     assert "очередь" in err
@@ -329,7 +329,7 @@ def test_provision_base_secret_file_and_local_rr_line_validation(device, tmp_pat
     assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
                        "--rr", "1", "--line", "1", "--base-id", "-1"]) == 1
     assert d.requests == []
-    # Чтение секрета из файла работает штатно (0 -> поле не передаётся; 1..255 -> передаётся).
+    # Чтение секрета из файла работает штатно (по умолчанию base_id=1; 0..255 передаются явно).
     assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
                        "--rr", "5", "--line", "2"]) == 0
     assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
@@ -339,8 +339,8 @@ def test_provision_base_secret_file_and_local_rr_line_validation(device, tmp_pat
     assert smcfg.main(["provision-base", d.port, "--secret-file", str(sf), "--net", make_net(priv),
                        "--rr", "5", "--line", "2", "--base-id", "255"]) == 0
     assert d.requests == [
-        {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2},
-        {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2},
+        {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2, "base_id": 1},
+        {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2, "base_id": 0},
         {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2, "base_id": 42},
         {"cmd": "provision", "secret": secret, "net": make_net(priv), "rr": 5, "line": 2, "base_id": 255},
     ]

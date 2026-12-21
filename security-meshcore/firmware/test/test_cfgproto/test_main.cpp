@@ -402,7 +402,7 @@ void test_provision_only_once() {
   TEST_ASSERT_EQUAL_MEMORY(kPriv, h.prov_priv, 32);
   TEST_ASSERT_EQUAL_UINT8(12, h.prov_rr);
   TEST_ASSERT_EQUAL_UINT8(3, h.prov_line);
-  TEST_ASSERT_EQUAL_UINT8(0, h.prov_base_id);
+  TEST_ASSERT_EQUAL_UINT8(1, h.prov_base_id);
   TEST_ASSERT_EQUAL_UINT32(868950, h.prov_net.freq_khz);
   assertErr(h, provReq(secretStr(), netStr()), "provisioned", true);
   TEST_ASSERT_EQUAL(1, h.provs);

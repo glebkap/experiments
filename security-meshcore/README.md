@@ -97,9 +97,15 @@ python sc_sim.py PORT --duration 70 --json                  # имитатор �
 теряются):
 
 ```
-python -m esptool --port PORT erase_flash
+python -m esptool --chip esp32s3 --port PORT erase_flash
+python -m esptool --chip esp32s3 --port PORT write_flash 0x0 configurator/firmware/base/base-merged.bin
+# или сборка из исходников:
 pio run -e base -t upload --upload-port PORT
 ```
+
+Единый файл прошивки базовой станции (включая загрузчик, таблицу разделов и `boot_app0`,
+адрес `0x0`, `base_id` по умолчанию `1`): `configurator/firmware/base/base-merged.bin`.
+Единый файл объектовой прошивки: `configurator/firmware/object/object-merged.bin`.
 
 Настраивается базовый только на чистой плате: если во flash осталась очередь от
 прежней настройки, `provision-base` отвечает `not_empty` и ничего не пишет —
@@ -150,7 +156,7 @@ node --test tests/*.test.mjs
 - `index.html` + `start-object.bat` — интерфейс объектового прибора;
 - `base.html` + `start-base.bat` — интерфейс базовой станции и создания сети;
 - `styles.css`, `js/`, `vendor/` — общие скрипты и `esptool-js`;
-- `firmware/manifest.json`, `firmware/object/*.bin`, `firmware/base/*.bin` — готовые образы;
+- `firmware/manifest.json`, `firmware/object/*.bin`, `firmware/base/*.bin` — готовые образы (включая единые файлы `base/base-merged.bin` и `object/object-merged.bin` для прошивки `esptool` по адресу `0x0`);
 - `serve.ps1` — локальный сервер для Windows без Python;
 - `serve.py` — локальный сервер для macOS / Linux / Windows (`python3 serve.py` или `python3 serve.py --base`).
 

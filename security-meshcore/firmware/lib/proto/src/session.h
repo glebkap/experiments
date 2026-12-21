@@ -67,7 +67,7 @@ class BaseSessions {
 
   // capacity приводится к 1…64. base_id кладётся в sid[0]; чужие DATA (sid[0] != base_id)
   // игнорируются без NOSESS, чтобы несколько базовых в одной сети не срывали сеансы друг друга.
-  BaseSessions(const KeyPair& base, Rng& rng, size_t capacity = kMaxSessions, uint8_t base_id = 0);
+  BaseSessions(const KeyPair& base, Rng& rng, size_t capacity = kMaxSessions, uint8_t base_id = 1);
   ~BaseSessions();
   BaseSessions(const BaseSessions&) = delete;
   BaseSessions& operator=(const BaseSessions&) = delete;

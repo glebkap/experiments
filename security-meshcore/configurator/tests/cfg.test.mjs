@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   defaultCfg,
+  parseStrictInt,
   validateCfg,
   validateBaseProvision,
   detectArmMode,
@@ -111,6 +112,36 @@ test("validateBaseProvision validates baseId (0..255), rr (0..99), line (0..9)",
   assert.equal(validateBaseProvision({ baseId: 1, rr: 100, line: 1 }).field, "rr");
   assert.equal(validateBaseProvision({ baseId: 1, rr: 1, line: 10 }).field, "line");
   assert.match(explainError("bad_cfg:base_id"), /base_id/);
+});
+
+test("parseStrictInt rejects floats, scientific notation, and trailing garbage", () => {
+  assert.equal(parseStrictInt("0"), 0);
+  assert.equal(parseStrictInt(" 1 "), 1);
+  assert.equal(parseStrictInt("-9"), -9);
+  assert.equal(parseStrictInt("255"), 255);
+  assert.equal(Number.isNaN(parseStrictInt("1.5")), true);
+  assert.equal(Number.isNaN(parseStrictInt("1e2")), true);
+  assert.equal(Number.isNaN(parseStrictInt("12abc")), true);
+  assert.equal(Number.isNaN(parseStrictInt("")), true);
+  assert.equal(Number.isNaN(parseStrictInt(" ")), true);
+});
+
+test("base.html defaults base-id to 1, documents Sur-Gard 38400 7E1, and links base-merged.bin", () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const baseHtml = fs.readFileSync(path.join(dir, "..", "base.html"), "utf8");
+  assert.match(baseHtml, /id="base-id"[^>]*value="1"/);
+  assert.match(baseHtml, /38400 7E1/);
+  assert.doesNotMatch(baseHtml, /115200 8N1/);
+  assert.match(baseHtml, /firmware\/base\/base-merged\.bin/);
+
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(dir, "..", "firmware", "manifest.json"), "utf8")
+  );
+  assert.equal(manifest.base.merged.address, "0x0");
+  assert.equal(manifest.base.merged.path, "base/base-merged.bin");
+  const mergedPath = path.join(dir, "..", "firmware", manifest.base.merged.path);
+  assert.equal(fs.existsSync(mergedPath), true);
+  assert.equal(fs.statSync(mergedPath).size, manifest.base.merged.size);
 });
 
 test("index.html (object) and base.html (base+newnet) are properly split and cover all app.js IDs", () => {

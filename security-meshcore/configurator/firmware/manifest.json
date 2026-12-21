@@ -24,9 +24,15 @@
         "address": "0x10000",
         "path": "object/firmware.bin",
         "size": 579632,
-        "sha256": "024fd3d2a963df9241cca63e2ae3da979dd2a73d0be95aa3d0db42bf5fbf665d"
+        "sha256": "29377a3755a7ca3a8c8324c9f41b7d78317873be3903a57dd1e12a989d5f96ce"
       }
-    ]
+    ],
+    "merged": {
+      "address": "0x0",
+      "path": "object/object-merged.bin",
+      "size": 645168,
+      "sha256": "19d69aec365d70f73d43a466685fbd0bfe2018aa360331edb2885abb04fd0040"
+    }
   },
   "base": {
     "version": "0.1.0",
@@ -53,8 +59,14 @@
         "address": "0x10000",
         "path": "base/firmware.bin",
         "size": 571888,
-        "sha256": "5d94e48e7854fd37e3ccccbc9d437b52a9e84960d311bd23ab32c52b650f8834"
+        "sha256": "b8ba27981a2ae6e326eeed17cc6fc14f74a2c22c424c15c3a1505f864e0c5503"
       }
-    ]
+    ],
+    "merged": {
+      "address": "0x0",
+      "path": "base/base-merged.bin",
+      "size": 637424,
+      "sha256": "8033034a235ec5a6c79e21259099d4b548d9a1d3acaea3f64644e0bace241e0a"
+    }
   }
 }

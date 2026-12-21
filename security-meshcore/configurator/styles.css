@@ -563,6 +563,7 @@ input[type="radio"]:focus-visible {
   font-size: 0.875rem;
   font-weight: 500;
   line-height: 1;
+  text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;

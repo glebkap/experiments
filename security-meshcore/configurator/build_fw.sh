@@ -34,6 +34,13 @@ for ROLE in object base; do
   cp "$BUILD/$ROLE/partitions.bin" "$TMP/$ROLE/partitions.bin"
   cp "$BOOT_APP0" "$TMP/$ROLE/boot_app0.bin"
   cp "$BUILD/$ROLE/firmware.bin" "$TMP/$ROLE/firmware.bin"
+  "$HOME/pio-venv/bin/esptool.py" --chip esp32s3 merge_bin \
+    -o "$TMP/$ROLE/${ROLE}-merged.bin" \
+    --flash_mode keep --flash_freq keep --flash_size keep \
+    0x0 "$TMP/$ROLE/bootloader.bin" \
+    0x8000 "$TMP/$ROLE/partitions.bin" \
+    0xe000 "$TMP/$ROLE/boot_app0.bin" \
+    0x10000 "$TMP/$ROLE/firmware.bin" >/dev/null
 done
 tar -C "$TMP" -cf - object base
 ' | tar -C "$STAGE_DIR" --no-same-owner -xf -
@@ -65,7 +72,20 @@ for role, src in (("object", "firmware/src/object/main.cpp"), ("base", "firmware
         with open(full, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
         files.append({"address": addr, "path": rel, "size": os.path.getsize(full), "sha256": digest})
-    manifest[role] = {"version": read_ver(src), "files": files}
+    merged_rel = f"{role}/{role}-merged.bin"
+    merged_full = os.path.join(out_dir, merged_rel)
+    with open(merged_full, "rb") as f:
+        merged_digest = hashlib.sha256(f.read()).hexdigest()
+    manifest[role] = {
+        "version": read_ver(src),
+        "files": files,
+        "merged": {
+            "address": "0x0",
+            "path": merged_rel,
+            "size": os.path.getsize(merged_full),
+            "sha256": merged_digest,
+        },
+    }
 
 with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2, ensure_ascii=False)

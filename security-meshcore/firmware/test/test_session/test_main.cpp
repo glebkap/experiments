@@ -215,17 +215,17 @@ void test_replayed_hs1_does_not_kill_live_session() {
 
 void test_unknown_sid_gets_nosess() {
   Net net;
-  // Кадр DATA правильной длины с выдуманным sid, принадлежащим этой базе (sid[0] == base_id == 0).
-  uint8_t f[2 + 8 + 4 + 16] = {kData, 8 + 4 + 16, 0x00, 0xAD, 0xBE, 0xEF, 1, 0, 0, 0};
+  // Кадр DATA правильной длины с выдуманным sid, принадлежащим этой базе (sid[0] == base_id == 1).
+  uint8_t f[2 + 8 + 4 + 16] = {kData, 8 + 4 + 16, 0x01, 0xAD, 0xBE, 0xEF, 1, 0, 0, 0};
   BaseOut r = baseRx(net.base, f, sizeof(f));
   TEST_ASSERT_TRUE(r.rx == BaseSessions::Rx::Reply);
   TEST_ASSERT_EQUAL(2 + kNoSessBody, r.out_len);
-  const uint8_t expect[6] = {kNoSess, 4, 0x00, 0xAD, 0xBE, 0xEF};
+  const uint8_t expect[6] = {kNoSess, 4, 0x01, 0xAD, 0xBE, 0xEF};
   TEST_ASSERT_EQUAL_MEMORY(expect, r.out, 6);
   uint8_t ack[kMaxFrame];
-  TEST_ASSERT_EQUAL(0, net.base.sealAck(0xEFBEAD00u, 1, ack));
+  TEST_ASSERT_EQUAL(0, net.base.sealAck(0xEFBEAD01u, 1, ack));
 
-  // Кадр DATA с чужим base_id (sid[0] != 0) игнорируется без NOSESS.
+  // Кадр DATA с чужим base_id (sid[0] != 1) игнорируется без NOSESS.
   uint8_t foreign[2 + 8 + 4 + 16] = {kData, 8 + 4 + 16, 0x05, 0xAD, 0xBE, 0xEF, 1, 0, 0, 0};
   BaseOut rf = baseRx(net.base, foreign, sizeof(foreign));
   TEST_ASSERT_TRUE(rf.rx == BaseSessions::Rx::Ignored);

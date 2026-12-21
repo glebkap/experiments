@@ -305,9 +305,8 @@ def cmd_provision_base(a):
         return _fail("неверный код сети: %s" % e)
     if public_key(priv) != net["base_pub"]:
         return _fail("секретный ключ и код сети относятся к разным сетям")
-    req = {"cmd": "provision", "secret": secret_str, "net": a.net, "rr": a.rr, "line": a.line}
-    if a.base_id != 0:
-        req["base_id"] = a.base_id
+    req = {"cmd": "provision", "secret": secret_str, "net": a.net, "rr": a.rr, "line": a.line,
+           "base_id": a.base_id}
     return _run(a.port, req, _explain_provision)
 
 
@@ -432,7 +431,7 @@ def main(argv=None):
     s.add_argument("--net", required=True)
     s.add_argument("--rr", type=int, default=1, help="номер приёмника Sur-Gard, 0…99")
     s.add_argument("--line", type=int, default=1, help="номер линии Sur-Gard, 0…9")
-    s.add_argument("--base-id", type=int, default=0, help="ID базовой станции в сети, 0…255 (для 2+ базовых)")
+    s.add_argument("--base-id", type=int, default=1, help="ID базовой станции в сети, 0…255 (по умолчанию 1)")
     s.set_defaults(fn=cmd_provision_base)
 
     s = sub.add_parser("set-object", help="записать настройки объектового прибора")

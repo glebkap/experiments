@@ -49,7 +49,7 @@
     <section class="tab-panel" id="tab-base" role="tabpanel" aria-labelledby="tab-btn-base">
       <div class="alert alert-info">
         <strong>Базовый (пультовой) прибор настраивается один раз на чистой плате.</strong>
-        После настройки USB-порт переходит в режим приёмника <strong>Sur-Gard</strong> для Центра охраны (115200 8N1, без CTS/RTS).
+        После настройки USB-порт переходит в режим приёмника <strong>Sur-Gard</strong> для Центра охраны (38400 7E1, без CTS/RTS).
         Списков объектов в базовом нет: при подключении новых объектовых приборов базовый не трогается.
         Для резервного или дополнительного базового прошейте чистую плату теми же ключами и задайте уникальный ID (0–255).
       </div>
@@ -69,10 +69,11 @@
           <button class="btn btn-link" id="btn-base-connect-all" type="button">Показать все COM/USB-порты</button>
         </div>
 
-        <div class="mt-sm">
+        <div class="row wrap mt-sm">
           <button class="btn btn-secondary" id="btn-base-flash" type="button">Стереть flash и прошить базовый</button>
-          <span class="muted small ml-sm">Полная очистка flash обязательна, если плата уже использовалась раньше.</span>
+          <a class="btn btn-ghost" id="btn-base-download-bin" href="./firmware/base/base-merged.bin" download="security-meshcore-base-heltec-v4.bin">Скачать единый .bin (esptool, 0x0)</a>
         </div>
+        <p class="muted small mt-sm">Полная очистка flash обязательна, если плата уже использовалась раньше. Единый файл прошивается командой <code>esptool --chip esp32s3 --port PORT write_flash 0x0 security-meshcore-base-heltec-v4.bin</code>.</p>
 
         <details class="manual-bin">
           <summary>Прошить свой файл <code>.bin</code> (вручную)</summary>
