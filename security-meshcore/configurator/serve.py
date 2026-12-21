@@ -16,7 +16,7 @@ import threading
 import urllib.parse
 import webbrowser
 
-_ALLOWED_EXACT = {"/", "/index.html", "/styles.css"}
+_ALLOWED_EXACT = {"/", "/index.html", "/base.html", "/styles.css"}
 _ALLOWED_PREFIXES = ("/js/", "/vendor/", "/firmware/")
 
 
@@ -76,15 +76,21 @@ class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
 def main(argv=None):
     p = argparse.ArgumentParser(description="Локальный запуск веб-конфигуратора MeshCore Охрана.")
     p.add_argument("--port", type=int, default=8765, help="порт на 127.0.0.1 (по умолчанию 8765)")
+    p.add_argument("--page", choices=["index.html", "base.html"], default="index.html",
+                   help="страница для открытия: index.html (объектовый) или base.html (базовый)")
+    p.add_argument("--base", action="store_true", help="открыть интерфейс базовой станции (base.html)")
     p.add_argument("--no-open", action="store_true", help="не открывать браузер автоматически")
     args = p.parse_args(argv)
 
+    page = "base.html" if args.base else args.page
     root = os.path.dirname(os.path.abspath(__file__))
     handler = functools.partial(ConfiguratorHandler, directory=root)
 
     with ReusableThreadingHTTPServer(("127.0.0.1", args.port), handler) as httpd:
-        url = f"http://127.0.0.1:{args.port}/"
+        url = f"http://127.0.0.1:{args.port}/{page if page != 'index.html' else ''}"
         print(f"Веб-конфигуратор доступен по адресу: {url}")
+        print(f"  Объектовый: http://127.0.0.1:{args.port}/")
+        print(f"  Базовый:    http://127.0.0.1:{args.port}/base.html")
         print("Откройте в Google Chrome или Microsoft Edge. Для остановки нажмите Ctrl-C.")
         if not args.no_open:
             threading.Timer(0.4, lambda: webbrowser.open(url)).start()

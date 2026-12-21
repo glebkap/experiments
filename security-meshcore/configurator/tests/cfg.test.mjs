@@ -113,12 +113,25 @@ test("validateBaseProvision validates baseId (0..255), rr (0..99), line (0..9)",
   assert.match(explainError("bad_cfg:base_id"), /base_id/);
 });
 
-test("index.html contains all static element IDs referenced in app.js", () => {
+test("index.html (object) and base.html (base+newnet) are properly split and cover all app.js IDs", () => {
   const dir = path.dirname(fileURLToPath(import.meta.url));
-  const html = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
+  const objHtml = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
+  const baseHtml = fs.readFileSync(path.join(dir, "..", "base.html"), "utf8");
   const appJs = fs.readFileSync(path.join(dir, "..", "js", "app.js"), "utf8");
-  const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+
+  const objIds = new Set([...objHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const baseIds = new Set([...baseHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+
+  // Разделение интерфейсов: в объектном нет базы и создания сети, в базовом нет объектового.
+  assert.equal(objIds.has("tab-object"), true);
+  assert.equal(objIds.has("tab-base"), false);
+  assert.equal(objIds.has("tab-newnet"), false);
+  assert.equal(baseIds.has("tab-base"), true);
+  assert.equal(baseIds.has("tab-newnet"), true);
+  assert.equal(baseIds.has("tab-object"), false);
+
+  const allHtmlIds = new Set([...objIds, ...baseIds]);
   const usedIds = new Set([...appJs.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]));
-  const missing = [...usedIds].filter((id) => !htmlIds.has(id));
+  const missing = [...usedIds].filter((id) => !allHtmlIds.has(id));
   assert.deepEqual(missing, []);
 });

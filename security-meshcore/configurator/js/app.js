@@ -57,18 +57,20 @@ const appState = {
 
 async function init() {
   if (!webSerialSupported()) {
-    $("browser-warning").classList.remove("hidden");
+    $("browser-warning")?.classList.remove("hidden");
   }
 
   setupTabs();
-  setupNetworkBar();
-  setupObjectTab();
-  setupBaseTab();
-  setupNewNetTab();
+  if ($("net-pill")) setupNetworkBar();
+  if ($("tab-object")) setupObjectTab();
+  if ($("tab-base")) setupBaseTab();
+  if ($("tab-newnet")) setupNewNetTab();
 
   loadSavedNetcode();
-  renderInputsTable();
-  syncFormFromCfg();
+  if ($("tab-object")) {
+    renderInputsTable();
+    syncFormFromCfg();
+  }
 
   appState.manifest = await loadFirmwareManifest();
   updateFirmwareBadges();
@@ -142,13 +144,17 @@ function applyNetcode(raw, persist = true) {
     }
   }
   const badge = $("net-status-badge");
-  badge.textContent = "Код сети сохранён";
-  badge.className = "badge badge-ok";
-  $("net-summary").textContent = formatNetSummary(parsed);
-  if (!appState.baseNetEdited || !$("base-net").value.trim()) {
-    $("base-net").value = trimmed;
+  if (badge) {
+    badge.textContent = "Код сети сохранён";
+    badge.className = "badge badge-ok";
   }
-  updateObjectButtons();
+  const summary = $("net-summary");
+  if (summary) summary.textContent = formatNetSummary(parsed);
+  const baseNet = $("base-net");
+  if (baseNet && (!appState.baseNetEdited || !baseNet.value.trim())) {
+    baseNet.value = trimmed;
+  }
+  if ($("tab-object")) updateObjectButtons();
 }
 
 function setupNetworkBar() {
@@ -180,19 +186,23 @@ function updateFirmwareBadges() {
   const m = appState.manifest;
   const objBadge = $("obj-fw-bundle-badge");
   const baseBadge = $("base-fw-bundle-badge");
-  if (m && m.object) {
-    objBadge.textContent = `Образ v${m.object.version || "?"} готов`;
-    objBadge.className = "badge badge-ok";
-  } else {
-    objBadge.textContent = "Образ не собран (build_fw.sh)";
-    objBadge.className = "badge badge-warn";
+  if (objBadge) {
+    if (m && m.object) {
+      objBadge.textContent = `Образ v${m.object.version || "?"} готов`;
+      objBadge.className = "badge badge-ok";
+    } else {
+      objBadge.textContent = "Образ не собран (build_fw.sh)";
+      objBadge.className = "badge badge-warn";
+    }
   }
-  if (m && m.base) {
-    baseBadge.textContent = `Образ v${m.base.version || "?"} готов`;
-    baseBadge.className = "badge badge-ok";
-  } else {
-    baseBadge.textContent = "Образ не собран (build_fw.sh)";
-    baseBadge.className = "badge badge-warn";
+  if (baseBadge) {
+    if (m && m.base) {
+      baseBadge.textContent = `Образ v${m.base.version || "?"} готов`;
+      baseBadge.className = "badge badge-ok";
+    } else {
+      baseBadge.textContent = "Образ не собран (build_fw.sh)";
+      baseBadge.className = "badge badge-warn";
+    }
   }
 }
 
@@ -1147,10 +1157,20 @@ function setupNewNetTab() {
     if (!net) return;
     appState.baseNetEdited = false;
     applyNetcode(net, true);
-    $("base-net").value = net;
+    const baseNet = $("base-net");
+    if (baseNet) baseNet.value = net;
+    // Секрет подставляем только в поле памяти формы (в localStorage не сохраняется).
+    const sec = $("nn-out-secret").value.trim();
+    const baseSec = $("base-secret");
+    if (sec && baseSec) {
+      baseSec.value = sec;
+      baseSec.type = "password";
+      const toggle = $("btn-toggle-secret");
+      if (toggle) toggle.textContent = "Показать";
+    }
     const btn = $("btn-use-net");
     if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
-    btn.textContent = "Сохранено ✔";
+    btn.textContent = "Подставлено ✔";
     clearTimeout(btn._resetTimer);
     btn._resetTimer = setTimeout(() => (btn.textContent = btn.dataset.origLabel), 2000);
   });

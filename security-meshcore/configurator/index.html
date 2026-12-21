@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MeshCore Охрана — Настройка и прошивка Heltec V4</title>
+  <title>MeshCore Охрана — Объектовый прибор</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
-<body>
+<body data-app="object">
   <header class="topbar">
     <div class="topbar-inner">
       <div>
-        <h1>MeshCore Охрана</h1>
-        <p class="subtitle">Прошивка и настройка Heltec WiFi LoRa 32 V4 (macOS / Linux / Windows)</p>
+        <h1>MeshCore Охрана · Объектовый прибор</h1>
+        <p class="subtitle">Прошивка и настройка объектовых приборов Heltec WiFi LoRa 32 V4</p>
       </div>
       <div class="net-pill" id="net-pill">
         <div class="net-pill-info">
@@ -37,17 +37,11 @@
     <div class="alert alert-danger hidden" id="browser-warning" role="alert">
       <strong>Web Serial недоступен.</strong>
       Откройте эту страницу в <strong>Google Chrome</strong> или <strong>Microsoft Edge</strong> по адресу
-      <code>https://…</code> или локально через <code>python3 serve.py</code> (<code>http://127.0.0.1:8765</code>).
+      <code>https://…</code> или локально через <code>start-object.bat</code> / <code>python3 serve.py</code> (<code>http://127.0.0.1:8765</code>).
     </div>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab active" id="tab-btn-object" data-tab="object" type="button" role="tab" aria-selected="true" aria-controls="tab-object">Объектовый прибор</button>
-      <button class="tab" id="tab-btn-base" data-tab="base" type="button" role="tab" aria-selected="false" aria-controls="tab-base">Пультовой прибор (базовый)</button>
-      <button class="tab" id="tab-btn-newnet" data-tab="newnet" type="button" role="tab" aria-selected="false" aria-controls="tab-newnet">Создать сеть</button>
-    </nav>
-
-    <!-- ===================== ВКЛАДКА 1: ОБЪЕКТОВЫЙ ПРИБОР ===================== -->
-    <section class="tab-panel" id="tab-object" role="tabpanel" aria-labelledby="tab-btn-object">
+    <!-- ===================== ОБЪЕКТОВЫЙ ПРИБОР ===================== -->
+    <section class="tab-panel" id="tab-object">
       <!-- Шаг 1: Подключение -->
       <div class="card">
         <div class="card-head">
@@ -256,188 +250,10 @@
         </div>
       </div>
     </section>
-
-    <!-- ===================== ВКЛАДКА 2: ПУЛЬТОВОЙ ПРИБОР (БАЗОВЫЙ) ===================== -->
-    <section class="tab-panel hidden" id="tab-base" role="tabpanel" aria-labelledby="tab-btn-base">
-      <div class="alert alert-info">
-        <strong>Базовый (пультовой) прибор настраивается один раз на чистой плате.</strong>
-        После настройки USB-порт переходит в режим приёмника <strong>Sur-Gard</strong> для Центра охраны (38400 7E1).
-        Списков объектов в базовом нет: при подключении новых объектовых приборов базовый не трогается.
-        Для резервного базового просто прошейте чистую плату теми же ключами.
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2><span class="step">1</span> Подключение и прошивка базового</h2>
-          <div class="port-badges">
-            <span class="badge badge-muted" id="base-conn-badge">Не подключено</span>
-            <span class="badge badge-muted" id="base-fw-bundle-badge">Проверка образа…</span>
-          </div>
-        </div>
-
-        <div class="row wrap">
-          <button class="btn btn-primary" id="btn-base-connect" type="button">Выбрать порт Heltec V4</button>
-          <button class="btn btn-ghost hidden" id="btn-base-disconnect" type="button">Отключить</button>
-          <button class="btn btn-link" id="btn-base-connect-all" type="button">Показать все COM/USB-порты</button>
-        </div>
-
-        <div class="mt-sm">
-          <button class="btn btn-secondary" id="btn-base-flash" type="button">Стереть flash и прошить базовый</button>
-          <span class="muted small ml-sm">Полная очистка flash обязательна, если плата уже использовалась раньше.</span>
-        </div>
-
-        <details class="manual-bin">
-          <summary>Прошить свой файл <code>.bin</code> (вручную)</summary>
-          <div class="row wrap mt-sm">
-            <input type="file" id="base-manual-bin" accept=".bin">
-            <label class="inline-label">Адрес hex:
-              <input type="text" id="base-manual-addr" value="0x10000" class="mono input-xs">
-            </label>
-            <button class="btn btn-sm btn-secondary" id="btn-base-flash-manual" type="button">Записать файл</button>
-          </div>
-        </details>
-
-        <div class="progress-wrap hidden" id="base-flash-progress-wrap">
-          <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" id="base-flash-progress"></div></div>
-          <div class="progress-label" id="base-flash-status" role="status"></div>
-        </div>
-        <pre class="log hidden" id="base-flash-log"></pre>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2><span class="step">2</span> Однократная запись ключей сети и параметров Sur-Gard</h2>
-        </div>
-
-        <div class="field">
-          <label for="base-secret">Секретный ключ сети (<code>SMS1-…</code>) — в браузере не сохраняется</label>
-          <div class="row wrap">
-            <input id="base-secret" type="password" class="mono grow" placeholder="SMS1-…" autocomplete="off" spellcheck="false">
-            <button class="btn btn-sm btn-ghost" id="btn-toggle-secret" type="button">Показать</button>
-          </div>
-        </div>
-
-        <div class="field mt-sm">
-          <label for="base-net">Код сети (<code>SMN1-…</code>)</label>
-          <input id="base-net" type="text" class="mono" placeholder="SMN1-…" autocomplete="off" spellcheck="false">
-        </div>
-
-        <div class="grid-3 mt-sm">
-          <label class="field">
-            <span>ID базовой станции (0–255)</span>
-            <input type="number" id="base-id" min="0" max="255" value="1">
-          </label>
-          <label class="field">
-            <span>Номер приёмника Sur-Gard (RR, 0–99)</span>
-            <input type="number" id="base-rr" min="0" max="99" value="1">
-          </label>
-          <label class="field">
-            <span>Номер линии Sur-Gard (L, 0–9)</span>
-            <input type="number" id="base-line" min="0" max="9" value="1">
-          </label>
-        </div>
-        <p class="muted small mt-sm">
-          Если в одной радиосети одновременно работают несколько базовых станций, задайте каждой свой уникальный ID (0–255) — он отображается на экране базовой и не даёт базам срывать сеансы друг друга.
-        </p>
-
-        <div class="alert alert-danger hidden mt-sm" id="base-action-error" role="alert"></div>
-        <div class="alert alert-ok hidden mt-sm" id="base-action-ok" role="status"></div>
-
-        <div class="mt-md">
-          <button class="btn btn-primary btn-lg" id="btn-base-provision" type="button" disabled>Настроить базовый прибор</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- ===================== ВКЛАДКА 3: СОЗДАТЬ СЕТЬ ===================== -->
-    <section class="tab-panel hidden" id="tab-newnet" role="tabpanel" aria-labelledby="tab-btn-newnet">
-      <div class="card">
-        <div class="card-head">
-          <h2>Создать новую радиосеть (администратор, один раз)</h2>
-        </div>
-        <p class="muted">
-          Ключи генерируются локально в вашем браузере (X25519) и никуда не отправляются.
-          <strong>Секретный ключ сети (<code>SMS1-…</code>)</strong> храните в тайне — он нужен только для прошивки
-          основного и резервного базовых приборов. Техникам передавайте только <strong>код сети (<code>SMN1-…</code>)</strong>.
-        </p>
-
-        <div class="grid-3">
-          <label class="field">
-            <span>Частота, МГц (150–960)</span>
-            <input type="number" id="nn-freq" step="0.001" min="150" max="960" value="868.950">
-          </label>
-          <label class="field">
-            <span>Полоса (BW)</span>
-            <select id="nn-bw">
-              <option value="625">62.5 кГц (макс. дальность)</option>
-              <option value="1250" selected>125 кГц (стандарт)</option>
-              <option value="2500">250 кГц</option>
-              <option value="5000">500 кГц</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Spreading Factor (SF, 5–12)</span>
-            <select id="nn-sf">
-              <option value="5">SF5 (мин. время в эфире)</option>
-              <option value="6">SF6</option>
-              <option value="7">SF7 (быстро)</option>
-              <option value="8">SF8</option>
-              <option value="9" selected>SF9 (баланс)</option>
-              <option value="10">SF10</option>
-              <option value="11">SF11</option>
-              <option value="12">SF12 (макс. дальность)</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Coding Rate (CR)</span>
-            <select id="nn-cr">
-              <option value="5" selected>4/5 (стандарт)</option>
-              <option value="6">4/6</option>
-              <option value="7">4/7</option>
-              <option value="8">4/8</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Мощность, дБм (−9…22)</span>
-            <input type="number" id="nn-tx" min="-9" max="22" value="14">
-          </label>
-        </div>
-
-        <div class="alert alert-warn hidden mt-sm" id="nn-warnings" role="status"></div>
-        <div class="alert alert-danger hidden mt-sm" id="nn-error" role="alert"></div>
-
-        <div class="mt-md">
-          <button class="btn btn-primary btn-lg" id="btn-newnet-gen" type="button">Сгенерировать ключи сети</button>
-        </div>
-
-        <div class="generated-box hidden mt-md" id="nn-result">
-          <div class="alert alert-warn">
-            <strong>Сохраните секретный ключ прямо сейчас!</strong> После закрытия или обновления страницы он будет стёрт.
-          </div>
-
-          <div class="field mt-sm">
-            <label for="nn-out-secret">Секретный ключ сети (только для базового прибора):</label>
-            <div class="row wrap">
-              <input id="nn-out-secret" type="text" class="mono grow" readonly>
-              <button class="btn btn-secondary" id="btn-copy-secret" type="button">Копировать</button>
-            </div>
-          </div>
-
-          <div class="field mt-sm">
-            <label for="nn-out-net">Код сети (для техников и объектовых приборов):</label>
-            <div class="row wrap">
-              <input id="nn-out-net" type="text" class="mono grow" readonly>
-              <button class="btn btn-secondary" id="btn-copy-net" type="button">Копировать</button>
-              <button class="btn btn-primary" id="btn-use-net" type="button">Использовать здесь</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
   </main>
 
   <footer class="footer">
-    <span>Работает полностью офлайн · Web Serial API · esptool-js (Apache-2.0)</span>
+    <span>Объектовый конфигуратор · Работает полностью офлайн · Web Serial API · esptool-js (Apache-2.0)</span>
   </footer>
 
   <script type="module" src="./js/app.js"></script>
