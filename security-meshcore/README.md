@@ -97,15 +97,22 @@ python sc_sim.py PORT --duration 70 --json                  # имитатор �
 теряются):
 
 ```
+# обновление прошивки базовой без сброса ключей, настроек и очереди (smkv на 0xc90000 не затрагивается):
+python -m esptool --chip esp32s3 --port PORT write_flash 0x0 configurator/firmware/base.bin
+
+# полный сброс базовой для повторной настройки:
 python -m esptool --chip esp32s3 --port PORT erase_flash
-python -m esptool --chip esp32s3 --port PORT write_flash 0x0 configurator/firmware/base/base-merged.bin
+python -m esptool --chip esp32s3 --port PORT write_flash 0x0 configurator/firmware/base.bin
+
 # или сборка из исходников:
 pio run -e base -t upload --upload-port PORT
 ```
 
-Единый файл прошивки базовой станции (включая загрузчик, таблицу разделов и `boot_app0`,
-адрес `0x0`, `base_id` по умолчанию `1`): `configurator/firmware/base/base-merged.bin`.
-Единый файл объектовой прошивки: `configurator/firmware/object/object-merged.bin`.
+Прошивка всегда собирается единым файлом для адреса `0x0` (включая загрузчик, таблицу
+разделов и `boot_app0`; раздел настроек `smkv` на `0xc90000` при записи без `erase_flash`
+сохраняется):
+- базовая станция (`base_id` по умолчанию `1`): `configurator/firmware/base.bin`;
+- объектовый прибор: `configurator/firmware/object.bin`.
 
 Настраивается базовый только на чистой плате: если во flash осталась очередь от
 прежней настройки, `provision-base` отвечает `not_empty` и ничего не пишет —
@@ -150,13 +157,13 @@ node --test tests/*.test.mjs
 
 Передайте каталог `configurator/` (ZIP-архивом, на флешке или выложите на любой внутренний
 **HTTPS**-сервер — для Web Serial нужен либо `https://`, либо локальный `http://127.0.0.1`).
-Техникам можно выдавать комплект вообще без `base.html`, `start-base.bat` и `firmware/base/`.
+Техникам можно выдавать комплект вообще без `base.html`, `start-base.bat` и `firmware/base.bin`.
 
 Что входит в комплект `configurator/`:
 - `index.html` + `start-object.bat` — интерфейс объектового прибора;
 - `base.html` + `start-base.bat` — интерфейс базовой станции и создания сети;
 - `styles.css`, `js/`, `vendor/` — общие скрипты и `esptool-js`;
-- `firmware/manifest.json`, `firmware/object/*.bin`, `firmware/base/*.bin` — готовые образы (включая единые файлы `base/base-merged.bin` и `object/object-merged.bin` для прошивки `esptool` по адресу `0x0`);
+- `firmware/manifest.json`, `firmware/object.bin`, `firmware/base.bin` — единые файлы прошивок (адрес `0x0`, перепрошивка не меняет настройки в `smkv`);
 - `serve.ps1` — локальный сервер для Windows без Python;
 - `serve.py` — локальный сервер для macOS / Linux / Windows (`python3 serve.py` или `python3 serve.py --base`).
 

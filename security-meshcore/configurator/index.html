@@ -88,11 +88,14 @@
           <span class="badge badge-muted" id="obj-fw-bundle-badge">Проверка образа…</span>
         </div>
         <p class="muted">
-          Если на плате ещё нет прошивки «Объектовый прибор» или нужно обновиться, прошейте её прямо отсюда.
+          Единый файл <code>object.bin</code> (адрес <code>0x0</code>) обновляет прошивку без сброса настроек и ключа прибора (раздел <code>smkv</code> не затрагивается).
           Кнопку BOOT зажимать не нужно.
         </p>
         <div class="row wrap">
           <button class="btn btn-secondary" id="btn-obj-flash" type="button">Прошить объектовый прибор</button>
+          <a class="btn btn-ghost" id="btn-obj-download-bin" href="./firmware/object.bin" download="security-meshcore-object.bin">Скачать object.bin (esptool, 0x0)</a>
+        </div>
+        <div class="row wrap mt-sm">
           <label class="check">
             <input type="checkbox" id="obj-flash-erase">
             <span>Стереть flash перед записью (сбросит ключ и настройки)</span>
@@ -103,7 +106,7 @@
           <div class="row wrap mt-sm">
             <input type="file" id="obj-manual-bin" accept=".bin">
             <label class="inline-label">Адрес hex:
-              <input type="text" id="obj-manual-addr" value="0x10000" class="mono input-xs">
+              <input type="text" id="obj-manual-addr" value="0x0" class="mono input-xs">
             </label>
             <button class="btn btn-sm btn-secondary" id="btn-obj-flash-manual" type="button">Записать файл</button>
           </div>

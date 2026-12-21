@@ -19,21 +19,23 @@ export async function loadFirmwareManifest() {
 
 export async function fetchFirmwareSegments(role, manifest) {
   const entry = manifest?.[role];
-  if (!entry || !Array.isArray(entry.files) || entry.files.length === 0) {
-    throw new Error(`В manifest.json нет файлов прошивки «${role}».`);
+  if (!entry || typeof entry.path !== "string" || !entry.path) {
+    throw new Error(`В manifest.json нет файла прошивки «${role}».`);
   }
-  const segments = [];
-  for (const f of entry.files) {
-    const url = `./firmware/${f.path}`;
-    const resp = await fetch(url, { cache: "no-store" });
-    if (!resp.ok) {
-      throw new Error(`Не удалось загрузить файл ${f.path} (HTTP ${resp.status}).`);
-    }
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    const address = typeof f.address === "string" ? parseInt(f.address, 16) : f.address;
-    segments.push({ address, data: buf, name: f.path });
+  const url = `./firmware/${entry.path}`;
+  const resp = await fetch(url, { cache: "no-store" });
+  if (!resp.ok) {
+    throw new Error(`Не удалось загрузить файл ${entry.path} (HTTP ${resp.status}).`);
   }
-  return segments;
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  if (typeof entry.size === "number" && buf.length !== entry.size) {
+    throw new Error(`Размер файла ${entry.path} (${buf.length}) не совпадает с манифестом (${entry.size}).`);
+  }
+  const address = typeof entry.address === "string" ? parseInt(entry.address, 16) : (entry.address ?? 0);
+  if (!Number.isInteger(address) || address < 0) {
+    throw new Error(`Неверный адрес прошивки «${role}» в manifest.json.`);
+  }
+  return [{ address, data: buf, name: entry.path }];
 }
 
 export function totalSegmentBytes(segments) {

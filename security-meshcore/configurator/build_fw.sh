@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Собирает прошивки object и base на videoRed и выкладывает сегменты flash + manifest.json
-# в configurator/firmware/ для офлайн-прошивки из браузера (esptool-js).
+# Собирает прошивки object и base на videoRed и выкладывает по одному объединённому
+# файлу (object.bin, base.bin для адреса 0x0) + manifest.json в configurator/firmware/.
+# Запись по адресу 0x0 без erase_flash обновляет загрузчик, таблицу разделов, boot_app0
+# и приложение, не затрагивая раздел настроек/ключей/очереди smkv (0xc90000).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,10 +18,9 @@ HOST=videoRed
 # 1. Сборка обеих прошивок на videoRed
 "$PROJECT_DIR/tools/remote.sh" pio run -e object -e base
 
-# 2. Копирование bootloader.bin, partitions.bin, boot_app0.bin и firmware.bin во временный каталог
+# 2. Сборка единых образов object.bin и base.bin через esptool merge_bin (адрес 0x0)
 STAGE_DIR="$(mktemp -d "${SCRIPT_DIR}/.firmware-stage.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
-mkdir -p "$STAGE_DIR/object" "$STAGE_DIR/base"
 
 "${SSH[@]}" "$HOST" '
 set -e
@@ -29,23 +30,18 @@ BUILD=$HOME/security-meshcore/firmware/.pio/build
 TMP=$(mktemp -d)
 trap "rm -rf $TMP" EXIT
 for ROLE in object base; do
-  mkdir -p "$TMP/$ROLE"
-  cp "$BUILD/$ROLE/bootloader.bin" "$TMP/$ROLE/bootloader.bin"
-  cp "$BUILD/$ROLE/partitions.bin" "$TMP/$ROLE/partitions.bin"
-  cp "$BOOT_APP0" "$TMP/$ROLE/boot_app0.bin"
-  cp "$BUILD/$ROLE/firmware.bin" "$TMP/$ROLE/firmware.bin"
   "$HOME/pio-venv/bin/esptool.py" --chip esp32s3 merge_bin \
-    -o "$TMP/$ROLE/${ROLE}-merged.bin" \
+    -o "$TMP/${ROLE}.bin" \
     --flash_mode keep --flash_freq keep --flash_size keep \
-    0x0 "$TMP/$ROLE/bootloader.bin" \
-    0x8000 "$TMP/$ROLE/partitions.bin" \
-    0xe000 "$TMP/$ROLE/boot_app0.bin" \
-    0x10000 "$TMP/$ROLE/firmware.bin" >/dev/null
+    0x0 "$BUILD/$ROLE/bootloader.bin" \
+    0x8000 "$BUILD/$ROLE/partitions.bin" \
+    0xe000 "$BOOT_APP0" \
+    0x10000 "$BUILD/$ROLE/firmware.bin" >/dev/null
 done
-tar -C "$TMP" -cf - object base
+tar -C "$TMP" -cf - object.bin base.bin
 ' | tar -C "$STAGE_DIR" --no-same-owner -xf -
 
-# 3. Генерация manifest.json с точными адресами flash ESP32-S3 и SHA-256
+# 3. Генерация manifest.json (один файл на роль, адрес 0x0, размер и SHA-256)
 python3 - "$PROJECT_DIR" "$STAGE_DIR" <<'PY'
 import hashlib, json, os, re, sys
 
@@ -56,35 +52,19 @@ def read_ver(rel_path):
         m = re.search(r'kVer\[\]\s*=\s*"([^"]+)"', f.read())
     return m.group(1) if m else "0.0.0"
 
-segments = [
-    ("0x0", "bootloader.bin"),
-    ("0x8000", "partitions.bin"),
-    ("0xe000", "boot_app0.bin"),
-    ("0x10000", "firmware.bin"),
-]
-
 manifest = {}
 for role, src in (("object", "firmware/src/object/main.cpp"), ("base", "firmware/src/base/main.cpp")):
-    files = []
-    for addr, name in segments:
-        rel = f"{role}/{name}"
-        full = os.path.join(out_dir, rel)
-        with open(full, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()
-        files.append({"address": addr, "path": rel, "size": os.path.getsize(full), "sha256": digest})
-    merged_rel = f"{role}/{role}-merged.bin"
-    merged_full = os.path.join(out_dir, merged_rel)
-    with open(merged_full, "rb") as f:
-        merged_digest = hashlib.sha256(f.read()).hexdigest()
+    rel = f"{role}.bin"
+    full = os.path.join(out_dir, rel)
+    data = open(full, "rb").read()
+    assert data[0] == 0xE9, f"{rel}: неверный заголовок загрузчика ESP32-S3"
+    assert len(data) < 0xC90000, f"{rel}: образ перекрывает раздел smkv (0xc90000)"
     manifest[role] = {
         "version": read_ver(src),
-        "files": files,
-        "merged": {
-            "address": "0x0",
-            "path": merged_rel,
-            "size": os.path.getsize(merged_full),
-            "sha256": merged_digest,
-        },
+        "address": "0x0",
+        "path": rel,
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
     }
 
 with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:

@@ -707,7 +707,7 @@ async function flashObjectFromBundle() {
   if (appState.objBusy) return;
   clearObjectAlerts();
   if (!appState.manifest?.object) {
-    showObjError("В папке configurator/firmware/ нет собранного образа object. Запустите ./build_fw.sh или выберите .bin вручную.");
+    showObjError("В папке configurator/firmware/ нет собранного образа object.bin. Запустите ./build_fw.sh или выберите .bin вручную.");
     return;
   }
   try {
@@ -728,7 +728,7 @@ async function flashObjectManual() {
   }
   const addr = parseHexAddress($("obj-manual-addr").value);
   if (!Number.isFinite(addr) || addr < 0) {
-    showObjError("Неверный адрес flash (например 0x10000).");
+    showObjError("Неверный адрес flash (для единого образа укажите 0x0).");
     return;
   }
   const eraseAll = $("obj-flash-erase").checked;
@@ -913,7 +913,7 @@ async function probeBaseDevice() {
       updateBaseUI(formatFwInfo(info), "badge-warn");
       showBaseError(
         `На плате прошивка «${info.fw}» (${info.provisioned ? "настроен" : "не настроен"}). ` +
-        `Для настройки базового нажмите «Стереть flash и прошить базовый».`
+        `Для настройки базового нажмите «Прошить базовый» (для сброса прежних данных отметьте «Стереть flash перед записью»).`
       );
     }
   } catch {
@@ -921,7 +921,7 @@ async function probeBaseDevice() {
     updateBaseUI("Нет ответа JSON", "badge-warn");
     showBaseError(
       "Плата не отвечает на протокол настройки (возможно, это уже настроенный базовый в режиме Sur-Gard или чистая плата). " +
-      "Нажмите «Стереть flash и прошить базовый»."
+      "Нажмите «Прошить базовый» для обновления без сброса настроек либо отметьте «Стереть flash перед записью» для полной перенастройки."
     );
   }
 }
@@ -930,12 +930,13 @@ async function flashBaseFromBundle() {
   if (appState.baseBusy) return;
   clearBaseAlerts();
   if (!appState.manifest?.base) {
-    showBaseError("В папке configurator/firmware/ нет собранного образа base. Запустите ./build_fw.sh или выберите .bin вручную.");
+    showBaseError("В папке configurator/firmware/ нет собранного образа base.bin. Запустите ./build_fw.sh или выберите .bin вручную.");
     return;
   }
   try {
     const segments = await fetchFirmwareSegments("base", appState.manifest);
-    await runBaseFlash(segments, true);
+    const eraseAll = Boolean($("base-flash-erase")?.checked);
+    await runBaseFlash(segments, eraseAll);
   } catch (e) {
     showBaseError(`Не удалось загрузить прошивку: ${e.message || e}`);
   }
@@ -946,20 +947,27 @@ async function flashBaseManual() {
   clearBaseAlerts();
   const file = $("base-manual-bin").files?.[0];
   if (!file) {
-    showBaseError("Выберите .bin файл прошивки базового прибора.");
+    showBaseError("Выберите единый .bin файл прошивки базового прибора.");
     return;
   }
   const addr = parseHexAddress($("base-manual-addr").value);
   if (!Number.isFinite(addr) || addr < 0) {
-    showBaseError("Неверный адрес flash (например 0x0 для объединённого образа или 0x10000 для firmware.bin).");
+    showBaseError("Неверный адрес flash (для единого образа укажите 0x0).");
+    return;
+  }
+  const eraseAll = Boolean($("base-flash-erase")?.checked);
+  if (eraseAll && addr !== 0) {
+    showBaseError(
+      "Полная очистка flash при записи файла по адресу != 0x0 сотрёт загрузчик и таблицу разделов. " +
+      "Снимите флажок очистки или укажите единый образ по адресу 0x0."
+    );
     return;
   }
   const data = new Uint8Array(await file.arrayBuffer());
-  // Полная очистка безопасна только для объединённого образа с адреса 0x0; для 0x10000 пишем без очистки.
-  await runBaseFlash([{ address: addr, data, name: file.name }], addr === 0);
+  await runBaseFlash([{ address: addr, data, name: file.name }], eraseAll);
 }
 
-async function runBaseFlash(segments, eraseAll = true) {
+async function runBaseFlash(segments, eraseAll = false) {
   if (appState.baseBusy) return;
   let port = appState.basePort;
   if (!port) {
@@ -986,12 +994,11 @@ async function runBaseFlash(segments, eraseAll = true) {
   logEl.textContent = "";
   fill.style.width = "0%";
   if (bar) bar.setAttribute("aria-valuenow", "0");
-  status.textContent = eraseAll ? "Очистка flash и запись…" : "Запись файла без очистки flash…";
+  status.textContent = eraseAll ? "Очистка flash и запись…" : "Запись прошивки без сброса настроек…";
 
   try {
     if (appState.baseSerial.isOpen) await appState.baseSerial.close();
     if (appState.objSerial.isOpen && appState.objPort === port) await disconnectObject();
-    // Для полного комплекта сегментов базового всегда eraseAll: true (чистый раздел smkv).
     await flashEsp32S3(port, segments, {
       eraseAll,
       onProgress(pct, text) {
@@ -1007,20 +1014,37 @@ async function runBaseFlash(segments, eraseAll = true) {
     status.textContent = "Готово! Ожидание запуска базовой прошивки…";
     await new Promise((res) => setTimeout(res, 1500));
     await appState.baseSerial.open(port);
+    let gotInfo = false;
     try {
-      await appState.baseSerial.waitForInfo(10000);
+      await appState.baseSerial.waitForInfo(eraseAll ? 10000 : 5000);
+      gotInfo = true;
     } catch {
-      // probeBaseDevice покажет статус
+      // Настроенная база при обновлении без eraseAll сразу стартует в режиме Sur-Gard (JSON нет).
     }
-    await probeBaseDevice();
+    if (gotInfo || eraseAll) {
+      await probeBaseDevice();
+    } else {
+      await appState.baseSerial.close();
+      appState.baseInfo = null;
+      updateBaseUI("Прошит (режим Sur-Gard)", "badge-ok");
+      showBaseOk(
+        "Базовая прошивка обновлена без сброса настроек: прибор уже настроен и перезапустился в режим Sur-Gard (ключи и очередь сохранены). " +
+        "Для повторной настройки отметьте «Стереть flash перед записью»."
+      );
+    }
+    status.textContent = "Прошивка завершена";
   } catch (e) {
     showBaseError(`Ошибка прошивки базового: ${e.message || e}`);
     status.textContent = "Ошибка прошивки";
   } finally {
     appState.baseBusy = false;
     updateBaseUI(
-      appState.baseSerial.isOpen ? $("base-conn-badge").textContent : "Не подключено",
-      appState.baseSerial.isOpen ? appState.baseBadgeClass : "badge-muted"
+      appState.baseSerial.isOpen || appState.baseBadgeClass === "badge-ok"
+        ? $("base-conn-badge").textContent
+        : "Не подключено",
+      appState.baseSerial.isOpen || appState.baseBadgeClass === "badge-ok"
+        ? appState.baseBadgeClass
+        : "badge-muted"
     );
   }
 }

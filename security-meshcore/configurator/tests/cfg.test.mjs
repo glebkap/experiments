@@ -126,22 +126,36 @@ test("parseStrictInt rejects floats, scientific notation, and trailing garbage",
   assert.equal(Number.isNaN(parseStrictInt(" ")), true);
 });
 
-test("base.html defaults base-id to 1, documents Sur-Gard 38400 7E1, and links base-merged.bin", () => {
+test("single-file firmware manifest, base.html, and index.html preserve settings on reflash", () => {
   const dir = path.dirname(fileURLToPath(import.meta.url));
   const baseHtml = fs.readFileSync(path.join(dir, "..", "base.html"), "utf8");
+  const objHtml = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
   assert.match(baseHtml, /id="base-id"[^>]*value="1"/);
   assert.match(baseHtml, /38400 7E1/);
   assert.doesNotMatch(baseHtml, /115200 8N1/);
-  assert.match(baseHtml, /firmware\/base\/base-merged\.bin/);
+  assert.match(baseHtml, /firmware\/base\.bin/);
+  assert.match(baseHtml, /id="base-flash-erase"/);
+  assert.doesNotMatch(baseHtml, /id="base-flash-erase"[^>]*checked/);
+  assert.match(baseHtml, /id="base-manual-addr"[^>]*value="0x0"/);
+  assert.match(objHtml, /firmware\/object\.bin/);
+  assert.match(objHtml, /id="obj-flash-erase"/);
+  assert.doesNotMatch(objHtml, /id="obj-flash-erase"[^>]*checked/);
+  assert.match(objHtml, /id="obj-manual-addr"[^>]*value="0x0"/);
 
   const manifest = JSON.parse(
     fs.readFileSync(path.join(dir, "..", "firmware", "manifest.json"), "utf8")
   );
-  assert.equal(manifest.base.merged.address, "0x0");
-  assert.equal(manifest.base.merged.path, "base/base-merged.bin");
-  const mergedPath = path.join(dir, "..", "firmware", manifest.base.merged.path);
-  assert.equal(fs.existsSync(mergedPath), true);
-  assert.equal(fs.statSync(mergedPath).size, manifest.base.merged.size);
+  for (const role of ["base", "object"]) {
+    assert.equal(manifest[role].address, "0x0");
+    assert.equal(manifest[role].path, `${role}.bin`);
+    assert.equal("files" in manifest[role], false);
+    const binPath = path.join(dir, "..", "firmware", manifest[role].path);
+    assert.equal(fs.existsSync(binPath), true);
+    const buf = fs.readFileSync(binPath);
+    assert.equal(buf.length, manifest[role].size);
+    assert.equal(buf[0], 0xe9);
+    assert.equal(buf.length < 0xc90000, true); // не перекрывает раздел smkv (0xc90000)
+  }
 });
 
 test("index.html (object) and base.html (base+newnet) are properly split and cover all app.js IDs", () => {
