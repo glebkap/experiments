@@ -739,6 +739,48 @@ void test_trailing_garbage_embedded_nul_explicit_null_and_null_out() {
   TEST_ASSERT_EQUAL(0, h.restarts);
 }
 
+// Корнеркейсы: максимальный 30-символьный регион MeshCore и смена мощности/региона
+// в пределах той же сети (base_pub) сохраняют очередь и корректно возвращаются через get/provision.
+void test_region_and_tx_power_roundtrip_and_queue_preserved() {
+  StubHandlers h;
+  NetCode base_net = netFor(kPriv);
+  // 1. Первичная запись без региона (14 дБм)
+  JsonDocument r1 = reply(h, setReq(cfgJson("4200"), netStr(base_net)));
+  TEST_ASSERT_TRUE(r1["ok"].as<bool>());
+  h.queued = 7;
+
+  // 2. Смена мощности (28 дБм) и добавление 30-символьного региона с тем же base_pub -> очередь не тронута
+  NetCode scoped = base_net;
+  scoped.tx_dbm = 28;
+  TEST_ASSERT_TRUE(normalizeRegion("region_max_len_12345678901234", scoped.region));
+  TEST_ASSERT_EQUAL_UINT(30, strlen(scoped.region));
+  std::string scoped_str = netStr(scoped);
+  TEST_ASSERT_EQUAL_UINT(kNetCodeMaxStrLen, scoped_str.size());
+
+  int drops_before = h.drops;
+  JsonDocument r2 = reply(h, setReq(cfgJson("4200"), scoped_str));
+  TEST_ASSERT_TRUE(r2["ok"].as<bool>());
+  TEST_ASSERT_EQUAL(drops_before, h.drops);
+  TEST_ASSERT_EQUAL_INT8(28, h.net.tx_dbm);
+  TEST_ASSERT_EQUAL_STRING("#region_max_len_12345678901234", h.net.region);
+
+  // 3. get возвращает ровно ту же длинную строку SMN1-… с регионом
+  JsonDocument g = reply(h, "{\"cmd\":\"get\"}");
+  TEST_ASSERT_TRUE(g["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING(scoped_str.c_str(), g["net"].as<const char*>());
+
+  // 4. provision базовой с тем же 30-символьным регионом и 28 дБм
+  StubHandlers hb;
+  std::string prov = "{\"cmd\":\"provision\",\"secret\":\"" + secretStr() + "\",\"net\":\"" +
+                     scoped_str + "\",\"rr\":1,\"line\":1,\"base_id\":7}";
+  JsonDocument p = reply(hb, prov, true);
+  TEST_ASSERT_TRUE(p["ok"].as<bool>());
+  TEST_ASSERT_TRUE(hb.is_prov);
+  TEST_ASSERT_EQUAL_UINT8(7, hb.prov_base_id);
+  TEST_ASSERT_EQUAL_INT8(28, hb.prov_net.tx_dbm);
+  TEST_ASSERT_EQUAL_STRING("#region_max_len_12345678901234", hb.prov_net.region);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_info_object_and_base);
@@ -772,5 +814,6 @@ int main() {
   RUN_TEST(test_set_owner_taken_from_running_settings);
   RUN_TEST(test_set_failed_read_with_running_core_keeps_queue);
   RUN_TEST(test_trailing_garbage_embedded_nul_explicit_null_and_null_out);
+  RUN_TEST(test_region_and_tx_power_roundtrip_and_queue_preserved);
   return UNITY_END();
 }
