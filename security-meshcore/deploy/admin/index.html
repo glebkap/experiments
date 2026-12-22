@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MeshCore Охрана — Администрирование прошивок</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div>
+        <h1>MeshCore Охрана · Админка</h1>
+        <p class="subtitle">Учёт и ограничение количества прошивок базовых и объектовых приборов</p>
+      </div>
+      <div class="top-actions">
+        <span class="badge badge-muted" id="server-sync">Загрузка…</span>
+        <button class="btn btn-ghost" id="btn-refresh" type="button">Обновить</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="alert alert-danger hidden" id="admin-error" role="alert"></div>
+    <div class="alert alert-ok hidden" id="admin-ok" role="status"></div>
+
+    <section class="quota-grid">
+      <!-- Карточка Базовой станции -->
+      <article class="card" id="card-base">
+        <div class="card-head">
+          <div>
+            <h2>Базовый прибор (<code>base</code>)</h2>
+            <p class="muted small" id="base-fw-meta">Проверка образа…</p>
+          </div>
+          <span class="badge badge-muted" id="base-status-badge">—</span>
+        </div>
+
+        <div class="metrics">
+          <div class="metric">
+            <span class="metric-label">Плат учтено</span>
+            <strong class="metric-val" id="base-used">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Лимит плат</span>
+            <strong class="metric-val" id="base-limit">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Осталось</span>
+            <strong class="metric-val" id="base-rem">0</strong>
+          </div>
+        </div>
+        <p class="muted small" id="base-extra-stats">Всего прошивок (с перепрошивками): 0</p>
+
+        <div class="progress-bar"><div class="progress-fill" id="base-bar"></div></div>
+
+        <form class="quota-form" data-role="base">
+          <label class="field">
+            <span>Лимит прошивок (base)</span>
+            <input type="number" id="input-base-limit" min="0" max="1000000" required>
+          </label>
+          <label class="field">
+            <span>Текущий счётчик (used)</span>
+            <input type="number" id="input-base-used" min="0" max="1000000" required>
+          </label>
+          <div class="row">
+            <button class="btn btn-primary" type="submit">Сохранить</button>
+            <button class="btn btn-ghost btn-add" type="button" data-role="base" data-delta="5">+5 к лимиту</button>
+            <button class="btn btn-danger-outline btn-reset" type="button" data-role="base">Сбросить счётчик</button>
+          </div>
+        </form>
+      </article>
+
+      <!-- Карточка Объектового прибора -->
+      <article class="card" id="card-object">
+        <div class="card-head">
+          <div>
+            <h2>Объектовый прибор (<code>object</code>)</h2>
+            <p class="muted small" id="object-fw-meta">Проверка образа…</p>
+          </div>
+          <span class="badge badge-muted" id="object-status-badge">—</span>
+        </div>
+
+        <div class="metrics">
+          <div class="metric">
+            <span class="metric-label">Плат учтено</span>
+            <strong class="metric-val" id="object-used">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Лимит плат</span>
+            <strong class="metric-val" id="object-limit">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Осталось</span>
+            <strong class="metric-val" id="object-rem">0</strong>
+          </div>
+        </div>
+        <p class="muted small" id="object-extra-stats">Всего прошивок (с перепрошивками): 0</p>
+
+        <div class="progress-bar"><div class="progress-fill" id="object-bar"></div></div>
+
+        <form class="quota-form" data-role="object">
+          <label class="field">
+            <span>Лимит прошивок (object)</span>
+            <input type="number" id="input-object-limit" min="0" max="1000000" required>
+          </label>
+          <label class="field">
+            <span>Текущий счётчик (used)</span>
+            <input type="number" id="input-object-used" min="0" max="1000000" required>
+          </label>
+          <div class="row">
+            <button class="btn btn-primary" type="submit">Сохранить</button>
+            <button class="btn btn-ghost btn-add" type="button" data-role="object" data-delta="20">+20 к лимиту</button>
+            <button class="btn btn-danger-outline btn-reset" type="button" data-role="object">Сбросить счётчик</button>
+          </div>
+        </form>
+      </article>
+    </section>
+
+    <section class="card mt">
+      <div class="card-head">
+        <div>
+          <h2>Зарегистрированные платы (учёт по <code>chip_id</code> / MAC)</h2>
+          <p class="muted small">Повторная перепрошивка уже зарегистрированной платы не тратит лимит. Удаление платы освобождает 1 слот.</p>
+        </div>
+        <span class="muted small" id="devices-count">0 плат</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Роль</th>
+              <th><code>chip_id</code> (MAC)</th>
+              <th>Чип</th>
+              <th>Прошивок</th>
+              <th>Версия</th>
+              <th>Первая</th>
+              <th>Последняя</th>
+              <th>Пользователь / IP</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="devices-tbody">
+            <tr><td colspan="9" class="muted">Загрузка…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card mt">
+      <div class="card-head">
+        <h2>Журнал прошивок и изменений квот</h2>
+        <span class="muted small" id="events-count">0 записей</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Время</th>
+              <th>Роль</th>
+              <th>Событие</th>
+              <th>Пользователь</th>
+              <th>IP</th>
+              <th>MAC / чип</th>
+              <th>Версия</th>
+              <th>Детали</th>
+            </tr>
+          </thead>
+          <tbody id="events-tbody">
+            <tr><td colspan="8" class="muted">Загрузка…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./admin.js"></script>
+</body>
+</html>

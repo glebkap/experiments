@@ -1,0 +1,15 @@
+.git
+.pio/
+firmware/.pio/
+.pytest_cache/
+**/__pycache__/
+*.pyc
+dist/
+*.zip
+*.bin
+configurator/firmware/
+configurator/base_configurator/firmware/
+configurator/object_configurator/firmware/
+.version_stamp
+deploy/.env
+deploy/auth/*.htpasswd

@@ -1,0 +1,91 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    environment:
+      BIND_HOST: "0.0.0.0"
+      BIND_PORT: "8080"
+      DB_PATH: "/data/flash_state.sqlite3"
+      FIRMWARE_DIR: "/firmware"
+      DEFAULT_BASE_LIMIT: "${DEFAULT_BASE_LIMIT:-5}"
+      DEFAULT_OBJECT_LIMIT: "${DEFAULT_OBJECT_LIMIT:-50}"
+      TICKET_TTL_SEC: "${TICKET_TTL_SEC:-45}"
+    volumes:
+      # Персистентный Docker volume: счётчики, лимиты, реестр chip_id и журнал переживают рестарт/перезагрузку
+      - flash_data:/data
+      # Собранные прошивки (make all) доступны только backend, никогда не отдаются Nginx напрямую
+      - ../configurator/firmware:/firmware:ro
+    networks:
+      - internal
+
+  nginx:
+    build:
+      context: ..
+      dockerfile: deploy/nginx/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      BASE_DOMAIN: "${BASE_DOMAIN:-base.meshguard.duckdns.org}"
+      OBJECT_DOMAIN: "${OBJECT_DOMAIN:-object.meshguard.duckdns.org}"
+      ADMIN_DOMAIN: "${ADMIN_DOMAIN:-admin.meshguard.duckdns.org}"
+      CERT_NAME: "${CERT_NAME:-base.meshguard.duckdns.org}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./auth:/etc/nginx/auth:ro
+      - certbot_conf:/etc/letsencrypt:ro
+      - certbot_www:/var/www/certbot:ro
+    networks:
+      - internal
+
+  # Автообновление IP на DuckDNS каждые 5 минут (одного субдомена meshguard хватает для *.meshguard.duckdns.org)
+  duckdns:
+    image: alpine:3.20
+    restart: unless-stopped
+    environment:
+      DUCKDNS_SUBDOMAIN: "${DUCKDNS_SUBDOMAIN:-meshguard}"
+      DUCKDNS_TOKEN: "${DUCKDNS_TOKEN:?Укажите DUCKDNS_TOKEN в deploy/.env}"
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -u
+        while :; do
+          RES=$$(wget -qO- "https://www.duckdns.org/update?domains=$${DUCKDNS_SUBDOMAIN}&token=$${DUCKDNS_TOKEN}&ip=" 2>/dev/null || echo "ERR")
+          echo "[duckdns] $$(date -u '+%Y-%m-%dT%H:%M:%SZ') update $${DUCKDNS_SUBDOMAIN}.duckdns.org -> $${RES}"
+          sleep 300
+        done
+
+  # Автопродление сертификатов Let's Encrypt (проверка каждые 12 часов).
+  # Первичная выдача выполняется скриптом ./scripts/issue-certs.sh (--http или --dns).
+  certbot:
+    image: certbot/certbot:v2.11.0
+    restart: unless-stopped
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        trap exit TERM
+        while :; do
+          certbot renew --webroot -w /var/www/certbot --quiet || true
+          sleep 43200
+        done
+    volumes:
+      - certbot_conf:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+
+volumes:
+  flash_data:
+    name: security_meshcore_flash_data
+  certbot_conf:
+    name: security_meshcore_certbot_conf
+  certbot_www:
+    name: security_meshcore_certbot_www
+
+networks:
+  internal:
+    driver: bridge

@@ -8,3 +8,5 @@ configurator/object_configurator/firmware/
 dist/
 *.zip
 .version_stamp
+deploy/.env
+deploy/auth/*.htpasswd

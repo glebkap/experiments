@@ -1,0 +1,27 @@
+# Временная конфигурация для первичного получения сертификата Let's Encrypt (HTTP-01).
+# После появления /etc/letsencrypt/live/${CERT_NAME}/fullchain.pem Nginx автоматически
+# переключится на https.conf.template.
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${BASE_DOMAIN} ${OBJECT_DOMAIN} ${ADMIN_DOMAIN};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    location / {
+        default_type "text/plain; charset=utf-8";
+        return 503 "TLS certificate not issued yet. Run ./scripts/issue-certs.sh\n";
+    }
+}
