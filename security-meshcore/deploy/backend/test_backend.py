@@ -105,11 +105,16 @@ def test_chip_id_dedup_separate_limits_and_aes_gcm(tmp_path: Path) -> None:
         assert st == 403
 
         # 2. Первая прошивка базовой платы aa:bb:cc:dd:ee:01 списывает 1 слот из 1
+        # Используем реальную строку чипа из esptool-js со скобками
         st, _, raw = srv.req(
             "POST",
             "/api/flash/start",
             scope="base",
-            json_body={"chip": "ESP32-S3", "chip_id": "AA:BB:CC:DD:EE:01", "erase_all": False},
+            json_body={
+                "chip": "ESP32-S3 (QFN56) (revision v0.2)",
+                "chip_id": "AA:BB:CC:DD:EE:01",
+                "erase_all": False,
+            },
         )
         assert st == 200
         start = json.loads(raw)

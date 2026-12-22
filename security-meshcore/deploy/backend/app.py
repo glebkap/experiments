@@ -30,7 +30,7 @@ TICKET_TTL_SEC = 45
 # Клиентский маркер: не даёт открыть эндпоинт прямой ссылкой из адресной строки браузера.
 REQUIRED_CLIENT_HEADER = "sm-web-flasher-v1"
 MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
-CHIP_RE = re.compile(r"^[A-Za-z0-9._ -]{1,64}$")
+CHIP_RE = re.compile(r"^[A-Za-z0-9._()/,+ -]{1,96}$")
 
 
 def utc_now() -> int:
@@ -274,16 +274,16 @@ class FlashStore:
         if role not in ROLES:
             return None, "invalid_role", HTTPStatus.BAD_REQUEST
 
-        chip_clean = (chip or "").strip()[:64]
+        chip_clean = (chip or "").strip()[:96]
         if chip_clean and not CHIP_RE.match(chip_clean):
-            return None, "invalid_chip", HTTPStatus.BAD_REQUEST
+            return {"error": "invalid_chip"}, "invalid_chip", HTTPStatus.BAD_REQUEST
         chip_id = (mac or "").strip().lower()
         if not chip_id or not MAC_RE.match(chip_id):
-            return None, "chip_id_required", HTTPStatus.BAD_REQUEST
+            return {"error": "chip_id_required"}, "chip_id_required", HTTPStatus.BAD_REQUEST
 
         meta = self.get_firmware_meta(role)
         if meta is None:
-            return None, "firmware_missing", HTTPStatus.SERVICE_UNAVAILABLE
+            return {"error": "firmware_missing"}, "firmware_missing", HTTPStatus.SERVICE_UNAVAILABLE
 
         now = utc_now()
         ticket_id = secrets.token_urlsafe(32)
