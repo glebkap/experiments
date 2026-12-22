@@ -207,20 +207,24 @@ void test_small_buffer_returns_zero() {
 
 // Общие примеры с tools/tests/vectors.json (строки получены из этой реализации).
 // Литералы здесь и там должны совпадать: меняются только вместе.
-struct NetVec { const char* pub; uint32_t freq; uint16_t bw; uint8_t sf, cr; int8_t tx; const char* region; const char* str; };
+struct NetVec { const char* pub; uint32_t freq; uint16_t bw; uint8_t sf, cr; int8_t tx; uint8_t ph; const char* region; const char* str; };
 static const NetVec kNetVecs[] = {
-    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 868950, 1250, 9, 5, 14, "",
+    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 868950, 1250, 9, 5, 14, 1, "",
      "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPVMQQNADRAICIFB2LQS"},
-    {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 150000, 625, 5, 8, -128, "",
+    {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 150000, 625, 5, 8, -128, 1, "",
      "SMN1-7777777777777777777777777777777777777777777777777777ASICABYQEBIIQB672"},
-    {"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c", 960000, 5000, 12, 6, 22, "",
+    {"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c", 960000, 5000, 12, 6, 22, 1, "",
      "SMN1-A6RXZPAUECJ4RN2V3QNRB2DMWQTDOSWRNKUFH3IL37ALFODNDR6ABJQOACEBGDAGC3QW2"},
-    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 433175, 2500, 7, 7, 0, "",
+    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 433175, 2500, 7, 7, 0, 1, "",
      "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPRPHAGADCASBYHACWD4"},
-    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 868950, 1250, 9, 5, 14, "#msk",
+    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 868950, 1250, 9, 5, 14, 1, "#msk",
      "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPVMQQNADRAICIFBYCCG3LTNOTUG"},
-    {"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c", 868950, 1250, 9, 5, 14, "#RU-Spb_01",
+    {"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c", 868950, 1250, 9, 5, 14, 1, "#RU-Spb_01",
      "SMN1-A6RXZPAUECJ4RN2V3QNRB2DMWQTDOSWRNKUFH3IL37ALFODNDR6FMQQNADRAICIFBYFCGUSVFVJXAYS7GAYSVXA"},
+    {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 868856, 625, 7, 7, 14, 2, "",
+     "SMN1-AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYP7QQINABYQEB2HB22TK"},
+    {"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c", 868950, 1250, 9, 5, 14, 3, "#msk",
+     "SMN1-A6RXZPAUECJ4RN2V3QNRB2DMWQTDOSWRNKUFH3IL37ALFODNDR6FMQQNADRAICMFBYCCG3LTNMKIG"},
 };
 struct SecVec { const char* priv; const char* pub; const char* str; };
 static const SecVec kSecVecs[] = {
@@ -237,6 +241,7 @@ void test_python_vectors() {
     NetCode c, r;
     unhex(v.pub, c.base_pub, 32);
     c.freq_khz = v.freq; c.bw_hz100 = v.bw; c.sf = v.sf; c.cr = v.cr; c.tx_dbm = v.tx;
+    c.path_hash_size = v.ph;
     strncpy(c.region, v.region, sizeof c.region - 1);
     char s[kNetCodeMaxStrLen + 1];
     TEST_ASSERT_EQUAL(strlen(v.str), formatNetCode(c, s, sizeof s));
@@ -248,6 +253,7 @@ void test_python_vectors() {
     TEST_ASSERT_EQUAL_UINT8(v.sf, r.sf);
     TEST_ASSERT_EQUAL_UINT8(v.cr, r.cr);
     TEST_ASSERT_EQUAL_INT8(v.tx, r.tx_dbm);
+    TEST_ASSERT_EQUAL_UINT8(v.ph, r.path_hash_size);
     TEST_ASSERT_EQUAL_STRING(v.region, r.region);
   }
   for (const SecVec& v : kSecVecs) {
@@ -327,7 +333,7 @@ void test_output_untouched_on_failure() {
   formatNetCode(c, s, sizeof s);
   s[20] = (s[20] == 'A') ? 'B' : 'A';
   memset((void*)&r, 0xAA, sizeof r);
-  before = r;
+  memcpy((void*)&before, (const void*)&r, sizeof r);
   TEST_ASSERT_FALSE(parseNetCode(s, &r));
   TEST_ASSERT_EQUAL_MEMORY(&before, &r, sizeof r);
 
@@ -467,6 +473,42 @@ void test_region_normalize_and_roundtrip() {
   TEST_ASSERT_FALSE(parseNetCode(s, &r));
 }
 
+void test_path_hash_size_roundtrip_and_reject_invalid() {
+  NetCode c = sample(), r;
+  for (uint8_t ph = 1; ph <= 3; ph++) {
+    c.path_hash_size = ph;
+    uint8_t b[kNetCodeBinLen];
+    TEST_ASSERT_TRUE(encodeNetBin(c, b));
+    TEST_ASSERT_TRUE(decodeNetBin(b, sizeof b, &r));
+    TEST_ASSERT_EQUAL_UINT8(ph, r.path_hash_size);
+    TEST_ASSERT_EQUAL_UINT8(c.cr, r.cr);
+
+    char s[kNetCodeMaxStrLen + 1];
+    TEST_ASSERT_EQUAL(kNetCodeStrLen, formatNetCode(c, s, sizeof s));
+    TEST_ASSERT_TRUE(parseNetCode(s, &r));
+    TEST_ASSERT_EQUAL_UINT8(ph, r.path_hash_size);
+  }
+  c.path_hash_size = 0;
+  char s[kNetCodeMaxStrLen + 1];
+  TEST_ASSERT_EQUAL(0, formatNetCode(c, s, sizeof s));
+  c.path_hash_size = 4;
+  TEST_ASSERT_EQUAL(0, formatNetCode(c, s, sizeof s));
+
+  // Зарезервированные биты (0x10, 0x20) и mode=3 (0xC0) в байте 39 отвергаются при декодировании.
+  c = sample();
+  uint8_t b[kNetCodeBinLen];
+  TEST_ASSERT_TRUE(encodeNetBin(c, b));
+  for (uint8_t bad_mask : {(uint8_t)0x10, (uint8_t)0x20, (uint8_t)0xC0}) {
+    uint8_t t[kNetCodeBinLen];
+    memcpy(t, b, sizeof t);
+    t[39] = (uint8_t)(c.cr | bad_mask);
+    uint16_t crc = crc16Ccitt(t, 41);
+    t[41] = (uint8_t)(crc & 0xFF);
+    t[42] = (uint8_t)(crc >> 8);
+    TEST_ASSERT_FALSE(decodeNetBin(t, sizeof t, &r));
+  }
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -491,5 +533,6 @@ int main() {
   RUN_TEST(test_bin_corrupted_crc_rejected);
   RUN_TEST(test_bin_field_out_of_range_rejected);
   RUN_TEST(test_region_normalize_and_roundtrip);
+  RUN_TEST(test_path_hash_size_roundtrip_and_reject_invalid);
   return UNITY_END();
 }

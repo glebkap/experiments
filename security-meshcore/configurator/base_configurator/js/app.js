@@ -1376,8 +1376,9 @@ function setupNewNetTab() {
       const sf = parseStrictInt($("nn-sf").value);
       const cr = parseStrictInt($("nn-cr").value);
       const txDbm = parseStrictInt($("nn-tx").value);
+      const pathHashSize = $("nn-path-hash") ? parseStrictInt($("nn-path-hash").value) : 1;
       const region = $("nn-region") ? $("nn-region").value : "";
-      const res = createNetwork({ freqKhz, bwHz100, sf, cr, txDbm, region });
+      const res = createNetwork({ freqKhz, bwHz100, sf, cr, txDbm, region, pathHashSize });
       $("nn-out-secret").value = res.secret;
       $("nn-out-net").value = res.netcode;
       $("nn-result").classList.remove("hidden");

@@ -94,13 +94,18 @@ def test_newnet_strings_parse_back(capsys):
 
 
 def test_newnet_with_region_parses_back(capsys):
-    rc = smcfg.main(["newnet", "--freq-khz", "868950", "--bw", "125", "--sf", "9", "--cr", "5",
-                     "--tx", "14", "--region", "msk-1"])
+    rc = smcfg.main(["newnet", "--freq-khz", "868856", "--bw", "62.5", "--sf", "7", "--cr", "7",
+                     "--tx", "14", "--path-hash-size", "2", "--region", "msk-1"])
     assert rc == 0
     words = capsys.readouterr().out.split()
     net = [w for w in words if w.startswith("SMN1-")]
     assert len(net) == 1
     n = smcfg.parse_netcode(net[0])
+    assert n["freq_khz"] == 868856
+    assert n["bw_hz100"] == 625
+    assert n["sf"] == 7
+    assert n["cr"] == 7
+    assert n["path_hash_size"] == 2
     assert n["region"] == "#msk-1"
     assert smcfg.main(["newnet", "--region", "bad region!"]) == 1
 
@@ -111,11 +116,14 @@ def test_netcode_matches_cpp_vectors():
     for e in v["netcodes"]:
         pub = bytes.fromhex(e["base_pub"])
         reg = e.get("region", "")
-        s = smcfg.format_netcode(pub, e["freq_khz"], e["bw_hz100"], e["sf"], e["cr"], e["tx_dbm"], region=reg)
+        ph = e.get("path_hash_size", 1)
+        s = smcfg.format_netcode(pub, e["freq_khz"], e["bw_hz100"], e["sf"], e["cr"], e["tx_dbm"],
+                                 region=reg, path_hash_size=ph)
         assert s == e["str"]
         n = smcfg.parse_netcode(e["str"])
         assert n == {"base_pub": pub, "freq_khz": e["freq_khz"], "bw_hz100": e["bw_hz100"],
-                     "sf": e["sf"], "cr": e["cr"], "tx_dbm": e["tx_dbm"], "region": reg}
+                     "sf": e["sf"], "cr": e["cr"], "tx_dbm": e["tx_dbm"],
+                     "path_hash_size": ph, "region": reg}
         # те же правила разбора, что у C++: регистр, пробелы и «-» внутри, опечатка
         assert smcfg.parse_netcode(" " + e["str"][:20].lower() + "- " + e["str"][20:] + "\n") == n
         bad = e["str"][:30] + ("B" if e["str"][30] == "A" else "A") + e["str"][31:]

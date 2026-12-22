@@ -204,13 +204,22 @@
             <select id="nn-tx"></select>
           </label>
           <label class="field">
+            <span>Хэш пути MeshCore (байт/хоп)</span>
+            <select id="nn-path-hash">
+              <option value="1" selected>1 байт (стандарт)</option>
+              <option value="2">2 байта (крупные сети MeshCore)</option>
+              <option value="3">3 байта</option>
+            </select>
+          </label>
+          <label class="field">
             <span>Регион MeshCore (необязательно, напр. <code>#msk</code>)</span>
             <input type="text" id="nn-region" maxlength="30" placeholder="не задан (обычный flood)" autocomplete="off" spellcheck="false">
           </label>
         </div>
         <p class="muted small mt-sm">
-          По умолчанию регион не задан — пакеты идут обычным MeshCore flood (как штатная сеть без ограничений по региону).
-          Задайте имя региона (латиница, цифры, <code>-</code>, <code>_</code>), только если ваши ретрансляторы закрыты по региону (<code>region denyf *</code> / <code>flood.max.unscoped 0</code>).
+          По умолчанию: хэш пути <code>1 байт</code> и регион не задан (обычный MeshCore flood).
+          Выберите <code>2 байта</code> (или <code>3 байта</code>), если в развёрнутой сети ретрансляторов MeshCore включён многобайтовый хэш пути.
+          Задайте имя региона (латиница, цифры, <code>-</code>, <code>_</code>), только если ретрансляторы закрыты по региону (<code>region denyf *</code> / <code>flood.max.unscoped 0</code>).
         </p>
 
         <div class="alert alert-warn hidden mt-sm" id="nn-warnings" role="status"></div>

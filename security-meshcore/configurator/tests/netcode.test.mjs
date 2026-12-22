@@ -41,6 +41,7 @@ test("crc16 check value (123456789 -> 0x29B1)", () => {
 test("netcode & secret match shared C++/Python vectors.json", () => {
   for (const v of vectors.netcodes) {
     const region = v.region || "";
+    const pathHashSize = v.path_hash_size || 1;
     const formatted = formatNetcode({
       basePub: fromHex(v.base_pub),
       freqKhz: v.freq_khz,
@@ -49,6 +50,7 @@ test("netcode & secret match shared C++/Python vectors.json", () => {
       cr: v.cr,
       txDbm: v.tx_dbm,
       region,
+      pathHashSize,
     });
     assert.equal(formatted, v.str);
 
@@ -59,6 +61,7 @@ test("netcode & secret match shared C++/Python vectors.json", () => {
     assert.equal(parsed.sf, v.sf);
     assert.equal(parsed.cr, v.cr);
     assert.equal(parsed.txDbm, v.tx_dbm);
+    assert.equal(parsed.pathHashSize, pathHashSize);
     assert.equal(parsed.region, region);
   }
 
@@ -113,16 +116,22 @@ test("netcode and secret reject bad CRC, typos, whitespace inside, out-of-range 
 
 test("createNetwork & secretMatchesNetcode (with and without region)", () => {
   const net1 = createNetwork({ freqKhz: 868950, bwHz100: 1250, sf: 9, cr: 5, txDbm: 14 });
-  const net2 = createNetwork({ freqKhz: 868950, bwHz100: 1250, sf: 9, cr: 5, txDbm: 14, region: "msk-01" });
+  const net2 = createNetwork({ freqKhz: 868856, bwHz100: 625, sf: 7, cr: 7, txDbm: 14, region: "msk-01", pathHashSize: 2 });
   assert.equal(secretMatchesNetcode(net1.secret, net1.netcode), true);
   assert.equal(secretMatchesNetcode(net1.secret, net2.netcode), false);
   assert.equal(secretMatchesNetcode(net2.secret, net2.netcode), true);
   const p1 = parseNetcode(net1.netcode);
   const p2 = parseNetcode(net2.netcode);
   assert.equal(p1.region, "");
+  assert.equal(p1.pathHashSize, 1);
   assert.equal(p2.region, "#msk-01");
+  assert.equal(p2.pathHashSize, 2);
   assert.match(formatNetSummary(p1), /868\.95 МГц.*125 кГц.*SF9.*14 дБм \(25 мВт\)$/);
-  assert.match(formatNetSummary(p2), /14 дБм \(25 мВт\) · регион #msk-01/);
+  assert.match(formatNetSummary(p2), /868\.856 МГц.*62\.5 кГц.*SF7.*CR 4\/7.*14 дБм \(25 мВт\) · путь 2 Б · регион #msk-01/);
+  assert.throws(
+    () => createNetwork({ pathHashSize: 4 }),
+    /размер хэша пути/
+  );
   assert.equal(TX_POWER_OPTIONS.length, 38); // -9..28 дБм (максимум Heltec V4: 28 дБм / 631 мВт)
   assert.equal(formatTxPowerLabel(14), "14 дБм (25 мВт)");
   assert.equal(formatTxPowerLabel(20), "20 дБм (100 мВт)");

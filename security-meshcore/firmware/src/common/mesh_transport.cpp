@@ -70,6 +70,7 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
     mesh::Utils::sha256(scope_.key, sizeof scope_.key,
                         (const uint8_t*)net.region, (int)strlen(net.region));
   }
+  path_hash_size_ = net.path_hash_size;
 
   mesh::Mesh::begin();
   radio_driver.setParams(net.freq_khz / 1000.0f, net.bw_hz100 / 10.0f, net.sf, net.cr);
@@ -116,12 +117,12 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
     delay_ms = (uint32_t)((unsigned)rnd[0] | ((unsigned)rnd[1] << 8)) % 401u;
   }
   if (scope_.isNull()) {
-    sendFlood(pkt, delay_ms);
+    sendFlood(pkt, delay_ms, path_hash_size_);
   } else {
     uint16_t codes[2];
     codes[0] = scope_.calcTransportCode(pkt);
     codes[1] = 0;
-    sendFlood(pkt, codes, delay_ms);
+    sendFlood(pkt, codes, delay_ms, path_hash_size_);
   }
   return true;
 }

@@ -163,6 +163,7 @@ bool netFieldsValid(const NetCode& c) {
   uint16_t bw = c.bw_hz100;
   if (!(bw == 625 || bw == 1250 || bw == 2500 || bw == 5000)) return false;
   if (c.sf < 5 || c.sf > 12 || c.cr < 5 || c.cr > 8) return false;
+  if (c.path_hash_size < 1 || c.path_hash_size > 3) return false;
   // Защита от нетерминированного массива region.
   bool has_nul = false;
   for (size_t i = 0; i <= kMaxRegionLen; i++) {
@@ -183,7 +184,7 @@ size_t encodeNetBin(const NetCode& c, uint8_t* out, size_t cap) {
   for (int i = 0; i < 4; i++) out[32 + i] = (uint8_t)(c.freq_khz >> (8 * i));
   putLe16(out + 36, c.bw_hz100);
   out[38] = c.sf;
-  out[39] = c.cr;
+  out[39] = (uint8_t)((c.cr & 0x0F) | ((uint8_t)(c.path_hash_size - 1) << 6));
   out[40] = (uint8_t)c.tx_dbm;
   size_t crc_off = 41;
   if (rlen > 0) {
@@ -203,12 +204,16 @@ bool encodeNetBin(const NetCode& c, uint8_t out[kNetCodeBinLen]) {
 bool decodeNetBin(const uint8_t* b, size_t len, NetCode* out) {
   if (b == nullptr || out == nullptr) return false;
   if (len != kNetCodeBinLen && (len < 46 || len > kNetCodeMaxBinLen)) return false;
+  if ((b[39] & 0x30) != 0) return false;
+  uint8_t ph_mode = (uint8_t)((b[39] >> 6) & 0x03);
+  if (ph_mode > 2) return false;
   NetCode r{};
   memcpy(r.base_pub, b, 32);
   r.freq_khz = (uint32_t)b[32] | ((uint32_t)b[33] << 8) | ((uint32_t)b[34] << 16) | ((uint32_t)b[35] << 24);
   r.bw_hz100 = getLe16(b + 36);
   r.sf = b[38];
-  r.cr = b[39];
+  r.cr = (uint8_t)(b[39] & 0x0F);
+  r.path_hash_size = (uint8_t)(ph_mode + 1);
   r.tx_dbm = (int8_t)b[40];
   size_t crc_off = 41;
   if (len != kNetCodeBinLen) {

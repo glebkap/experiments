@@ -15,14 +15,17 @@ struct NetCode {
   uint8_t sf;                            // 5..12
   uint8_t cr;                            // 5..8
   int8_t tx_dbm;                         // без ограничений
+  uint8_t path_hash_size = 1;            // 1..3 байт хэша пути MeshCore (1 по умолчанию)
   char region[kMaxRegionLen + 1] = {};   // "" — без региона (unscoped flood), иначе "#<имя>"
 };
 
 // Двоичное тело кода сети (оно же запись во flash прибора):
+// Байт 39 хранит cr (биты 0..3: 5..8) и режим хэша пути (биты 6..7: path_hash_size - 1 = 0..2;
+// биты 4..5 всегда 0). При path_hash_size == 1 байт 39 совпадает с cr (полная обратная совместимость).
 // Без региона (43 байта):
-//   base_pub 32 | freq_khz LE32 | bw_hz100 LE16 | sf | cr | tx_dbm | CRC-16 LE по байтам 0..40.
+//   base_pub 32 | freq_khz LE32 | bw_hz100 LE16 | sf | cr_and_ph | tx_dbm | CRC-16 LE по байтам 0..40.
 // С регионом (46..74 байта):
-//   base_pub 32 | freq_khz LE32 | bw_hz100 LE16 | sf | cr | tx_dbm |
+//   base_pub 32 | freq_khz LE32 | bw_hz100 LE16 | sf | cr_and_ph | tx_dbm |
 //   region_len u8 (2..30) | region[region_len] | CRC-16 LE по байтам 0..(41+region_len).
 constexpr size_t kNetCodeBinLen = 43;
 constexpr size_t kNetCodeMaxBinLen = 41 + 1 + kMaxRegionLen + 2;   // 74 байта

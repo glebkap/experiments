@@ -121,7 +121,7 @@ function decodeBase32Prefixed(str, prefix, wantBytes) {
   return decodeBase32PrefixedRange(str, prefix, wantBytes, wantBytes);
 }
 
-function checkFields({ freqKhz, bwHz100, sf, cr, txDbm, region = "" }) {
+function checkFields({ freqKhz, bwHz100, sf, cr, txDbm, region = "", pathHashSize = 1 }) {
   if (!Number.isInteger(freqKhz) || freqKhz < 150000 || freqKhz > 960000) {
     throw new Error("частота вне 150000…960000 кГц");
   }
@@ -137,14 +137,17 @@ function checkFields({ freqKhz, bwHz100, sf, cr, txDbm, region = "" }) {
   if (!Number.isInteger(txDbm) || txDbm < -128 || txDbm > 127) {
     throw new Error("мощность вне -128…127 дБм");
   }
+  if (!Number.isInteger(pathHashSize) || pathHashSize < 1 || pathHashSize > 3) {
+    throw new Error("размер хэша пути вне 1…3 байт");
+  }
   return normalizeRegion(region);
 }
 
-export function formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm, region = "" }) {
+export function formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm, region = "", pathHashSize = 1 }) {
   if (!(basePub instanceof Uint8Array) || basePub.length !== 32) {
     throw new Error("basePub — 32 байта");
   }
-  const reg = checkFields({ freqKhz, bwHz100, sf, cr, txDbm, region });
+  const reg = checkFields({ freqKhz, bwHz100, sf, cr, txDbm, region, pathHashSize });
   const regBytes = reg ? new TextEncoder().encode(reg) : new Uint8Array(0);
   const totalLen = regBytes.length > 0 ? 41 + 1 + regBytes.length + 2 : NET_BIN_MIN;
   const b = new Uint8Array(totalLen);
@@ -153,7 +156,7 @@ export function formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm, region
   dv.setUint32(32, freqKhz, true);
   dv.setUint16(36, bwHz100, true);
   b[38] = sf;
-  b[39] = cr;
+  b[39] = (cr & 0x0f) | ((pathHashSize - 1) << 6);
   dv.setInt8(40, txDbm);
   let crcOff = 41;
   if (regBytes.length > 0) {
@@ -186,13 +189,21 @@ export function parseNetcode(str) {
   if (crc16(b.subarray(0, crcOff)) !== wantCrc) {
     throw new Error("неверная контрольная сумма кода сети");
   }
+  if ((b[39] & 0x30) !== 0) {
+    throw new Error("неверные зарезервированные биты CR/хэша пути");
+  }
+  const phMode = (b[39] >> 6) & 0x03;
+  if (phMode > 2) {
+    throw new Error("неверный размер хэша пути в коде сети");
+  }
   const parsed = {
     basePub: b.slice(0, 32),
     freqKhz: dv.getUint32(32, true),
     bwHz100: dv.getUint16(36, true),
     sf: b[38],
-    cr: b[39],
+    cr: b[39] & 0x0f,
     txDbm: dv.getInt8(40),
+    pathHashSize: phMode + 1,
     region,
   };
   checkFields(parsed);
@@ -238,6 +249,7 @@ export function createNetwork({
   cr = 5,
   txDbm = 14,
   region = "",
+  pathHashSize = 1,
   randomBytes = null,
 } = {}) {
   const priv = new Uint8Array(32);
@@ -250,7 +262,7 @@ export function createNetwork({
     globalThis.crypto.getRandomValues(priv);
   }
   const basePub = publicKey(priv);
-  const netcode = formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm, region });
+  const netcode = formatNetcode({ basePub, freqKhz, bwHz100, sf, cr, txDbm, region, pathHashSize });
   const secret = formatSecret(priv);
   return { secret, netcode, basePub };
 }
@@ -312,8 +324,9 @@ export const TX_POWER_OPTIONS = Array.from(
 export function formatNetSummary(net) {
   const mhz = (net.freqKhz / 1000).toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
   const bw = (net.bwHz100 / 10).toString();
+  const ph = net.pathHashSize && net.pathHashSize > 1 ? ` · путь ${net.pathHashSize} Б` : "";
   const reg = net.region ? ` · регион ${net.region}` : "";
-  return `${mhz} МГц · BW ${bw} кГц · SF${net.sf} · CR 4/${net.cr} · ${formatTxPowerLabel(net.txDbm)}${reg}`;
+  return `${mhz} МГц · BW ${bw} кГц · SF${net.sf} · CR 4/${net.cr} · ${formatTxPowerLabel(net.txDbm)}${ph}${reg}`;
 }
 
 export function toHex(bytes) {

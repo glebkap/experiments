@@ -50,6 +50,7 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
 
   mesh::GroupChannel ch_;
   TransportKey scope_;
+  uint8_t path_hash_size_ = 1;
   sm::Rng* rng_ = nullptr;
   void (*cb_)(const uint8_t*, size_t, void*) = nullptr;
   void* ctx_ = nullptr;

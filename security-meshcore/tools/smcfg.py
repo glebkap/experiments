@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Создание сети и настройка приборов по USB (протокол — docs/protocol.md, «Настройка по USB»).
 
-  smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14 [--region "#msk"]
+  smcfg.py newnet --freq-khz 868950 --bw 125 --sf 9 --cr 5 --tx 14 [--region "#msk"] [--path-hash-size 1|2|3]
   smcfg.py info PORT
   smcfg.py provision-base PORT --secret SMS1-… --net SMN1-… --rr 1 --line 1 [--base-id 1]
   smcfg.py set-object PORT --net SMN1-… --object N [--config файл.json]
@@ -125,7 +125,7 @@ def _decode(s, prefix, want):
     return _decode_range(s, prefix, want, want)
 
 
-def _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm, region=""):
+def _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm, region="", path_hash_size=1):
     if not 150000 <= freq_khz <= 960000:
         raise ValueError("частота вне 150000…960000 кГц")
     if bw_hz100 not in (625, 1250, 2500, 5000):
@@ -136,16 +136,19 @@ def _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm, region=""):
         raise ValueError("CR вне 5…8")
     if not -128 <= tx_dbm <= 127:
         raise ValueError("мощность вне -128…127 дБм")
+    if path_hash_size not in (1, 2, 3):
+        raise ValueError("размер хэша пути вне 1…3 байт")
     return normalize_region(region)
 
 
-def format_netcode(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm, region=""):
+def format_netcode(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm, region="", path_hash_size=1):
     """Код сети SMN1-…; ValueError, если поля вне границ."""
     if len(base_pub) != 32:
         raise ValueError("base_pub — 32 байта")
-    reg = _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm, region)
+    reg = _check_fields(freq_khz, bw_hz100, sf, cr, tx_dbm, region, path_hash_size)
+    cr_byte = (cr & 0x0F) | ((path_hash_size - 1) << 6)
     b = bytes(base_pub) + freq_khz.to_bytes(4, "little") + bw_hz100.to_bytes(2, "little") + \
-        bytes([sf, cr, tx_dbm & 0xFF])
+        bytes([sf, cr_byte, tx_dbm & 0xFF])
     if reg:
         rb = reg.encode("ascii")
         b += bytes([len(rb)]) + rb
@@ -153,7 +156,7 @@ def format_netcode(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm, region=""):
 
 
 def parse_netcode(s):
-    """SMN1-… -> dict(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm, region); ValueError при ошибке."""
+    """SMN1-… -> dict(base_pub, freq_khz, bw_hz100, sf, cr, tx_dbm, path_hash_size, region); ValueError при ошибке."""
     b = _decode_range(s, NET_PREFIX, _NET_BIN_MIN, _NET_BIN_MAX)
     if len(b) == _NET_BIN_MIN:
         crc_off = 41
@@ -173,11 +176,19 @@ def parse_netcode(s):
         crc_off = 42 + rlen
     if _crc16(b[:crc_off]) != int.from_bytes(b[crc_off:crc_off + 2], "little"):
         raise ValueError("неверная контрольная сумма кода сети")
+    if (b[39] & 0x30) != 0:
+        raise ValueError("неверные зарезервированные биты CR/хэша пути")
+    ph_mode = (b[39] >> 6) & 0x03
+    if ph_mode > 2:
+        raise ValueError("неверный размер хэша пути в коде сети")
+    cr = b[39] & 0x0F
+    ph_size = ph_mode + 1
     tx = b[40] - 256 if b[40] >= 128 else b[40]
     r = {"base_pub": b[:32], "freq_khz": int.from_bytes(b[32:36], "little"),
-         "bw_hz100": int.from_bytes(b[36:38], "little"), "sf": b[38], "cr": b[39],
-         "tx_dbm": tx, "region": region}
-    _check_fields(r["freq_khz"], r["bw_hz100"], r["sf"], r["cr"], r["tx_dbm"], r["region"])
+         "bw_hz100": int.from_bytes(b[36:38], "little"), "sf": b[38], "cr": cr,
+         "tx_dbm": tx, "path_hash_size": ph_size, "region": region}
+    _check_fields(r["freq_khz"], r["bw_hz100"], r["sf"], r["cr"], r["tx_dbm"],
+                  r["region"], r["path_hash_size"])
     return r
 
 
@@ -312,7 +323,8 @@ def cmd_newnet(a):
         return _fail("--bw: 62.5, 125, 250 или 500")
     priv = secrets.token_bytes(32)
     try:
-        net = format_netcode(public_key(priv), a.freq_khz, bw, a.sf, a.cr, a.tx, region=a.region)
+        net = format_netcode(public_key(priv), a.freq_khz, bw, a.sf, a.cr, a.tx,
+                             region=a.region, path_hash_size=a.path_hash_size)
     except ValueError as e:
         return _fail(str(e))
     print("Секретный ключ сети (только для provision-base, хранить в тайне): " + format_secret(priv))
@@ -472,6 +484,8 @@ def main(argv=None):
     s.add_argument("--sf", type=int, default=9)
     s.add_argument("--cr", type=int, default=5)
     s.add_argument("--tx", type=int, default=14, help="мощность, дБм")
+    s.add_argument("--path-hash-size", type=int, choices=[1, 2, 3], default=1,
+                   help="размер хэша пути MeshCore, байт: 1 (стандарт), 2 или 3 (по умолчанию 1)")
     s.add_argument("--region", default="", help="регион/scope MeshCore (напр. #msk; по умолчанию не задан)")
     s.set_defaults(fn=cmd_newnet)
 
