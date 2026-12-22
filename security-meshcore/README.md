@@ -20,7 +20,7 @@
 ## Состав каталога
 
 ```
-VERSION                   текущая версия прошивок (автоинкремент патча при make all)
+VERSION                   текущая версия прошивок (автоинкремент патча при make all, если менялся код)
 Makefile                  docker-builder, all, archives, run-object, run-base, test, clean
 docs/                     проект, план, протокол, стенд
 configurator/             два независимых веб-конфигуратора:
@@ -52,7 +52,7 @@ firmware/test/            модульные тесты (Unity), по набор
 
 ```
 make docker-builder   # собрать Docker-образ (tools/Dockerfile)
-make all              # увеличить патч-версию в VERSION и собрать object.bin/base.bin в configurator/firmware/ и подкаталоги конфигураторов
+make all              # увеличить патч-версию в VERSION (только при изменениях в коде) и собрать object.bin/base.bin в configurator/firmware/ и подкаталоги конфигураторов
 make archives         # собрать zip-архивы обоих конфигураторов с прошивками в dist/ (зависит от make all)
 make test             # прогнать все тесты (native C++, pytest, node --test)
 make run-object       # запустить объектовый конфигуратор (uv run python ...)

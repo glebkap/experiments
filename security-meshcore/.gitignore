@@ -7,3 +7,4 @@ configurator/base_configurator/firmware/
 configurator/object_configurator/firmware/
 dist/
 *.zip
+.version_stamp

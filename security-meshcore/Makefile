@@ -5,19 +5,23 @@ UV ?= uv
 UID := $(shell id -u)
 GID := $(shell id -g)
 
-.PHONY: all docker-builder archives run-object run-base test clean bump-patch
+.PHONY: all docker-builder archives run-object run-base test clean bump-patch bump-if-changed
 
 # Сборка Docker-образа для воспроизводимой сборки прошивок ESP32-S3
 docker-builder:
 	docker build -f tools/Dockerfile -t $(DOCKER_IMAGE) $(PROJECT_DIR)
 
-# Увеличивает патч-версию в VERSION (X.Y.Z -> X.Y.(Z+1))
+# Принудительно увеличивает патч-версию в VERSION (X.Y.Z -> X.Y.(Z+1))
 bump-patch:
-	@python3 -c 'p="VERSION"; parts=open(p).read().strip().split("."); assert len(parts)==3, f"Bad VERSION: {parts}"; parts[2]=str(int(parts[2])+1); v=".".join(parts); open(p,"w").write(v+"\n"); print("Version bumped to", v)'
+	@python3 tools/bump_version.py --force "$(PROJECT_DIR)"
 
-# Инкремент патч-версии и сборка прошивок object.bin + base.bin в configurator/firmware
+# Увеличивает патч-версию в VERSION только если есть изменения в коде
+bump-if-changed:
+	@python3 tools/bump_version.py --if-changed "$(PROJECT_DIR)"
+
+# Инкремент патч-версии (при изменении кода) и сборка прошивок object.bin + base.bin в configurator/firmware
 # и в независимые каталоги configurator/object_configurator/firmware и configurator/base_configurator/firmware
-all: bump-patch
+all: bump-if-changed
 	@docker image inspect $(DOCKER_IMAGE) >/dev/null 2>&1 || $(MAKE) docker-builder
 	docker run --rm \
 		-e HOST_UID=$(UID) \
