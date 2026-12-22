@@ -116,7 +116,7 @@ void Ui::drawUnconfigured(const UiView& v) {
 
 void Ui::drawStatus(const UiView& v) {
   char s[32];
-  snprintf(s, sizeof s, "Obj %04u", (unsigned)v.object);
+  snprintf(s, sizeof s, "Obj %04u B%u", (unsigned)v.object, (unsigned)v.base_id);
   disp_.text(0, 0, s);
 
   if (v.keys == 0) {

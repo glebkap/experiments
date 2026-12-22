@@ -213,10 +213,10 @@ def public_key(priv):
 
 # --- настройки прибора ---
 
-def default_cfg(obj):
+def default_cfg(obj, base_id=1):
     """cfg по умолчанию (§6 проекта): все 14 свободных входов Heltec V4 выключены."""
     return {
-        "object": obj, "test_min": 30, "retries": 4, "batt_mv": 3500, "screen_s": 60,
+        "object": obj, "base_id": base_id, "test_min": 30, "retries": 4, "batt_mv": 3500, "screen_s": 60,
         "inputs": [{"purpose": "off", "contact": "nc", "zone": i + 1, "part": 1, "debounce_ms": 300,
                     "restore": True, "min_s": 30, "code": 0} for i in range(INPUT_COUNT)],
     }
@@ -409,6 +409,8 @@ def _apply_arm_key(cfg, n, level):
 def cmd_set_object(a):
     if not 1 <= a.object <= 9999:
         return _fail("--object: номер объекта 1…9999")
+    if a.base_id is not None and not 0 <= a.base_id <= 255:
+        return _fail("--base-id: ID базовой 0…255")
     if (a.arm_input is None) != (a.arm_level is None):
         return _fail("--arm-input и --arm-level задаются только вместе")
     if a.arm_input is not None and not 1 <= a.arm_input <= INPUT_COUNT:
@@ -418,7 +420,7 @@ def cmd_set_object(a):
     except ValueError as e:
         return _fail("неверный код сети: %s" % e)
     if a.config is None:
-        cfg = default_cfg(a.object)
+        cfg = default_cfg(a.object, base_id=1 if a.base_id is None else a.base_id)
     else:
         try:
             with open(a.config, encoding="utf-8") as f:
@@ -428,6 +430,8 @@ def cmd_set_object(a):
         if not isinstance(cfg, dict):
             return _fail("%s: ожидается объект cfg" % a.config)
         cfg["object"] = a.object
+        if a.base_id is not None:
+            cfg["base_id"] = a.base_id
     if a.arm_input is not None:
         err = _apply_arm_key(cfg, a.arm_input, a.arm_level)
         if err:
@@ -507,6 +511,7 @@ def main(argv=None):
     s.add_argument("port")
     s.add_argument("--net", required=True)
     s.add_argument("--object", type=int, required=True, help="номер объекта 1…9999")
+    s.add_argument("--base-id", type=int, default=None, help="ID целевой базовой станции, 0…255 (по умолчанию 1)")
     s.add_argument("--config", help="JSON-файл в форме cfg")
     s.add_argument("--arm-input", type=int, help="вход-ключ взятия/снятия, 1…14 (только вместе с --arm-level)")
     s.add_argument("--arm-level", choices=["high", "low"],

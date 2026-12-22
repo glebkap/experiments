@@ -145,8 +145,9 @@ bool parseInput(JsonVariantConst v, uint8_t idx, InputCfg* c) {
 // Разбор cfg. nullptr — успех, иначе имя поля для bad_cfg:<поле>.
 const char* parseCfg(JsonVariantConst v, ObjectCfg* c) {
   if (!v.is<JsonObjectConst>()) return "cfg";
-  memset(c, 0, sizeof *c);
+  *c = ObjectCfg{};
   if (!getInt(v["object"], 1, 9999, &c->object)) return "object";
+  if (!v["base_id"].isUnbound() && !getInt(v["base_id"], 0, 255, &c->base_id)) return "base_id";
   if (!getInt(v["test_min"], 1, 1440, &c->test_period_min)) return "test_min";
   if (!getInt(v["retries"], 1, 8, &c->fast_retries)) return "retries";
   if (!getInt(v["batt_mv"], 0, 10000, &c->batt_low_mv)) return "batt_mv";
@@ -176,6 +177,7 @@ const char* parseCfg(JsonVariantConst v, ObjectCfg* c) {
 // cfg в той же форме, что принимает set; false — в настройках значение вне списка имён.
 bool writeCfg(const ObjectCfg& c, JsonObject o) {
   o["object"] = c.object;
+  o["base_id"] = c.base_id;
   o["test_min"] = c.test_period_min;
   o["retries"] = c.fast_retries;
   o["batt_mv"] = c.batt_low_mv;

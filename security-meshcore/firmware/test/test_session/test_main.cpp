@@ -456,6 +456,47 @@ void test_base_id_boundaries_0_and_255() {
   TEST_ASSERT_EQUAL_UINT8(255, nr.out[2]);
 }
 
+void test_target_base_id_filters_hs2() {
+  Net net;
+  FakeRng r1(901), r2(902), rd(903);
+  BaseSessions base1(net.base_kp, r1, BaseSessions::kMaxSessions, 1);
+  BaseSessions base2(net.base_kp, r2, BaseSessions::kMaxSessions, 2);
+
+  uint8_t dpriv[32];
+  rd.fill(dpriv, 32);
+  KeyPair dkp;
+  keypairFromPriv(dpriv, &dkp);
+  ObjectSession dev(dkp, net.base_kp.pub, rd, 2);   // привязан строго к base_id=2
+
+  uint8_t hs1[kMaxFrame];
+  size_t n = dev.startHandshake(hs1);
+  TEST_ASSERT_TRUE(n > 0 && dev.handshaking());
+
+  BaseOut h1 = baseRx(base1, hs1, n);
+  BaseOut h2 = baseRx(base2, hs1, n);
+  TEST_ASSERT_TRUE(h1.rx == BaseSessions::Rx::Reply && h1.out[0] == kHs2);
+  TEST_ASSERT_TRUE(h2.rx == BaseSessions::Rx::Reply && h2.out[0] == kHs2);
+
+  // Сначала приходит HS2 от чужой базы (base_id=1): игнорируется, но рукопожатие НЕ рвётся!
+  uint32_t ev = 0;
+  TEST_ASSERT_TRUE(dev.onFrame(h1.out, h1.out_len, &ev) == ObjectSession::Rx::Ignored);
+  TEST_ASSERT_FALSE(dev.ready());
+  TEST_ASSERT_TRUE(dev.handshaking());
+
+  // Затем приходит HS2 от целевой базы (base_id=2): рукопожатие завершается успешно.
+  TEST_ASSERT_TRUE(dev.onFrame(h2.out, h2.out_len, &ev) == ObjectSession::Rx::HandshakeDone);
+  TEST_ASSERT_TRUE(dev.ready());
+  TEST_ASSERT_FALSE(dev.handshaking());
+
+  uint8_t df[kMaxFrame];
+  size_t dn = dev.sealData((const uint8_t*)"only2", 5, df);
+  TEST_ASSERT_EQUAL_UINT8(2, df[2]);
+  TEST_ASSERT_TRUE(baseRx(base1, df, dn).rx == BaseSessions::Rx::Ignored);
+  BaseOut d2 = baseRx(base2, df, dn);
+  TEST_ASSERT_TRUE(d2.rx == BaseSessions::Rx::Data && d2.d.first);
+  TEST_ASSERT_EQUAL_UINT8(2, (uint8_t)(d2.d.sid & 0xFF));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_handshake_then_data_then_ack);
@@ -471,5 +512,6 @@ int main() {
   RUN_TEST(test_oversize_plaintext_rejected);
   RUN_TEST(test_multi_base_id_isolation_and_failover);
   RUN_TEST(test_base_id_boundaries_0_and_255);
+  RUN_TEST(test_target_base_id_filters_hs2);
   return UNITY_END();
 }

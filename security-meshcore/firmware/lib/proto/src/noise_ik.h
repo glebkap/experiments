@@ -56,6 +56,8 @@ class NoiseIK {
 
   // Стереть всё состояние.
   void wipe();
+  // Копирует состояние рукопожатия (для пробной проверки HS2 от нескольких базовых).
+  void copyFrom(const NoiseIK& src);
 
  private:
   void init(const KeyPair& s, const uint8_t e_priv[32], const uint8_t* prologue, size_t plen);

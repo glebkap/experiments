@@ -13,10 +13,14 @@ namespace sm {
 // Сторона объектового прибора: одно знакомство «в полёте» и один рабочий сеанс.
 class ObjectSession {
  public:
-  ObjectSession(const KeyPair& dev, const uint8_t base_pub[32], Rng& rng);
+  // target_base_id: 0..255 — принимать HS2 только от базовой с этим base_id (sid[0]);
+  // < 0 (-1) — принимать от любой базовой сети (режим автовыбора / тестов).
+  ObjectSession(const KeyPair& dev, const uint8_t base_pub[32], Rng& rng,
+                int16_t target_base_id = -1);
   ~ObjectSession();
   ObjectSession(const ObjectSession&) = delete;
   ObjectSession& operator=(const ObjectSession&) = delete;
+  int16_t targetBaseId() const { return target_base_id_; }
 
   // Кадр HS1; прежний сеанс сохраняется до HS2. Заменяет незавершённое знакомство.
   // 0, если base_pub — точка малого порядка.
@@ -40,6 +44,7 @@ class ObjectSession {
   KeyPair dev_;
   uint8_t base_pub_[32];
   Rng& rng_;
+  int16_t target_base_id_;
   // Знакомство в полёте.
   NoiseIK hs_;
   bool hs_active_;

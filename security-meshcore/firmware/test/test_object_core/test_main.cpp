@@ -28,8 +28,7 @@ static KeyPair makeKeys(FakeRng& rng) {
 }
 
 static ObjectCfg defaultCfg() {
-  ObjectCfg c;
-  memset(&c, 0, sizeof(c));
+  ObjectCfg c{};
   c.object = 1234;
   c.test_period_min = 30;
   c.fast_retries = 4;

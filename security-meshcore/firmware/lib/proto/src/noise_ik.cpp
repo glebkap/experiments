@@ -105,6 +105,17 @@ void NoiseIK::wipe() {
   crypto_wipe(re_, sizeof(re_));
 }
 
+void NoiseIK::copyFrom(const NoiseIK& src) {
+  memcpy(ck_, src.ck_, sizeof(ck_));
+  memcpy(h_, src.h_, sizeof(h_));
+  memcpy(k_, src.k_, sizeof(k_));
+  n_ = src.n_;
+  s_ = src.s_;
+  e_ = src.e_;
+  memcpy(rs_, src.rs_, sizeof(rs_));
+  memcpy(re_, src.re_, sizeof(re_));
+}
+
 void NoiseIK::init(const KeyPair& s, const uint8_t e_priv[32], const uint8_t* prologue,
                    size_t plen) {
   wipe();

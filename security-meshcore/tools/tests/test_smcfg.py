@@ -152,12 +152,18 @@ def test_set_object_sends_expected_json(device, capsys):
     assert rc == 0
     assert d.requests == [{"cmd": "set", "net": net, "cfg": smcfg.default_cfg(42)}]
     cfg = d.requests[0]["cfg"]
-    assert (cfg["object"], cfg["test_min"], cfg["retries"], cfg["batt_mv"], cfg["screen_s"]) == \
-        (42, 30, 4, 3500, 60)
+    assert (cfg["object"], cfg["base_id"], cfg["test_min"], cfg["retries"], cfg["batt_mv"], cfg["screen_s"]) == \
+        (42, 1, 30, 4, 3500, 60)
     assert cfg["inputs"] == [{"purpose": "off", "contact": "nc", "zone": i + 1, "part": 1,
                               "debounce_ms": 300, "restore": True, "min_s": 30, "code": 0}
                              for i in range(14)]
     assert json.loads(capsys.readouterr().out) == {"ok": True, "dev_pub": "ab" * 32}
+
+    d2 = device({"ok": True})
+    assert smcfg.main(["set-object", d2.port, "--net", net, "--object", "42", "--base-id", "7"]) == 0
+    assert d2.requests[0]["cfg"]["base_id"] == 7
+    assert smcfg.main(["set-object", d2.port, "--net", net, "--object", "42", "--base-id", "256"]) == 1
+    assert smcfg.main(["set-object", d2.port, "--net", net, "--object", "42", "--base-id", "-1"]) == 1
 
 
 def test_set_object_with_config_file(device, tmp_path):

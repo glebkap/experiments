@@ -240,6 +240,7 @@ void test_set_then_get_roundtrip() {
   TEST_ASSERT_EQUAL_STRING(netStr().c_str(), d["net"].as<const char*>());
   JsonDocument want_cfg;
   deserializeJson(want_cfg, cfgJson("9999", in4));
+  want_cfg["base_id"] = 1;
   for (size_t i = 0; i < INPUT_COUNT; i++)
     if (!want_cfg["inputs"][i]["code"].is<int>()) want_cfg["inputs"][i]["code"] = 0;
   TEST_ASSERT_TRUE(want_cfg == d["cfg"]);
@@ -251,10 +252,32 @@ void test_set_then_get_roundtrip() {
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
   TEST_ASSERT_EQUAL_MEMORY(&saved, &h.cfg, sizeof saved);
 
-  // Обратная совместимость: устаревший set с 7 входами принимается, входы 8..14 заполняются Off.
+  // Явный base_id в set/get (0, 7, 255) и отказ на неверных значениях.
+  for (uint8_t bid : {(uint8_t)0, (uint8_t)7, (uint8_t)255}) {
+    JsonDocument doc;
+    deserializeJson(doc, cfgJson("1234"));
+    doc["base_id"] = bid;
+    std::string cs;
+    serializeJson(doc, cs);
+    StubHandlers hb;
+    d = reply(hb, setReq(cs, netStr()));
+    TEST_ASSERT_TRUE(d["ok"].as<bool>());
+    TEST_ASSERT_EQUAL_UINT8(bid, hb.cfg.base_id);
+    d = reply(hb, "{\"cmd\":\"get\"}");
+    TEST_ASSERT_EQUAL_UINT8(bid, d["cfg"]["base_id"].as<uint8_t>());
+  }
+  for (const char* bad_bid : {"-1", "256", "\"1\"", "null", "true"}) {
+    std::string cs = cfgJson("1234");
+    cs.insert(1, std::string("\"base_id\":") + bad_bid + ",");
+    StubHandlers hb;
+    assertErr(hb, setReq(cs, netStr()), "bad_cfg:base_id");
+  }
+
+  // Обратная совместимость: устаревший set с 7 входами и без base_id принимается (base_id=1).
   StubHandlers h7;
   d = reply(h7, setReq(cfgJson("1234", "", 7), netStr()));
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_UINT8(1, h7.cfg.base_id);
   TEST_ASSERT_TRUE(h7.cfg.in[13].purpose == Purpose::Off);
   TEST_ASSERT_EQUAL_UINT16(14, h7.cfg.in[13].zone);
 }

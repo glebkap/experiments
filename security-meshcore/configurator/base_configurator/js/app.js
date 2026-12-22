@@ -634,6 +634,7 @@ function updateInputRowDisabledStates() {
 function syncFormFromCfg() {
   const c = appState.objCfg;
   $("cfg-object").value = c.object;
+  if ($("cfg-base-id")) $("cfg-base-id").value = c.base_id ?? 1;
   $("cfg-test-min").value = c.test_min;
   $("cfg-retries").value = c.retries;
   $("cfg-batt-mv").value = c.batt_mv;
@@ -657,6 +658,7 @@ function syncFormFromCfg() {
 function readFormIntoCfg() {
   const c = {
     object: parseStrictInt($("cfg-object").value),
+    base_id: $("cfg-base-id") ? parseStrictInt($("cfg-base-id").value) : 1,
     test_min: parseStrictInt($("cfg-test-min").value),
     retries: parseStrictInt($("cfg-retries").value),
     batt_mv: parseStrictInt($("cfg-batt-mv").value),

@@ -19,8 +19,15 @@ void buildHsPrologue(const uint8_t hs_id[4], uint8_t out[kPrologueLen + 4]) {
 
 // ---------------- ObjectSession ----------------
 
-ObjectSession::ObjectSession(const KeyPair& dev, const uint8_t base_pub[32], Rng& rng)
-    : dev_(dev), rng_(rng), hs_active_(false), ready_(false), ctr_(1), last_actr_(0) {
+ObjectSession::ObjectSession(const KeyPair& dev, const uint8_t base_pub[32], Rng& rng,
+                             int16_t target_base_id)
+    : dev_(dev),
+      rng_(rng),
+      target_base_id_(target_base_id),
+      hs_active_(false),
+      ready_(false),
+      ctr_(1),
+      last_actr_(0) {
   memcpy(base_pub_, base_pub, 32);
   memset(hs_id_, 0, sizeof(hs_id_));
   memset(sid_, 0, sizeof(sid_));
@@ -56,12 +63,18 @@ ObjectSession::Rx ObjectSession::onFrame(const uint8_t* f, size_t n, uint32_t* a
 
   if (fr.type == kHs2) {
     if (!hs_active_ || memcmp(fr.body, hs_id_, 4) != 0) return Rx::Ignored;
+    // Копируем состояние рукопожатия: если HS2 от чужой базовой (sid[0] != target_base_id_),
+    // исходное hs_ остаётся нетронутым и дождётся HS2 от целевой базовой станции.
+    NoiseIK trial;
+    trial.copyFrom(hs_);
     uint8_t new_sid[4];
     size_t plen = 0;
-    if (!hs_.readMsg2(fr.body + 4, kMsg2Len, new_sid, &plen) || plen != 4) return Rx::Ignored;
+    if (!trial.readMsg2(fr.body + 4, kMsg2Len, new_sid, &plen) || plen != 4) return Rx::Ignored;
+    if (target_base_id_ >= 0 && new_sid[0] != (uint8_t)target_base_id_) return Rx::Ignored;
     hs_active_ = false;
+    hs_.wipe();
     crypto_wipe(&keys_, sizeof(keys_));
-    hs_.split(&keys_);
+    trial.split(&keys_);
     memcpy(sid_, new_sid, 4);
     ctr_ = 1;
     last_actr_ = 0;

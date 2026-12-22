@@ -38,8 +38,7 @@ static constexpr uint32_t kMin = 60000;
 
 // Семь тревожных входов (Panic, NC), зоны 1–7, восстановления не передаются.
 static ObjectCfg cfgFor(uint16_t object) {
-  ObjectCfg c;
-  memset(&c, 0, sizeof(c));
+  ObjectCfg c{};
   c.object = object;
   c.test_period_min = 15;
   c.fast_retries = 4;
@@ -904,15 +903,16 @@ static void test_base_stalls_on_unreadable_head_then_resumes() {
   }
 }
 
-// 16. Два активных базовых в одной сети с разными base_id (1 и 2): прибор привязывается
-//     к первому ответившему, второй не шлёт NOSESS и не срывает сеанс; при отключении первого
-//     прибор сам переходит на второй и доставляет новые события без потерь.
+// 16. Два активных базовых в одной сети с разными base_id (1 и 2): каждый объектовый прибор
+//     привязан к конкретной базовой (cfg.base_id). Приборы принимают HS2 и шлют события строго
+//     своей базовой даже если чужая отвечает раньше или своя временно недоступна; после возврата
+//     своей базовой накопленные события доходят строго на неё.
 static void test_two_active_bases_different_ids_coexist_and_failover() {
   uint32_t now = 0;
   FakeRng key_rng(9001);
   KeyPair base_kp = keysFromRng(key_rng);
-  FakeRng r1(9002), r2(9003), rd(9004);
-  MemKv kv1, kv2, kvd;
+  FakeRng r1(9002), r2(9003), rd1(9004), rd2(9005);
+  MemKv kv1, kv2, kvd1, kvd2;
   TEST_ASSERT_TRUE(BaseCore::initStore(kv1) == BaseCore::InitStore::Ok);
   TEST_ASSERT_TRUE(BaseCore::initStore(kv2) == BaseCore::InitStore::Ok);
   FakeHost host1, host2;
@@ -933,12 +933,20 @@ static void test_two_active_bases_different_ids_coexist_and_failover() {
   BaseCore base1(cfg1, base_kp, down1, r1, kv1, host1);
   BaseCore base2(cfg2, base_kp, down2, r2, kv2, host2);
 
-  ObjectCfg ocfg = cfgFor(4200);
-  KeyPair dev_kp = keysFromRng(rd);
-  ObjectCore dev(ocfg, dev_kp, base_kp.pub, up, rd, kvd);
-  dev.begin(now);
-  uint16_t mv[INPUT_COUNT];
-  for (size_t i = 0; i < INPUT_COUNT; i++) mv[i] = World::normalMv(ocfg.in[i]);
+  ObjectCfg ocfg1 = cfgFor(4200);
+  ocfg1.base_id = 1;
+  ObjectCfg ocfg2 = cfgFor(4201);
+  ocfg2.base_id = 2;
+  KeyPair dev_kp1 = keysFromRng(rd1), dev_kp2 = keysFromRng(rd2);
+  ObjectCore dev1(ocfg1, dev_kp1, base_kp.pub, up, rd1, kvd1);
+  ObjectCore dev2(ocfg2, dev_kp2, base_kp.pub, up, rd2, kvd2);
+  dev1.begin(now);
+  dev2.begin(now);
+  uint16_t mv1[INPUT_COUNT], mv2[INPUT_COUNT];
+  for (size_t i = 0; i < INPUT_COUNT; i++) {
+    mv1[i] = World::normalMv(ocfg1.in[i]);
+    mv2[i] = World::normalMv(ocfg2.in[i]);
+  }
 
   bool base1_alive = true;
   auto pump = [&](uint32_t ms) {
@@ -951,46 +959,69 @@ static void test_two_active_bases_different_ids_coexist_and_failover() {
         if (base1_alive) base1.onFrame(f.data(), f.size(), now);
         base2.onFrame(f.data(), f.size(), now);
       }
-      auto d1 = std::move(down1.q);
-      down1.q.clear();
-      for (const auto& f : d1) dev.onFrame(f.data(), f.size(), now);
+      // Намеренно доставляем ответы base2 ПЕРЕД base1, чтобы проверить фильтрацию чужого HS2.
       auto d2 = std::move(down2.q);
       down2.q.clear();
-      for (const auto& f : d2) dev.onFrame(f.data(), f.size(), now);
+      for (const auto& f : d2) {
+        dev1.onFrame(f.data(), f.size(), now);
+        dev2.onFrame(f.data(), f.size(), now);
+      }
+      auto d1 = std::move(down1.q);
+      down1.q.clear();
+      for (const auto& f : d1) {
+        dev1.onFrame(f.data(), f.size(), now);
+        dev2.onFrame(f.data(), f.size(), now);
+      }
 
-      for (uint8_t i = 0; i < INPUT_COUNT; i++) dev.onSample(i, mv[i], now);
-      dev.tick(now);
+      for (uint8_t i = 0; i < INPUT_COUNT; i++) {
+        dev1.onSample(i, mv1[i], now);
+        dev2.onSample(i, mv2[i], now);
+      }
+      dev1.tick(now);
+      dev2.tick(now);
       if (base1_alive) base1.tick(now);
       base2.tick(now);
     }
   };
 
-  // Доставка стартового E305 и тревоги через base1: base2 не шлёт NOSESS и не дублирует.
+  // Стартовые E305: dev1 -> строго host1, dev2 -> строго host2, без чужих NOSESS.
   pump(15000);
-  TEST_ASSERT_EQUAL(0, (int)dev.status().queued);
+  TEST_ASSERT_EQUAL(0, (int)dev1.status().queued);
+  TEST_ASSERT_EQUAL(0, (int)dev2.status().queued);
   TEST_ASSERT_EQUAL(0, (int)down1.nosess_cnt);
   TEST_ASSERT_EQUAL(0, (int)down2.nosess_cnt);
   TEST_ASSERT_EQUAL(1, (int)host1.events().size());
-  TEST_ASSERT_EQUAL(0, (int)host2.events().size());
-
-  mv[0] = World::alarmMv(ocfg.in[0]);
-  pump(500);
-  mv[0] = World::normalMv(ocfg.in[0]);
-  pump(10000);
-  TEST_ASSERT_EQUAL(0, (int)dev.status().queued);
-  TEST_ASSERT_EQUAL(0, (int)down2.nosess_cnt);
-  TEST_ASSERT_EQUAL(2, (int)host1.events().size());
-  TEST_ASSERT_EQUAL(0, (int)host2.events().size());
-
-  // Отключаем base1: после быстрых повторов прибор перезнакомится с base2 и доставит новую тревогу.
-  base1_alive = false;
-  mv[1] = World::alarmMv(ocfg.in[1]);
-  pump(500);
-  mv[1] = World::normalMv(ocfg.in[1]);
-  pump(120000);
-  TEST_ASSERT_EQUAL(0, (int)dev.status().queued);
-  TEST_ASSERT_EQUAL(0, (int)down2.nosess_cnt);
   TEST_ASSERT_EQUAL(1, (int)host2.events().size());
+
+  // Тревоги на обоих приборах уходят строго на свои базовые станции.
+  mv1[0] = World::alarmMv(ocfg1.in[0]);
+  mv2[0] = World::alarmMv(ocfg2.in[0]);
+  pump(500);
+  mv1[0] = World::normalMv(ocfg1.in[0]);
+  mv2[0] = World::normalMv(ocfg2.in[0]);
+  pump(10000);
+  TEST_ASSERT_EQUAL(0, (int)dev1.status().queued);
+  TEST_ASSERT_EQUAL(0, (int)dev2.status().queued);
+  TEST_ASSERT_EQUAL(2, (int)host1.events().size());
+  TEST_ASSERT_EQUAL(2, (int)host2.events().size());
+
+  // Выключаем base1: dev1 НЕ должен переходить на base2 (копит событие в очереди),
+  // а после возврата base1 доставляет его именно на host1.
+  base1_alive = false;
+  mv1[1] = World::alarmMv(ocfg1.in[1]);
+  pump(500);
+  mv1[1] = World::normalMv(ocfg1.in[1]);
+  pump(40000);
+  TEST_ASSERT_EQUAL(1, (int)dev1.status().queued);
+  TEST_ASSERT_EQUAL(2, (int)host2.events().size());   // base2 не получила событие dev1
+
+  base1_alive = true;
+  pump(80000);
+  TEST_ASSERT_EQUAL(0, (int)dev1.status().queued);
+  TEST_ASSERT_EQUAL(3, (int)host1.events().size());
+  TEST_ASSERT_EQUAL(2, (int)host2.events().size());
+  TEST_ASSERT_EQUAL(0, (int)down1.nosess_cnt);
+  TEST_ASSERT_EQUAL(0, (int)down2.nosess_cnt);
 }
 
 // 17. Три активных базовых (base_id = 0, 1, 255) и 2 объектовых прибора под 20% потерями,
@@ -1039,7 +1070,9 @@ static void test_three_active_bases_loss_restart_failover_and_return() {
     up.max_delay_ms = 400;
 
     ObjectCfg c1 = cfgFor(4200);
+    c1.base_id = 0;
     ObjectCfg c2 = cfgFor(4201);
+    c2.base_id = 255;
     FakeRng rd1(seed * 313 + 41), rd2(seed * 313 + 42);
     MemKv kv1, kv2;
     KeyPair dk1 = keysFromRng(key_rng), dk2 = keysFromRng(key_rng);
@@ -1092,48 +1125,48 @@ static void test_three_active_bases_loss_restart_failover_and_return() {
       pump(400);
     };
 
-    // Фаза 1: все 3 базы живы, оба прибора шлют по 2 тревоги (зоны 1 и 2).
+    // Фаза 1: все 3 базы живы, оба прибора шлют по тревоге (зона 1).
     pump(20000);
     trigger(mv1, c1, 0);
     trigger(mv2, c2, 0);
-    pump(20000);
+    pump(25000);
 
-    // Фаза 2: перезапускаем b0 (сохраняя base_id=0) и выключаем b1 (base_id=1).
+    // Фаза 2: перезапускаем b0 (base_id=0) и временно выключаем b2 (base_id=255).
     b0.boot(base_kp);
-    b1.alive = false;
+    b2.alive = false;
     trigger(mv1, c1, 1);
     trigger(mv2, c2, 1);
-    pump(120000);
-
-    // Фаза 3: возвращаем b1 и выключаем b0 и b2 (остаётся только b1) — полная переброска.
-    b1.alive = true;
-    b1.boot(base_kp);
-    trigger(mv1, c1, 2);
     pump(40000);
-    b0.alive = false;
-    b2.alive = false;
+
+    // Фаза 3: возвращаем b2 (перезапущенную с base_id=255) и шлём зону 3.
+    // При 20% потерях в обе стороны и редком интервале ~65 с даём достаточно времени на доставку.
+    b2.alive = true;
+    b2.boot(base_kp);
+    trigger(mv1, c1, 2);
     trigger(mv2, c2, 2);
-    pump(180000);
+    pump(600000);
 
     // Оба прибора доставили все события; ни одна база ни разу не послала NOSESS на чужой base_id.
     CHECK_EQ(0, (int)d1.status().queued);
     CHECK_EQ(0, (int)d2.status().queued);
     for (BaseNode* b : bases) CHECK_EQ(0, (int)b->foreign_nosess);
+    // База b1 (base_id=1) не должна получить ни одного события (к ней никто не привязан).
+    CHECK_EQ(0, (int)b1.host.events().size());
 
-    // Проверяем, что в совокупности по ЦО (сумма 3 баз) дошли все тревоги зон 1, 2, 3 для обоих объектов.
-    auto hasZone = [&](uint16_t obj, uint16_t zone) {
-      char want[16];
+    // Проверяем, что b0 получила все тревоги 4200 (зоны 1..3), а b2 — все тревоги 4201 (зоны 1..3).
+    auto hasZoneOn = [&](const BaseNode& b, uint16_t obj, uint16_t zone) {
+      char want[20];
       snprintf(want, sizeof want, "18%04uE12001%03u", (unsigned)obj, (unsigned)zone);
-      for (BaseNode* b : bases) {
-        for (const auto& line : b->host.events()) {
-          if (line.find(want) != std::string::npos) return true;
-        }
+      for (const auto& line : b.host.events()) {
+        if (line.find(want) != std::string::npos) return true;
       }
       return false;
     };
     for (uint16_t z = 1; z <= 3; z++) {
-      CHECK(hasZone(4200, z));
-      CHECK(hasZone(4201, z));
+      CHECK(hasZoneOn(b0, 4200, z));
+      CHECK(!hasZoneOn(b2, 4200, z));
+      CHECK(hasZoneOn(b2, 4201, z));
+      CHECK(!hasZoneOn(b0, 4201, z));
     }
     (void)air_rng;
   }

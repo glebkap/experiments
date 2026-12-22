@@ -21,6 +21,7 @@
 struct UiView {
   bool configured;
   uint16_t object;
+  uint8_t base_id;
   sm::Loop in[sm::INPUT_COUNT];
   sm::Contact contact[sm::INPUT_COUNT];
   sm::Purpose purpose[sm::INPUT_COUNT];

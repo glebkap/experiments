@@ -55,9 +55,10 @@ export function defaultInput(idx) {
   };
 }
 
-export function defaultCfg(object = 1) {
+export function defaultCfg(object = 1, base_id = 1) {
   return {
     object,
+    base_id,
     test_min: 30,
     retries: 4,
     batt_mv: 3500,
@@ -73,6 +74,7 @@ export function cloneCfg(cfg) {
   );
   return {
     object: cfg.object,
+    base_id: cfg.base_id ?? 1,
     test_min: cfg.test_min,
     retries: cfg.retries,
     batt_mv: cfg.batt_mv,
@@ -96,6 +98,9 @@ export function validateCfg(cfg) {
   if (!cfg || typeof cfg !== "object") return { ok: false, error: "Нет объекта настроек." };
   if (!intInRange(cfg.object, 1, 9999)) {
     return { ok: false, field: "object", error: "Номер объекта должен быть от 1 до 9999." };
+  }
+  if (!intInRange(cfg.base_id ?? 1, 0, 255)) {
+    return { ok: false, field: "base_id", error: "ID базовой станции должен быть от 0 до 255." };
   }
   if (!intInRange(cfg.test_min, 1, 1440)) {
     return { ok: false, field: "test_min", error: "Период теста — от 1 до 1440 минут." };

@@ -43,8 +43,7 @@ KeyPair makeKeys(FakeRng& rng) {
 
 ObjectCfg alarmCfg(uint16_t object, uint16_t test_min = 30, uint8_t retries = 4,
                    bool restore = false) {
-  ObjectCfg c;
-  memset(&c, 0, sizeof(c));
+  ObjectCfg c{};
   c.object = object;
   c.test_period_min = test_min;
   c.fast_retries = retries;

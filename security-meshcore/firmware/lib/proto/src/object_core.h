@@ -35,6 +35,7 @@ namespace sm {
 
 struct ObjectCfg {
   uint16_t object;
+  uint8_t base_id = 1;   // ID целевой базовой станции в сети (0..255)
   uint16_t test_period_min;
   uint8_t fast_retries;
   uint16_t batt_low_mv;  // 0 — проверка батареи выключена

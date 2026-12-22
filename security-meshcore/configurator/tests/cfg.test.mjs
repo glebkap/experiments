@@ -18,8 +18,13 @@ import {
 test("defaultCfg is valid", () => {
   const c = defaultCfg(123);
   assert.equal(c.object, 123);
+  assert.equal(c.base_id, 1);
   assert.equal(c.inputs.length, 14);
   assert.deepEqual(validateCfg(c), { ok: true });
+  assert.deepEqual(validateCfg({ ...c, base_id: 0 }), { ok: true });
+  assert.deepEqual(validateCfg({ ...c, base_id: 255 }), { ok: true });
+  assert.equal(validateCfg({ ...c, base_id: -1 }).ok, false);
+  assert.equal(validateCfg({ ...c, base_id: 256 }).ok, false);
 });
 
 test("validateCfg rejects bad object, unsupported EOL contacts, duplicate arm_key, bad custom code", () => {
@@ -173,7 +178,8 @@ test("base_configurator and object_configurator are independent, have no downloa
   assert.match(baseHtml, /id="base-manual-addr"[^>]*value="0x0"/);
   assert.match(baseHtml, /id="nn-region"/);
 
-  // Проверки объектового конфигуратора (мощность до 30 дБм, полная очистка flash, распиновка, без EOL)
+  // Проверки объектового конфигуратора (ID базовой, мощность до 28 дБм, полная очистка flash, распиновка, без EOL)
+  assert.match(objHtml, /id="cfg-base-id"[^>]*value="1"/);
   assert.match(objHtml, /id="cfg-tx"/);
   assert.doesNotMatch(objHtml, /\bEOL\b/);
   assert.match(objHtml, /id="obj-flash-erase"/);

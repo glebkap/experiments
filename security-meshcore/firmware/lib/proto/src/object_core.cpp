@@ -51,7 +51,7 @@ ObjectCore::ObjectCore(const ObjectCfg& cfg, const KeyPair& dev, const uint8_t b
       radio_(radio),
       rng_(rng),
       fast_ms_(clampFastMs(fast_ms)),
-      sess_(dev, base_pub, rng),
+      sess_(dev, base_pub, rng, cfg.base_id),
       q_(kv, rng),
       in_(cfg.in, *this) {}
 
