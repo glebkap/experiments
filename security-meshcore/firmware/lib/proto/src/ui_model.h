@@ -31,11 +31,24 @@ void formatAge(uint32_t age_s, char* buf, size_t cap);
 // Форматирование SNR (десятые дБ): "+7.5", "-3.0", "+0.0".
 void formatSnr(int16_t snr_db10, char* buf, size_t cap);
 
+// Форматирование параметров трансивера и сети для экрана 128×64:
+// - частота: "868.856MHz"
+// - полоса: "BW62.5k", "BW125k", "BW250k", "BW500k"
+// - мощность: "14dBm (25mW)", "28dBm (631mW)", "-9dBm (0.13mW)"
+// - идентификатор сети (4 байта base_pub в hex): "Net:07a37cbc"
+// - регион MeshCore: "global (flood)" или "#name" (усекается до cap-1 с '~' при переполнении)
+void formatFreqMhz(uint32_t freq_khz, char* buf, size_t cap);
+void formatBwKhz(uint16_t bw_hz100, char* buf, size_t cap);
+void formatTxPower(int8_t tx_dbm, char* buf, size_t cap);
+void formatNetId(const uint8_t base_pub[32], char* buf, size_t cap);
+void formatRegionShort(const char* region, char* buf, size_t cap);
+
 // --- Объектовый прибор ---
 
 enum class ObjectPage : uint8_t {
   Status = 0,
   Radio,
+  NetInfo,   // параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID)
   Diag1,     // входы 1..4 (аналоговые, мВ/В)
   Diag2,     // входы 5..7 (цифровые)
   LinkTest,  // ручной тест связи E601
@@ -107,6 +120,7 @@ class ObjectUiController {
 enum class BasePage : uint8_t {
   Status = 0,
   Stats,
+  NetInfo,   // параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID, RR/L)
   Events,
   RfMonitor,
 };

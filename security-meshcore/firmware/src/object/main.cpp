@@ -443,8 +443,7 @@ void serveUsb() {
 }
 
 UiView view(uint32_t now) {
-  UiView v;
-  memset(&v, 0, sizeof v);
+  UiView v{};
   v.batt_mv = io.battMv();
   v.hold_active = io.buttonHolding(now);
   v.hold_pct = io.buttonHoldPercent(now);
@@ -475,6 +474,8 @@ UiView view(uint32_t now) {
   v.has_rx = has_valid_rx;
   v.last_rssi = last_valid_rssi;
   v.last_snr_db10 = last_valid_snr_db10;
+  v.net = net;
+  v.actual_tx_dbm = radio != nullptr ? radio->txDbm() : net.tx_dbm;
   return v;
 }
 

@@ -33,6 +33,7 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   int16_t lastRssi() const;       // дБм, последнего принятого кадра канала
   int16_t lastSnrDb10() const;    // SNR * 10 (десятые дБ) последнего принятого кадра
   bool hasRx() const { return has_rx_; }
+  int8_t txDbm() const { return tx_dbm_; }
   uint32_t fastRetryMs() const;   // минимальный интервал повтора с учётом времени в эфире
   // true, если есть передаваемый/ожидающий пакет или идёт приём кадра.
   bool isBusy() const;
@@ -51,6 +52,7 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   mesh::GroupChannel ch_;
   TransportKey scope_;
   uint8_t path_hash_size_ = 1;
+  int8_t tx_dbm_ = 14;
   sm::Rng* rng_ = nullptr;
   void (*cb_)(const uint8_t*, size_t, void*) = nullptr;
   void* ctx_ = nullptr;

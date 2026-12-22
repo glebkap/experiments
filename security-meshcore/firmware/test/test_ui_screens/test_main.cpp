@@ -59,6 +59,42 @@ void test_signal_bars_and_formatting() {
   TEST_ASSERT_EQUAL_STRING("Manual test", cidLabel(QUAL_EVENT, 601));
   TEST_ASSERT_EQUAL_STRING("Loop open", cidLabel(QUAL_EVENT, 371));
   TEST_ASSERT_EQUAL_STRING("Loop short", cidLabel(QUAL_EVENT, 372));
+
+  char fbuf[24];
+  formatFreqMhz(868856, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("868.856MHz", fbuf);
+  formatFreqMhz(869005, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("869.005MHz", fbuf);
+
+  formatBwKhz(625, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("BW62.5k", fbuf);
+  formatBwKhz(1250, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("BW125k", fbuf);
+  formatBwKhz(5000, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("BW500k", fbuf);
+
+  formatTxPower(14, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("14dBm (25mW)", fbuf);
+  formatTxPower(28, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("28dBm (631mW)", fbuf);
+  formatTxPower(-9, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("-9dBm (0.13mW)", fbuf);
+  formatTxPower(0, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("0dBm (1mW)", fbuf);
+  formatTxPower(30, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("30dBm", fbuf);
+
+  uint8_t pub[32] = {0x07, 0xa3, 0x7c, 0xbc};
+  formatNetId(pub, fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("Net:07a37cbc", fbuf);
+
+  formatRegionShort("", fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("global (flood)", fbuf);
+  formatRegionShort("#msk", fbuf, sizeof fbuf);
+  TEST_ASSERT_EQUAL_STRING("#msk", fbuf);
+  char short_reg[10];
+  formatRegionShort("#very_long_region", short_reg, sizeof short_reg);
+  TEST_ASSERT_EQUAL_STRING("#very_lo~", short_reg);
 }
 
 void test_object_ui_navigation_and_timeout() {
@@ -67,9 +103,11 @@ void test_object_ui_navigation_and_timeout() {
   TEST_ASSERT_TRUE(ui.isOn());
   TEST_ASSERT_EQUAL(ObjectPage::Status, ui.page());
 
-  // Short переключает Status <-> Radio
+  // Short переключает Status -> Radio -> NetInfo -> Status
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2000));
   TEST_ASSERT_EQUAL(ObjectPage::Radio, ui.page());
+  TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2500));
+  TEST_ASSERT_EQUAL(ObjectPage::NetInfo, ui.page());
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 3000));
   TEST_ASSERT_EQUAL(ObjectPage::Status, ui.page());
 
@@ -165,9 +203,11 @@ void test_base_ui_navigation_and_timeouts() {
   TEST_ASSERT_TRUE(ui.isOn());
   TEST_ASSERT_EQUAL(BasePage::Status, ui.page());
 
-  // Short: Status <-> Stats
+  // Short: Status -> Stats -> NetInfo -> Status
   ui.onButton(ButtonEvent::Short, 3, 2000);
   TEST_ASSERT_EQUAL(BasePage::Stats, ui.page());
+  ui.onButton(ButtonEvent::Short, 3, 2500);
+  TEST_ASSERT_EQUAL(BasePage::NetInfo, ui.page());
   ui.onButton(ButtonEvent::Short, 3, 3000);
   TEST_ASSERT_EQUAL(BasePage::Status, ui.page());
 

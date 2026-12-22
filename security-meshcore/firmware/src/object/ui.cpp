@@ -80,6 +80,9 @@ void Ui::compose(const UiView& v) {
       case sm::ObjectPage::Radio:
         drawRadio(v);
         break;
+      case sm::ObjectPage::NetInfo:
+        drawNetInfo(v);
+        break;
       case sm::ObjectPage::Diag1:
         drawDiag(v, 0);
         break;
@@ -231,6 +234,38 @@ void Ui::drawRadio(const UiView& v) {
 
   snprintf(s, sizeof s, "Retries: %u", (unsigned)v.retries);
   disp_.text(0, 53, s);
+}
+
+void Ui::drawNetInfo(const UiView& v) {
+  char s[32];
+  char a[20];
+  char b[16];
+  disp_.text(0, 0, "RF / NET");
+  disp_.textRight(0, "v" SM_FW_VERSION);
+  disp_.hline(9);
+
+  sm::formatFreqMhz(v.net.freq_khz, a, sizeof a);
+  sm::formatBwKhz(v.net.bw_hz100, b, sizeof b);
+  disp_.text(0, 13, a);
+  disp_.textRight(13, b);
+
+  snprintf(s, sizeof s, "SF%u CR4/%u", (unsigned)v.net.sf, (unsigned)v.net.cr);
+  disp_.text(0, 23, s);
+  snprintf(s, sizeof s, "Path:%uB", (unsigned)v.net.path_hash_size);
+  disp_.textRight(23, s);
+
+  sm::formatTxPower(v.actual_tx_dbm, a, sizeof a);
+  snprintf(s, sizeof s, "TX: %s", a);
+  disp_.text(0, 33, s);
+
+  sm::formatRegionShort(v.net.region, a, sizeof a);
+  snprintf(s, sizeof s, "Reg: %s", a);
+  disp_.text(0, 43, s);
+
+  sm::formatNetId(v.net.base_pub, a, sizeof a);
+  disp_.text(0, 53, a);
+  snprintf(s, sizeof s, "Obj:%04u", (unsigned)v.object);
+  disp_.textRight(53, s);
 }
 
 void Ui::drawDiag(const UiView& v, uint8_t page_idx) {

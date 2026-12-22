@@ -76,6 +76,9 @@ void BaseUi::compose(const BaseUiView& v) {
       case sm::BasePage::Stats:
         drawStats(v);
         break;
+      case sm::BasePage::NetInfo:
+        drawNetInfo(v);
+        break;
       case sm::BasePage::Events:
         drawEvents(v);
         break;
@@ -137,6 +140,38 @@ void BaseUi::drawStats(const BaseUiView& v) {
   drawKeyNum(disp_, 33, "Sent to SC:", (unsigned long)v.stats.sent_to_sc);
   drawKeyNum(disp_, 43, "SC errors:", (unsigned long)v.stats.sc_errors);
   drawKeyNum(disp_, 53, "Radio errors:", (unsigned long)v.stats.radio_errors);
+}
+
+void BaseUi::drawNetInfo(const BaseUiView& v) {
+  char s[32];
+  char a[20];
+  char b[16];
+  disp_.text(0, 0, "RF / NET");
+  disp_.textRight(0, "v" SM_FW_VERSION);
+  disp_.hline(9);
+
+  sm::formatFreqMhz(v.net.freq_khz, a, sizeof a);
+  sm::formatBwKhz(v.net.bw_hz100, b, sizeof b);
+  disp_.text(0, 13, a);
+  disp_.textRight(13, b);
+
+  snprintf(s, sizeof s, "SF%u CR4/%u", (unsigned)v.net.sf, (unsigned)v.net.cr);
+  disp_.text(0, 23, s);
+  snprintf(s, sizeof s, "Path:%uB", (unsigned)v.net.path_hash_size);
+  disp_.textRight(23, s);
+
+  sm::formatTxPower(v.actual_tx_dbm, a, sizeof a);
+  snprintf(s, sizeof s, "TX: %s", a);
+  disp_.text(0, 33, s);
+
+  sm::formatRegionShort(v.net.region, a, sizeof a);
+  snprintf(s, sizeof s, "Reg: %s", a);
+  disp_.text(0, 43, s);
+
+  sm::formatNetId(v.net.base_pub, a, sizeof a);
+  disp_.text(0, 53, a);
+  snprintf(s, sizeof s, "R%02uL%u", (unsigned)v.rr, (unsigned)v.line);
+  disp_.textRight(53, s);
 }
 
 void BaseUi::drawEvents(const BaseUiView& v) {

@@ -77,6 +77,7 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   int8_t tx_dbm = net.tx_dbm;
   if (tx_dbm < kMinTxDbm) tx_dbm = kMinTxDbm;
   if (tx_dbm > kMaxTxDbm) tx_dbm = kMaxTxDbm;
+  tx_dbm_ = tx_dbm;
   radio_driver.setTxPower(tx_dbm);
   int scope_extra = scope_.isNull() ? 0 : 4;   // transport_codes[2] (4 байта) при ROUTE_TYPE_TRANSPORT_FLOOD
   uint32_t rtt = radio_driver.getEstAirtimeFor(kMaxReqRaw + scope_extra) +

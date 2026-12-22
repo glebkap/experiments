@@ -233,7 +233,8 @@ UsjFifo usj_fifo;
 sm::HostGate host(usj_fifo);
 MeshTransport* radio = nullptr;
 sm::BaseCore* core = nullptr;
-uint8_t active_base_id = 1;
+sm::BaseCfg active_cfg{1, 1, 1};
+sm::NetCode active_net{};
 bool provisioned_mode = false;
 bool fatal_fault = false;
 uint32_t started_ms = 0;
@@ -288,7 +289,11 @@ void serviceUi(uint32_t now) {
   v.fatal_fault = fatal_fault;
   v.radio_ok = radio != nullptr;
   v.usb_ok = usbActive(now);
-  v.base_id = active_base_id;
+  v.base_id = active_cfg.base_id;
+  v.rr = active_cfg.rr;
+  v.line = active_cfg.line;
+  v.net = active_net;
+  v.actual_tx_dbm = radio != nullptr ? radio->txDbm() : active_net.tx_dbm;
   v.hold_active = holding;
   v.hold_pct = btn.holdPercent(now);
   if (core != nullptr) {
@@ -331,7 +336,10 @@ void setup() {
   sm::NetCode net;
   sm::KeyPair kp;
   provisioned_mode = loadSettings(&cfg, &net, &kp);
-  if (provisioned_mode) active_base_id = cfg.base_id;
+  if (provisioned_mode) {
+    active_cfg = cfg;
+    active_net = net;
+  }
 
   // ПОРЯДОК: радио — до Serial.begin(). При сбое запуска MeshCore печатает в Serial
   // «ERROR: radio init failed», а до Serial.begin() HWCDC::write ничего не отправляет.

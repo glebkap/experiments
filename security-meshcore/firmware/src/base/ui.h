@@ -2,6 +2,7 @@
 // Страницы:
 // - Status     (Page 1): Radio, USB, SC link, Devices 24h, SC queue.
 // - Stats 24h  (Page 2): Received, Duplicates, Sent to SC, SC errors, Radio errors.
+// - NetInfo    (Page 3): параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID, RR/L).
 // - Events     (2x PRG): последние 10 событий с пролистыванием (1x PRG), объект, код, зона, RSSI, SC status.
 // - RF Monitor (hold 3s): поступающие аутентифицированные пакеты в реальном времени (объект, RSSI, SNR).
 // Отрисовка постраничная (~3 мс за loop), штатная работа радио и ЦО не прерывается.
@@ -9,6 +10,7 @@
 
 #include <base_core.h>
 #include <button.h>
+#include <netcode.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <ui_model.h>
@@ -24,6 +26,10 @@ struct BaseUiView {
   bool sc_ok;
   bool sc_ever_ack;
   uint8_t base_id;
+  uint8_t rr;
+  uint8_t line;
+  sm::NetCode net;
+  int8_t actual_tx_dbm;
   size_t devices_24h;
   size_t sc_queue;
   sm::BaseStatsSnapshot stats;
@@ -46,6 +52,7 @@ class BaseUi {
   void drawUnprovisioned(const BaseUiView& v);
   void drawStatus(const BaseUiView& v);
   void drawStats(const BaseUiView& v);
+  void drawNetInfo(const BaseUiView& v);
   void drawEvents(const BaseUiView& v);
   void drawRfMonitor(const BaseUiView& v);
 

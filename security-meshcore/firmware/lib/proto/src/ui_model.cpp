@@ -1,6 +1,7 @@
 #include "ui_model.h"
 
 #include <stdio.h>
+#include <string.h>
 
 namespace sm {
 
@@ -96,6 +97,64 @@ void formatSnr(int16_t snr_db10, char* buf, size_t cap) {
   snprintf(buf, cap, "%c%ld.%ld", sign, (long)(mag / 10), (long)(mag % 10));
 }
 
+void formatFreqMhz(uint32_t freq_khz, char* buf, size_t cap) {
+  if (buf == nullptr || cap == 0) return;
+  snprintf(buf, cap, "%lu.%03luMHz", (unsigned long)(freq_khz / 1000u),
+           (unsigned long)(freq_khz % 1000u));
+}
+
+void formatBwKhz(uint16_t bw_hz100, char* buf, size_t cap) {
+  if (buf == nullptr || cap == 0) return;
+  if (bw_hz100 % 10u != 0) {
+    snprintf(buf, cap, "BW%u.%uk", (unsigned)(bw_hz100 / 10u), (unsigned)(bw_hz100 % 10u));
+  } else {
+    snprintf(buf, cap, "BW%uk", (unsigned)(bw_hz100 / 10u));
+  }
+}
+
+void formatTxPower(int8_t tx_dbm, char* buf, size_t cap) {
+  if (buf == nullptr || cap == 0) return;
+  static constexpr const char* kMwTable[] = {
+      "0.13", "0.16", "0.2",  "0.25", "0.32", "0.4",  "0.5",  "0.63", "0.79",  // -9..-1
+      "1",    "1.3",  "1.6",  "2",    "2.5",  "3.2",  "4",    "5",    "6.3",  "7.9",  // 0..9
+      "10",   "13",   "16",   "20",   "25",   "32",   "40",   "50",   "63",   "79",   // 10..19
+      "100",  "126",  "158",  "200",  "251",  "316",  "398",  "501",  "631",          // 20..28
+  };
+  if (tx_dbm >= -9 && tx_dbm <= 28) {
+    snprintf(buf, cap, "%ddBm (%smW)", (int)tx_dbm, kMwTable[tx_dbm + 9]);
+  } else {
+    snprintf(buf, cap, "%ddBm", (int)tx_dbm);
+  }
+}
+
+void formatNetId(const uint8_t base_pub[32], char* buf, size_t cap) {
+  if (buf == nullptr || cap == 0) return;
+  if (base_pub == nullptr) {
+    snprintf(buf, cap, "Net:--");
+    return;
+  }
+  snprintf(buf, cap, "Net:%02x%02x%02x%02x", (unsigned)base_pub[0], (unsigned)base_pub[1],
+           (unsigned)base_pub[2], (unsigned)base_pub[3]);
+}
+
+void formatRegionShort(const char* region, char* buf, size_t cap) {
+  if (buf == nullptr || cap == 0) return;
+  if (region == nullptr || region[0] == '\0') {
+    snprintf(buf, cap, "global (flood)");
+    return;
+  }
+  size_t len = strlen(region);
+  if (len < cap) {
+    memcpy(buf, region, len + 1);
+  } else if (cap >= 2) {
+    memcpy(buf, region, cap - 2);
+    buf[cap - 2] = '~';
+    buf[cap - 1] = '\0';
+  } else {
+    buf[0] = '\0';
+  }
+}
+
 // --- ObjectUiController ---
 
 void ObjectUiController::begin(uint16_t screen_s, uint32_t now_ms) {
@@ -154,6 +213,9 @@ bool ObjectUiController::onButton(ButtonEvent ev, bool configured, uint32_t now_
           page_ = configured ? ObjectPage::Radio : ObjectPage::Status;
           break;
         case ObjectPage::Radio:
+          page_ = ObjectPage::NetInfo;
+          break;
+        case ObjectPage::NetInfo:
           page_ = ObjectPage::Status;
           break;
         case ObjectPage::Diag1:
@@ -287,6 +349,9 @@ void BaseUiController::onButton(ButtonEvent ev, size_t event_count, uint32_t now
           page_ = BasePage::Stats;
           break;
         case BasePage::Stats:
+          page_ = BasePage::NetInfo;
+          break;
+        case BasePage::NetInfo:
           page_ = BasePage::Status;
           break;
         case BasePage::Events:
