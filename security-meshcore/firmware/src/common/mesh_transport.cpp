@@ -53,6 +53,11 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
     board.loRaFEMControl.setSleepModeEnable();
     return false;
   }
+  // На Heltec V4.3 (KCT8103L) приёмный LNA в LoRaFEMControl по умолчанию выключен
+  // (bypass, минус ~13..15 дБ чувствительности). Как в штатных прошивках MeshCore
+  // (radio_fem_rxgain = 1), включаем LNA; на V4.2 (GC1109) вызов безопасен.
+  board.loRaFEMControl.setLNAEnable(true);
+  board.loRaFEMControl.setRxModeEnable();
 
   uint8_t h[64];
   crypto_blake2b_ctx ctx;
@@ -131,6 +136,17 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
 void MeshTransport::loop() {
   if (!ready_ || asleep_) return;
   mesh::Mesh::loop();
+  int nf = radio_driver.getNoiseFloor();
+  if (nf < 0) {
+    last_noise_dbm_ = (int16_t)nf;
+    has_noise_ = true;
+  } else if (radio_driver.isInRecvMode() && !radio_driver.isReceivingPacket()) {
+    float cur = radio_driver.getCurrentRSSI();
+    if (cur < -1.0f && cur > -150.0f) {
+      last_noise_dbm_ = (int16_t)(cur - 0.5f);
+      has_noise_ = true;
+    }
+  }
 }
 
 bool MeshTransport::isBusy() const {
@@ -200,5 +216,30 @@ void MeshTransport::onGroupDataRecv(mesh::Packet*, uint8_t type, const mesh::Gro
   float snr = radio_driver.getLastSNR();
   snr_db10_ = (int16_t)(snr >= 0.0f ? (snr * 10.0f + 0.5f) : (snr * 10.0f - 0.5f));
   has_rx_ = true;
+  ch_rx_count_++;
   if (cb_ != nullptr) cb_(data, len, ctx_);
+}
+
+sm::RadioDiag MeshTransport::diag() const {
+  sm::RadioDiag d;
+  d.radio_ok = ready_;
+  d.radio_asleep = asleep_;
+  d.lna_on = board.loRaFEMControl.isLNAEnabled();
+  d.has_noise = has_noise_;
+  d.noise_dbm = last_noise_dbm_;
+  if (ready_) {
+    if (!asleep_ && radio_driver.isInRecvMode() && !radio_driver.isReceivingPacket()) {
+      float cur = radio_driver.getCurrentRSSI();
+      if (cur < -1.0f && cur > -150.0f) {
+        d.noise_dbm = (int16_t)(cur - 0.5f);
+        d.has_noise = true;
+      }
+    }
+    d.lora_rx_ok = radio_driver.getPacketsRecv();
+    d.lora_crc_err = radio_driver.getPacketsRecvErrors();
+    d.lora_tx = radio_driver.getPacketsSent();
+    d.ch_rx = ch_rx_count_;
+    d.err_flags = _err_flags;
+  }
+  return d;
 }

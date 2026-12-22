@@ -33,6 +33,11 @@ class ObjectSession {
 
   bool ready() const { return ready_; }
   bool handshaking() const { return hs_active_; }
+  uint32_t hs2OkCount() const { return hs2_ok_count_; }
+  uint32_t ackOkCount() const { return ack_ok_count_; }
+  uint32_t nosessCount() const { return nosess_count_; }
+  uint32_t wrongBaseCount() const { return wrong_base_count_; }
+  uint8_t lastWrongBaseId() const { return last_wrong_base_id_; }
   // Кадр DATA (pt не пересекается с out); 0, если !ready, n > 139 или ctr исчерпан.
   size_t sealData(const uint8_t* pt, size_t n, uint8_t* out);
   bool exhausted() const { return ctr_ == 0xFFFFFFFFu; }   // это значение не отправляется
@@ -55,6 +60,12 @@ class ObjectSession {
   Ciphers keys_;
   uint32_t ctr_;        // следующий ctr для DATA
   uint32_t last_actr_;  // последний принятый actr
+  // Диагностические счётчики (для экрана RF / DIAG).
+  uint32_t hs2_ok_count_ = 0;
+  uint32_t ack_ok_count_ = 0;
+  uint32_t nosess_count_ = 0;
+  uint32_t wrong_base_count_ = 0;
+  uint8_t last_wrong_base_id_ = 0;
 };
 
 // Что пришло базовому в DATA. sid — 4 байта sid как u32 LE.

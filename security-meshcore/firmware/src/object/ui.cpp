@@ -80,6 +80,9 @@ void Ui::compose(const UiView& v) {
       case sm::ObjectPage::Radio:
         drawRadio(v);
         break;
+      case sm::ObjectPage::RfDiag:
+        drawRfDiag(v);
+        break;
       case sm::ObjectPage::NetInfo:
         drawNetInfo(v);
         break;
@@ -131,7 +134,7 @@ void Ui::drawStatus(const UiView& v) {
   disp_.hline(9);
 
   // Входы: если задействованы только 1..7 — рисуем 7 колонок с подписями;
-  // если активен хотя бы один из 8..14 — рисуем 2 ряда по 7 значков (верхний 1..7, нижний 8..14).
+  // если активен хотя бы один из 8..12 — рисуем 2 ряда значков (верхний 1..7, нижний 8..12).
   bool ext_active = false;
   for (uint8_t i = 7; i < sm::INPUT_COUNT; i++) {
     if (v.purpose[i] != sm::Purpose::Off) {
@@ -236,6 +239,59 @@ void Ui::drawRadio(const UiView& v) {
   disp_.text(0, 53, s);
 }
 
+void Ui::drawRfDiag(const UiView& v) {
+  char s[32];
+  disp_.text(0, 0, "RF DIAG");
+  if (!v.rdiag.radio_ok) {
+    disp_.textRight(0, "FAULT");
+  } else {
+    snprintf(s, sizeof s, "%s %s", v.rdiag.radio_asleep ? "SLP" : "RX",
+             v.rdiag.lna_on ? "LNA" : "BYP");
+    disp_.textRight(0, s);
+  }
+  disp_.hline(9);
+
+  sm::formatObjectHealth(v.odiag, v.rdiag, s, sizeof s);
+  disp_.text(0, 12, s);
+
+  if (v.rdiag.has_noise) {
+    snprintf(s, sizeof s, "Noise: %d dBm", (int)v.rdiag.noise_dbm);
+  } else {
+    snprintf(s, sizeof s, "Noise: --");
+  }
+  disp_.text(0, 23, s);
+  if (v.rdiag.err_flags != 0) {
+    snprintf(s, sizeof s, "E%02X", (unsigned)v.rdiag.err_flags);
+    disp_.textRight(23, s);
+  }
+
+  unsigned long rx_ok = (unsigned long)(v.rdiag.lora_rx_ok > 9999 ? 9999 : v.rdiag.lora_rx_ok);
+  unsigned long crc_e = (unsigned long)(v.rdiag.lora_crc_err > 9999 ? 9999 : v.rdiag.lora_crc_err);
+  unsigned long tx_n = (unsigned long)(v.rdiag.lora_tx > 9999 ? 9999 : v.rdiag.lora_tx);
+  snprintf(s, sizeof s, "RF:%lu C:%lu T:%lu", rx_ok, crc_e, tx_n);
+  disp_.text(0, 33, s);
+
+  unsigned long hs1 = (unsigned long)(v.odiag.hs1_sent > 999 ? 999 : v.odiag.hs1_sent);
+  unsigned long hs2 = (unsigned long)(v.odiag.hs2_ok > 999 ? 999 : v.odiag.hs2_ok);
+  unsigned long ack = (unsigned long)(v.odiag.ack_ok > 999 ? 999 : v.odiag.ack_ok);
+  snprintf(s, sizeof s, "HS:%lu/%lu ACK:%lu", hs1, hs2, ack);
+  disp_.text(0, 43, s);
+
+  if (v.odiag.wrong_base_rx > 0) {
+    snprintf(s, sizeof s, "OtherB:%u (%lu)", (unsigned)v.odiag.last_wrong_base_id,
+             (unsigned long)(v.odiag.wrong_base_rx > 999 ? 999 : v.odiag.wrong_base_rx));
+  } else if (v.odiag.pending && v.odiag.next_try_s > 0) {
+    snprintf(s, sizeof s, "Ch:%lu Next:%lus",
+             (unsigned long)(v.rdiag.ch_rx > 999 ? 999 : v.rdiag.ch_rx),
+             (unsigned long)v.odiag.next_try_s);
+  } else {
+    snprintf(s, sizeof s, "Ch:%lu Q:%u S:%s",
+             (unsigned long)(v.rdiag.ch_rx > 999 ? 999 : v.rdiag.ch_rx),
+             (unsigned)v.odiag.queued, v.odiag.sess_ready ? "OK" : "--");
+  }
+  disp_.text(0, 53, s);
+}
+
 void Ui::drawNetInfo(const UiView& v) {
   char s[32];
   char a[20];
@@ -290,7 +346,7 @@ void Ui::drawDiag(const UiView& v, uint8_t page_idx) {
       else
         st = sm::loopShortName(v.in[i]);
     }
-    if (i < 4) {
+    if (i < 2) {
       snprintf(s, sizeof s, "%u %-4s %-3s %u.%02uV", (unsigned)(i + 1), ctype, st,
                (unsigned)(v.mv[i] / 1000), (unsigned)((v.mv[i] % 1000) / 10));
     } else {

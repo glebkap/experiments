@@ -70,7 +70,11 @@ ObjectSession::Rx ObjectSession::onFrame(const uint8_t* f, size_t n, uint32_t* a
     uint8_t new_sid[4];
     size_t plen = 0;
     if (!trial.readMsg2(fr.body + 4, kMsg2Len, new_sid, &plen) || plen != 4) return Rx::Ignored;
-    if (target_base_id_ >= 0 && new_sid[0] != (uint8_t)target_base_id_) return Rx::Ignored;
+    if (target_base_id_ >= 0 && new_sid[0] != (uint8_t)target_base_id_) {
+      wrong_base_count_++;
+      last_wrong_base_id_ = new_sid[0];
+      return Rx::Ignored;
+    }
     hs_active_ = false;
     hs_.wipe();
     crypto_wipe(&keys_, sizeof(keys_));
@@ -79,12 +83,16 @@ ObjectSession::Rx ObjectSession::onFrame(const uint8_t* f, size_t n, uint32_t* a
     ctr_ = 1;
     last_actr_ = 0;
     ready_ = true;
+    hs2_ok_count_++;
     return Rx::HandshakeDone;
   }
 
   if (!ready_ || memcmp(fr.body, sid_, 4) != 0) return Rx::Ignored;
 
-  if (fr.type == kNoSess) return Rx::NoSession;
+  if (fr.type == kNoSess) {
+    nosess_count_++;
+    return Rx::NoSession;
+  }
 
   if (fr.type == kAck) {
     uint32_t actr = getU32(fr.body + 4);
@@ -93,6 +101,7 @@ ObjectSession::Rx ObjectSession::onFrame(const uint8_t* f, size_t n, uint32_t* a
     size_t pt_len = 0;
     if (!openCounted(f, fr, keys_.r2i, pt, &pt_len)) return Rx::Ignored;
     last_actr_ = actr;
+    ack_ok_count_++;
     if (acked_evno) *acked_evno = getU32(pt);   // pt_len == 4 по длине тела ACK
     return Rx::Ack;
   }

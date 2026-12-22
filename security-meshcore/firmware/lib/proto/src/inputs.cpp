@@ -220,7 +220,7 @@ bool validInputCfg(uint8_t idx, const InputCfg& c) {
   if (c.purpose > Purpose::Custom) return false;
   if (c.purpose == Purpose::Off) return true;
   if (c.contact > Contact::EOL2) return false;
-  if ((c.contact == Contact::EOL || c.contact == Contact::EOL2) && idx > 3) return false;
+  if ((c.contact == Contact::EOL || c.contact == Contact::EOL2) && idx > 1) return false;
   if (c.zone < 1 || c.zone > 999) return false;
   if (c.part > 99) return false;
   if (c.debounce_ms < 50 || c.debounce_ms > 5000) return false;

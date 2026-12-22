@@ -155,6 +155,56 @@ void formatRegionShort(const char* region, char* buf, size_t cap) {
   }
 }
 
+void formatObjectHealth(const ObjectDiag& od, const RadioDiag& rd, char* buf, size_t cap) {
+  if (buf == nullptr || cap == 0) return;
+  if (!rd.radio_ok) {
+    snprintf(buf, cap, "ERR: RADIO FAULT");
+    return;
+  }
+  if (od.sess_ready && od.queued == 0 && od.unanswered == 0) {
+    snprintf(buf, cap, "OK: Link active");
+    return;
+  }
+  if (od.sess_ready && od.unanswered == 0 && od.queued > 0) {
+    snprintf(buf, cap, "TX: Sending data");
+    return;
+  }
+  if (od.wrong_base_rx > 0 && od.hs2_ok == 0) {
+    snprintf(buf, cap, "WRONG BASE (saw B%u)", (unsigned)od.last_wrong_base_id);
+    return;
+  }
+  if (rd.has_noise && rd.noise_dbm > -85) {
+    snprintf(buf, cap, "RF JAM / HIGH NOISE");
+    return;
+  }
+  if (rd.lora_crc_err >= 2 && rd.lora_crc_err > rd.lora_rx_ok) {
+    snprintf(buf, cap, "RF CRC ERR (noise)");
+    return;
+  }
+  if (od.tx_fail > 0 && od.tx_ok == 0) {
+    snprintf(buf, cap, "ERR: TX FAILED");
+    return;
+  }
+  if (od.queued == 0 && !od.sess_ready) {
+    snprintf(buf, cap, "IDLE (no events)");
+    return;
+  }
+  if (od.hs2_ok == 0) {
+    if (rd.lora_rx_ok == 0 && rd.lora_crc_err == 0)
+      snprintf(buf, cap, "NO RX (deaf/far)");
+    else if (rd.ch_rx == 0)
+      snprintf(buf, cap, "NO BASE (net/key?)");
+    else
+      snprintf(buf, cap, "NO HS2 (base/id?)");
+    return;
+  }
+  if (od.unanswered > 0) {
+    snprintf(buf, cap, "WAIT ACK (try %u)", (unsigned)od.unanswered);
+    return;
+  }
+  snprintf(buf, cap, "OK: Ready");
+}
+
 // --- ObjectUiController ---
 
 void ObjectUiController::begin(uint16_t screen_s, uint32_t now_ms) {
@@ -213,6 +263,9 @@ bool ObjectUiController::onButton(ButtonEvent ev, bool configured, uint32_t now_
           page_ = configured ? ObjectPage::Radio : ObjectPage::Status;
           break;
         case ObjectPage::Radio:
+          page_ = ObjectPage::RfDiag;
+          break;
+        case ObjectPage::RfDiag:
           page_ = ObjectPage::NetInfo;
           break;
         case ObjectPage::NetInfo:

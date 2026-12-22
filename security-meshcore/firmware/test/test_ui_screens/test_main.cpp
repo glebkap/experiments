@@ -103,9 +103,11 @@ void test_object_ui_navigation_and_timeout() {
   TEST_ASSERT_TRUE(ui.isOn());
   TEST_ASSERT_EQUAL(ObjectPage::Status, ui.page());
 
-  // Short переключает Status -> Radio -> NetInfo -> Status
+  // Short переключает Status -> Radio -> RfDiag -> NetInfo -> Status
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2000));
   TEST_ASSERT_EQUAL(ObjectPage::Radio, ui.page());
+  TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2250));
+  TEST_ASSERT_EQUAL(ObjectPage::RfDiag, ui.page());
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2500));
   TEST_ASSERT_EQUAL(ObjectPage::NetInfo, ui.page());
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 3000));
@@ -354,6 +356,81 @@ void test_base_stats_24h_event_log_and_rf_monitor() {
   TEST_ASSERT_EQUAL_UINT32(0, st.radio_errors);
 }
 
+void test_object_health_diagnostics() {
+  char buf[32];
+  ObjectDiag od{};
+  RadioDiag rd{};
+
+  // 1. Отказ радио
+  rd.radio_ok = false;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("ERR: RADIO FAULT", buf);
+
+  // 2. Рабочий сеанс, пустая очередь
+  rd.radio_ok = true;
+  od.sess_ready = true;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("OK: Link active", buf);
+
+  // 3. Ответила чужая базовая (другой base_id)
+  od = ObjectDiag{};
+  od.queued = 1;
+  od.wrong_base_rx = 2;
+  od.last_wrong_base_id = 11;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("WRONG BASE (saw B11)", buf);
+
+  // 4. Высокий шум / глушение
+  od = ObjectDiag{};
+  od.queued = 1;
+  rd.has_noise = true;
+  rd.noise_dbm = -67;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("RF JAM / HIGH NOISE", buf);
+
+  // 5. Пакеты бьются по CRC
+  rd.noise_dbm = -105;
+  rd.lora_crc_err = 5;
+  rd.lora_rx_ok = 1;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("RF CRC ERR (noise)", buf);
+
+  // 6. Глухо (эфир пустой)
+  rd.lora_crc_err = 0;
+  rd.lora_rx_ok = 0;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("NO RX (deaf/far)", buf);
+
+  // 7. Эфир есть (чужие LoRa-пакеты видны), но нашего канала нет
+  rd.lora_rx_ok = 4;
+  rd.ch_rx = 0;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("NO BASE (net/key?)", buf);
+
+  // 8. Пакеты канала приходят, но HS2 не принят
+  rd.ch_rx = 3;
+  formatObjectHealth(od, rd, buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("NO HS2 (base/id?)", buf);
+
+  // 9. Проверка счётчиков ObjectCore::diag на реальной связке с чужим base_id
+  World w(1);
+  ObjectCfg cfg{};
+  cfg.object = 4203;
+  cfg.base_id = 2;  // база в World имеет base_id=1, а объект ждёт 2
+  cfg.test_period_min = 30;
+  cfg.fast_retries = 4;
+  cfg.batt_low_mv = 3500;
+  cfg.screen_s = 60;
+  SimDevice& dev = w.addDevice(cfg, 99);
+  w.run(2000);
+  ObjectDiag d = dev.core->diag(w.now);
+  TEST_ASSERT_FALSE(d.sess_ready);
+  TEST_ASSERT_TRUE(d.hs1_sent >= 1);
+  TEST_ASSERT_EQUAL_UINT32(0, d.hs2_ok);
+  TEST_ASSERT_TRUE(d.wrong_base_rx >= 1);
+  TEST_ASSERT_EQUAL_UINT8(1, d.last_wrong_base_id);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_battery_percent_curve);
@@ -361,6 +438,7 @@ int main() {
   RUN_TEST(test_object_ui_navigation_and_timeout);
   RUN_TEST(test_object_link_test_flow_with_real_cores);
   RUN_TEST(test_object_link_test_timeout_and_late_ack);
+  RUN_TEST(test_object_health_diagnostics);
   RUN_TEST(test_base_ui_navigation_and_timeouts);
   RUN_TEST(test_base_stats_24h_event_log_and_rf_monitor);
   return UNITY_END();

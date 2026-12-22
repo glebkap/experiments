@@ -58,6 +58,26 @@ struct ObjectStatus {
   uint32_t attempts;     // монотонный счётчик попыток передачи (attempt)
 };
 
+// Снимок диагностических счётчиков объектового прибора (для экрана RF / DIAG и USB state).
+struct ObjectDiag {
+  bool sess_ready = false;
+  bool handshaking = false;
+  bool pending = false;
+  uint32_t next_try_s = 0;        // секунд до следующей попытки (0 — нет или прямо сейчас)
+  uint32_t tx_ok = 0;
+  uint32_t tx_fail = 0;
+  uint32_t hs1_sent = 0;
+  uint32_t data_sent = 0;
+  uint32_t hs2_ok = 0;
+  uint32_t ack_ok = 0;
+  uint32_t nosess_rx = 0;
+  uint32_t wrong_base_rx = 0;     // валидных HS2 от чужого base_id
+  uint8_t last_wrong_base_id = 0;
+  uint8_t unanswered = 0;
+  uint8_t fast_retries = 0;
+  size_t queued = 0;
+};
+
 class ObjectCore : private EventSink {
  public:
   enum class RxKind : uint8_t { Ignored, HandshakeDone, Ack, NoSession };
@@ -85,6 +105,7 @@ class ObjectCore : private EventSink {
   RxKind onFrameResult(const uint8_t* f, size_t n, uint32_t now_ms);
   void tick(uint32_t now_ms);
   ObjectStatus status() const;
+  ObjectDiag diag(uint32_t now_ms) const;
   // Удаляет все события очереди (перед сменой номера объекта или сети), нумерация
   // сохраняется. false — запись не удалась, очередь прежняя.
   bool dropQueue();
@@ -138,6 +159,10 @@ class ObjectCore : private EventSink {
   uint32_t last_ack_evno_ = 0;
   uint8_t last_retries_ = 0;
   uint32_t attempts_ = 0;
+  uint32_t tx_ok_ = 0;
+  uint32_t tx_fail_ = 0;
+  uint32_t hs1_sent_ = 0;
+  uint32_t data_sent_ = 0;
 
   uint16_t batt_mv_ = 0;
   bool batt_low_ = false;

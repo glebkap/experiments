@@ -462,7 +462,8 @@ void test_code_for() {
 void test_valid_input_cfg() {
   InputCfg c = mk(Purpose::Burglary, Contact::EOL, 10, 1);
   TEST_ASSERT_TRUE(validInputCfg(0, c));
-  TEST_ASSERT_TRUE(validInputCfg(3, c));
+  TEST_ASSERT_TRUE(validInputCfg(1, c));
+  TEST_ASSERT_FALSE(validInputCfg(2, c));
   TEST_ASSERT_FALSE(validInputCfg(4, c));
   c.contact = Contact::EOL2;
   TEST_ASSERT_FALSE(validInputCfg(6, c));

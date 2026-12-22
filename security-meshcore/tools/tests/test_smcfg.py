@@ -156,7 +156,7 @@ def test_set_object_sends_expected_json(device, capsys):
         (42, 1, 30, 4, 3500, 60)
     assert cfg["inputs"] == [{"purpose": "off", "contact": "nc", "zone": i + 1, "part": 1,
                               "debounce_ms": 300, "restore": True, "min_s": 30, "code": 0}
-                             for i in range(14)]
+                             for i in range(12)]
     assert json.loads(capsys.readouterr().out) == {"ok": True, "dev_pub": "ab" * 32}
 
     d2 = device({"ok": True})
@@ -243,7 +243,7 @@ def test_set_object_arm_conflicts_with_other_key_in_partition(device, tmp_path, 
     assert "ключ" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("n", ["0", "15"])
+@pytest.mark.parametrize("n", ["0", "13"])
 def test_set_object_arm_input_out_of_range(device, capsys, n):
     net = make_net(b"\x06" * 32)
     d = device({"ok": True})

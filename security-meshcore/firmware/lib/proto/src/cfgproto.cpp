@@ -155,11 +155,18 @@ const char* parseCfg(JsonVariantConst v, ObjectCfg* c) {
   if (!v["inputs"].is<JsonArrayConst>()) return "inputs";
   JsonArrayConst in = v["inputs"];
   size_t n_in = in.size();
-  if (n_in != INPUT_COUNT && n_in != LEGACY_INPUT_COUNT) return "inputs";
-  for (size_t i = 0; i < n_in; i++)
-    if (!parseInput(in[i], (uint8_t)i, &c->in[i])) return "inputs";
+  if (n_in != INPUT_COUNT && n_in != LEGACY_INPUT_COUNT && n_in != LEGACY_INPUT_COUNT_V4)
+    return "inputs";
+  size_t dst_i = 0;
+  for (size_t src_i = 0; src_i < n_in; src_i++) {
+    // В прежних версиях (14 входов) индексы 2 и 3 занимали GPIO15/GPIO16 (XTAL_32K на Heltec V4.3) —
+    // при приёме старого конфига пропускаем их, сохраняя остальные 12 пинов на своих местах.
+    if (n_in == LEGACY_INPUT_COUNT_V4 && (src_i == 2 || src_i == 3)) continue;
+    if (!parseInput(in[src_i], (uint8_t)dst_i, &c->in[dst_i])) return "inputs";
+    dst_i++;
+  }
   // При передаче устаревшего списка из 7 входов остальные входы выключены со значениями по умолчанию.
-  for (size_t i = n_in; i < INPUT_COUNT; i++) {
+  for (size_t i = dst_i; i < INPUT_COUNT; i++) {
     InputCfg& x = c->in[i];
     x.purpose = Purpose::Off;
     x.contact = Contact::NC;

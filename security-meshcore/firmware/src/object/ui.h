@@ -2,7 +2,8 @@
 // Страницы:
 // - Status  (Page 1): номер объекта, ARMED/DISARM, входы, Link, Bat (V + %), Queue.
 // - Radio   (Page 2): уровень сигнала (5 полосок), RSSI, SNR, Last ACK, Retries.
-// - NetInfo (Page 3): параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID).
+// - RfDiag  (Page 3): диагностика эфира и протокола (диагноз, шум/LNA, LoRa RX/CRC/TX, HS/ACK).
+// - NetInfo (Page 4): параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID).
 // - Loop Diagnostics (2x PRG): живое состояние входов 1..4 (мВ/В) и 5..7 (HIGH/LOW), обрыв/КЗ.
 // - Link Test (hold 3s PRG): отправка E601, прогресс и результат подтверждения базового (не ЦО).
 // При удержании PRG рисуется полоса прогресса; отрисовка постраничная (~3 мс за loop).
@@ -42,6 +43,8 @@ struct UiView {
   uint8_t keys_armed;
   bool hold_active;
   uint8_t hold_pct;
+  sm::ObjectDiag odiag;
+  sm::RadioDiag rdiag;
 };
 
 class Ui {
@@ -61,6 +64,7 @@ class Ui {
                       uint8_t fast_retries, uint32_t now_ms);
 
   bool isOn() const { return disp_.isOn(); }
+  sm::ObjectPage page() const { return ctrl_.page(); }
   void loop(uint32_t now_ms, const UiView& v);
 
  private:
@@ -69,6 +73,7 @@ class Ui {
   void drawUnconfigured(const UiView& v);
   void drawStatus(const UiView& v);
   void drawRadio(const UiView& v);
+  void drawRfDiag(const UiView& v);
   void drawNetInfo(const UiView& v);
   void drawDiag(const UiView& v, uint8_t page_idx);
   void drawLinkTest();

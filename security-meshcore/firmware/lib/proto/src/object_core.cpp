@@ -207,6 +207,30 @@ ObjectStatus ObjectCore::status() const {
   return s;
 }
 
+ObjectDiag ObjectCore::diag(uint32_t now_ms) const {
+  ObjectDiag d;
+  d.sess_ready = sess_.ready();
+  d.handshaking = sess_.handshaking();
+  d.pending = pending_;
+  if (pending_) {
+    uint32_t el = now_ms - arm_ms_;
+    d.next_try_s = el >= wait_ms_ ? 0 : (wait_ms_ - el + 999u) / 1000u;
+  }
+  d.tx_ok = tx_ok_;
+  d.tx_fail = tx_fail_;
+  d.hs1_sent = hs1_sent_;
+  d.data_sent = data_sent_;
+  d.hs2_ok = sess_.hs2OkCount();
+  d.ack_ok = sess_.ackOkCount();
+  d.nosess_rx = sess_.nosessCount();
+  d.wrong_base_rx = sess_.wrongBaseCount();
+  d.last_wrong_base_id = sess_.lastWrongBaseId();
+  d.unanswered = unanswered_;
+  d.fast_retries = cfg_.fast_retries;
+  d.queued = q_.size();
+  return d;
+}
+
 Loop ObjectCore::inputState(uint8_t idx) const { return in_.state(idx); }
 
 bool ObjectCore::armed(uint8_t part) const { return in_.armed(part); }
@@ -299,7 +323,9 @@ void ObjectCore::attempt(uint32_t now) {
 
 void ObjectCore::sendHs1(uint32_t now) {
   uint8_t f[kMaxFrame];
-  transmit(f, sess_.startHandshake(f), now);
+  size_t len = sess_.startHandshake(f);
+  if (len > 0) hs1_sent_++;
+  transmit(f, len, now);
 }
 
 void ObjectCore::sendData(uint32_t now) {
@@ -312,7 +338,9 @@ void ObjectCore::sendData(uint32_t now) {
   size_t len = encodeReport(cfg_.object, batt_mv_, q_.epoch(), ev, ok, pt);
   if (len == 0) return;
   uint8_t f[kMaxFrame];
-  transmit(f, sess_.sealData(pt, len, f), now);
+  size_t flen = sess_.sealData(pt, len, f);
+  if (flen > 0) data_sent_++;
+  transmit(f, flen, now);
 }
 
 // Голову очереди, которую нельзя передать (напр. испорченный блоб flash), удаляем:
@@ -330,7 +358,10 @@ void ObjectCore::dropBadHead() {
 // Неудачный send считается передачей: повторит расписание.
 void ObjectCore::transmit(const uint8_t* f, size_t n, uint32_t now) {
   if (n == 0) return;
-  radio_.send(f, n);
+  if (radio_.send(f, n))
+    tx_ok_++;
+  else
+    tx_fail_++;
   have_tx_ = true;
   last_tx_ms_ = now;
 }

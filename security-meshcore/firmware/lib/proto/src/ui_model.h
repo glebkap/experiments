@@ -48,11 +48,29 @@ void formatRegionShort(const char* region, char* buf, size_t cap);
 enum class ObjectPage : uint8_t {
   Status = 0,
   Radio,
+  RfDiag,    // диагностика эфира и протокола (шум, CRC, RX/TX, диагноз почему нет связи)
   NetInfo,   // параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID)
-  Diag1,     // входы 1..4 (аналоговые, мВ/В)
+  Diag1,     // входы 1..4 (аналоговые/цифровые)
   Diag2,     // входы 5..7 (цифровые)
   LinkTest,  // ручной тест связи E601
 };
+
+// Снимок состояния радиослоя (LoRa/MeshCore) для экрана диагностики эфира.
+struct RadioDiag {
+  bool radio_ok = false;
+  bool radio_asleep = false;
+  bool lna_on = false;
+  bool has_noise = false;
+  int16_t noise_dbm = 0;        // мгновенный / усреднённый уровень шума в канале, дБм
+  uint32_t lora_rx_ok = 0;      // всего валидных LoRa-пакетов (с верным CRC)
+  uint32_t lora_crc_err = 0;    // пакетов с ошибкой CRC / битым заголовком
+  uint32_t lora_tx = 0;         // передано LoRa-пакетов
+  uint32_t ch_rx = 0;           // пакетов нашего канала GRP_DATA
+  uint8_t err_flags = 0;        // биты ошибок Dispatcher (CAD timeout, startRx timeout, pool full)
+};
+
+// Короткий (<= 21 символ) диагноз работы/причины отсутствия связи для экрана RF DIAG.
+void formatObjectHealth(const ObjectDiag& od, const RadioDiag& rd, char* buf, size_t cap);
 
 enum class LinkTestState : uint8_t {
   Idle = 0,

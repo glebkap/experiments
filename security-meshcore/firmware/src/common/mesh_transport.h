@@ -14,6 +14,7 @@
 #include <ports.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <ui_model.h>
 
 class MeshTransport : public sm::Radio, private mesh::Mesh {
  public:
@@ -41,6 +42,8 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   // Усыпляет/будит SX1262 (warm sleep с сохранением настроек) и внешний усилитель (FEM).
   // При send() радио просыпается само. sleep=true возвращает false, если радио занято.
   bool setSleep(bool sleep);
+  // Снимок состояния радиослоя (уровень шума, счётчики пакетов, ошибки CRC/Dispatcher).
+  sm::RadioDiag diag() const;
 
  private:
   bool allowPacketForward(const mesh::Packet* packet) override;
@@ -61,6 +64,9 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   bool has_rx_ = false;
   uint32_t fast_retry_ms_ = 0;
   uint32_t nosess_seq_ = 0;
+  uint32_t ch_rx_count_ = 0;
+  int16_t last_noise_dbm_ = 0;
+  bool has_noise_ = false;
   bool ready_ = false;
   bool asleep_ = false;
 };

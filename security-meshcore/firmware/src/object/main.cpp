@@ -43,12 +43,14 @@ constexpr uint8_t kSetVersionV2 = 2;   // 1(ver) + 43(net без региона)
 constexpr uint8_t kSetVersionV3 = 3;   // 1(ver) + 1(net_len) + net(43..74) + 93(cfg 7 входов)
 constexpr uint8_t kSetVersionV4 = 4;   // 1(ver) + 1(net_len) + net(43..74) + 177(cfg 14 входов, base_id=1)
 constexpr uint8_t kSetVersionV5 = 5;   // 1(ver) + 1(net_len) + net(43..74) + 178(cfg 14 входов + base_id)
+constexpr uint8_t kSetVersionV6 = 6;   // 1(ver) + 1(net_len) + net(43..74) + 154(cfg 12 входов + base_id)
 constexpr size_t kInputRec = 12;
 constexpr size_t kCfgLegacyBinLen = 9 + kInputRec * sm::LEGACY_INPUT_COUNT;
-constexpr size_t kCfgV4BinLen = 9 + kInputRec * sm::INPUT_COUNT;
+constexpr size_t kCfgV4BinLen = 9 + kInputRec * sm::LEGACY_INPUT_COUNT_V4;
+constexpr size_t kCfgV5BinLen = 10 + kInputRec * sm::LEGACY_INPUT_COUNT_V4;
 constexpr size_t kCfgBinLen = 10 + kInputRec * sm::INPUT_COUNT;
 constexpr size_t kSetV2Len = 1 + sm::kNetCodeBinLen + kCfgLegacyBinLen;
-constexpr size_t kSetMaxLen = 2 + sm::kNetCodeMaxBinLen + kCfgBinLen;
+constexpr size_t kSetMaxLen = 2 + sm::kNetCodeMaxBinLen + kCfgV5BinLen;
 
 EspRng rng;
 NvsKv raw_kv;
@@ -116,15 +118,16 @@ void put16(uint8_t* p, uint16_t v) {
 uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
 // Настройки — одна запись, пишется одним put (сеть и номер объекта не расходятся):
-// v2 (устаревший, 7 входов, без региона): version(2) | net(43) | cfg(93)
-// v3 (устаревший, 7 входов, с регионом):  version(3) | net_len u8 | net(net_len) | cfg(93)
-// v4 (устаревший, 14 входов, base_id=1):  version(4) | net_len u8 | net(net_len) | cfg(177)
-// v5 (актуальный, 14 входов + base_id):   version(5) | net_len u8 | net(net_len) | cfg(178)
+// v2 (устаревший, 7 входов, без региона):  version(2) | net(43) | cfg(93)
+// v3 (устаревший, 7 входов, с регионом):   version(3) | net_len u8 | net(net_len) | cfg(93)
+// v4 (устаревший, 14 входов, base_id=1):   version(4) | net_len u8 | net(net_len) | cfg(177)
+// v5 (устаревший, 14 входов + base_id):    version(5) | net_len u8 | net(net_len) | cfg(178)
+// v6 (актуальный, 12 входов + base_id):    version(6) | net_len u8 | net(net_len) | cfg(154)
 size_t encodeSettings(const sm::ObjectCfg& c, const sm::NetCode& n, uint8_t rec[kSetMaxLen]) {
   uint8_t nb[sm::kNetCodeMaxBinLen];
   size_t nlen = sm::encodeNetBin(n, nb, sizeof nb);
   if (nlen == 0) return 0;
-  rec[0] = kSetVersionV5;
+  rec[0] = kSetVersionV6;
   rec[1] = (uint8_t)nlen;
   memcpy(rec + 2, nb, nlen);
   size_t off = 2 + nlen;
@@ -157,12 +160,14 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
   const uint8_t* b = nullptr;
   size_t in_count = sm::INPUT_COUNT;
   bool has_base_id = false;
+  bool skip_gpio15_16 = false;
   if (rec[0] == kSetVersionV2) {
     if (len != kSetV2Len) return false;
     net_ptr = rec + 1;
     net_len = sm::kNetCodeBinLen;
     b = rec + 1 + sm::kNetCodeBinLen;
     in_count = sm::LEGACY_INPUT_COUNT;
+    skip_gpio15_16 = true;
   } else if (rec[0] == kSetVersionV3) {
     if (len < 2 + sm::kNetCodeBinLen + kCfgLegacyBinLen) return false;
     net_len = rec[1];
@@ -170,14 +175,25 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
     net_ptr = rec + 2;
     b = rec + 2 + net_len;
     in_count = sm::LEGACY_INPUT_COUNT;
+    skip_gpio15_16 = true;
   } else if (rec[0] == kSetVersionV4) {
     if (len < 2 + sm::kNetCodeBinLen + kCfgV4BinLen || len > kSetMaxLen) return false;
     net_len = rec[1];
     if (len != 2 + net_len + kCfgV4BinLen) return false;
     net_ptr = rec + 2;
     b = rec + 2 + net_len;
-    in_count = sm::INPUT_COUNT;
+    in_count = sm::LEGACY_INPUT_COUNT_V4;
+    skip_gpio15_16 = true;
   } else if (rec[0] == kSetVersionV5) {
+    if (len < 2 + sm::kNetCodeBinLen + kCfgV5BinLen || len > kSetMaxLen) return false;
+    net_len = rec[1];
+    if (len != 2 + net_len + kCfgV5BinLen) return false;
+    net_ptr = rec + 2;
+    b = rec + 2 + net_len;
+    in_count = sm::LEGACY_INPUT_COUNT_V4;
+    has_base_id = true;
+    skip_gpio15_16 = true;
+  } else if (rec[0] == kSetVersionV6) {
     if (len < 2 + sm::kNetCodeBinLen + kCfgBinLen || len > kSetMaxLen) return false;
     net_len = rec[1];
     if (len != 2 + net_len + kCfgBinLen) return false;
@@ -198,10 +214,15 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
   r.screen_s = get16(b + 7);
   r.base_id = has_base_id ? b[9] : 1;
   size_t in_off = has_base_id ? 10 : 9;
+  size_t dst_i = 0;
   for (size_t i = 0; i < in_count; i++) {
     const uint8_t* p = b + in_off + i * kInputRec;
     if (p[0] > (uint8_t)sm::Purpose::Custom || p[1] > (uint8_t)sm::Contact::EOL2 || p[7] > 1) return false;
-    sm::InputCfg& x = r.in[i];
+    // В версиях v2..v5 индексы 2 и 3 были GPIO15/GPIO16 (XTAL_32K на Heltec V4.3) —
+    // пропускаем их при миграции, сохраняя остальные пины на своих физических выводах.
+    if (skip_gpio15_16 && (i == 2 || i == 3)) continue;
+    if (dst_i >= sm::INPUT_COUNT) break;
+    sm::InputCfg& x = r.in[dst_i++];
     x.purpose = (sm::Purpose)p[0];
     x.contact = (sm::Contact)p[1];
     x.zone = get16(p + 2);
@@ -211,7 +232,7 @@ bool decodeSettings(const uint8_t* rec, size_t len, sm::ObjectCfg* c, sm::NetCod
     x.min_interval_s = get16(p + 8);
     x.custom_code = get16(p + 10);
   }
-  for (size_t i = in_count; i < sm::INPUT_COUNT; i++) {
+  for (size_t i = dst_i; i < sm::INPUT_COUNT; i++) {
     sm::InputCfg& x = r.in[i];
     x.purpose = sm::Purpose::Off;
     x.contact = sm::Contact::NC;
@@ -491,6 +512,8 @@ UiView view(uint32_t now) {
   v.last_snr_db10 = last_valid_snr_db10;
   v.net = net;
   v.actual_tx_dbm = radio != nullptr ? radio->txDbm() : net.tx_dbm;
+  v.odiag = core->diag(now);
+  if (radio != nullptr) v.rdiag = radio->diag();
   return v;
 }
 
@@ -569,10 +592,16 @@ void loop() {
   }
   if (core == nullptr) return;
 
-  // Усыпляем радио (SX1262 + FEM), когда ядро не ждёт ответа из эфира хотя бы kMinLightSleepMs;
-  // при передаче нового события MeshTransport::send() разбудит его автоматически.
-  if (radio != nullptr && !radio->isAsleep() && core->nextWakeMs(now) >= kMinLightSleepMs) {
-    radio->setSleep(true);
+  // Когда открыт экран RF DIAG — держим радио в приёме, чтобы в реальном времени видеть шум,
+  // LoRa-пакеты и ошибки CRC. На остальных экранах усыпляем радио (SX1262 + FEM), когда ядро
+  // не ждёт ответа из эфира хотя бы kMinLightSleepMs.
+  bool live_rf_diag = ui.isOn() && ui.page() == sm::ObjectPage::RfDiag;
+  if (radio != nullptr) {
+    if (live_rf_diag) {
+      if (radio->isAsleep()) radio->setSleep(false);
+    } else if (!radio->isAsleep() && core->nextWakeMs(now) >= kMinLightSleepMs) {
+      radio->setSleep(true);
+    }
   }
 
   // Лёгкий сон МК: только без подключённого USB-хоста, при погашенном экране и спящем радио.

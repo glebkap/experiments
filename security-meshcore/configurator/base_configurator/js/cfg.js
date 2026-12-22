@@ -1,24 +1,22 @@
 // Модель настроек объектового прибора (ObjectCfg), валидация и перевод ошибок протокола.
 // Границы и правила совпадают с firmware/lib/proto/src/cfgproto.cpp и inputs.cpp.
 
-export const INPUT_COUNT = 14;
+export const INPUT_COUNT = 12;
 export const LEGACY_INPUT_COUNT = 7;
 
 export const INPUT_PINS = [
   { idx: 0,  num: 1,  gpio: 4,  header: "J3-15" },
   { idx: 1,  num: 2,  gpio: 6,  header: "J3-17" },
-  { idx: 2,  num: 3,  gpio: 15, header: "верх" },
-  { idx: 3,  num: 4,  gpio: 16, header: "верх" },
-  { idx: 4,  num: 5,  gpio: 33, header: "J2-12" },
-  { idx: 5,  num: 6,  gpio: 47, header: "J2-13" },
-  { idx: 6,  num: 7,  gpio: 48, header: "J2-14" },
-  { idx: 7,  num: 8,  gpio: 3,  header: "J3-14" },
-  { idx: 8,  num: 9,  gpio: 38, header: "J3-11" },
-  { idx: 9,  num: 10, gpio: 39, header: "J3-10" },
-  { idx: 10, num: 11, gpio: 40, header: "J3-9" },
-  { idx: 11, num: 12, gpio: 41, header: "J3-8" },
-  { idx: 12, num: 13, gpio: 42, header: "J3-7" },
-  { idx: 13, num: 14, gpio: 44, header: "J2-5" },
+  { idx: 2,  num: 3,  gpio: 33, header: "J2-12" },
+  { idx: 3,  num: 4,  gpio: 47, header: "J2-13" },
+  { idx: 4,  num: 5,  gpio: 48, header: "J2-14" },
+  { idx: 5,  num: 6,  gpio: 3,  header: "J3-14" },
+  { idx: 6,  num: 7,  gpio: 38, header: "J3-11" },
+  { idx: 7,  num: 8,  gpio: 39, header: "J3-10" },
+  { idx: 8,  num: 9,  gpio: 40, header: "J3-9" },
+  { idx: 9,  num: 10, gpio: 41, header: "J3-8" },
+  { idx: 10, num: 11, gpio: 42, header: "J3-7" },
+  { idx: 11, num: 12, gpio: 44, header: "J2-5" },
 ];
 
 export const PURPOSES = [
@@ -68,7 +66,11 @@ export function defaultCfg(object = 1, base_id = 1) {
 }
 
 export function cloneCfg(cfg) {
-  const src = Array.isArray(cfg.inputs) ? cfg.inputs : [];
+  let src = Array.isArray(cfg.inputs) ? cfg.inputs : [];
+  // Если подключили прибор с прежней прошивкой на 14 входов, пропускаем исключённые GPIO15/16 (индексы 2 и 3).
+  if (src.length === 14) {
+    src = [...src.slice(0, 2), ...src.slice(4)];
+  }
   const inputs = Array.from({ length: INPUT_COUNT }, (_, i) =>
     src[i] ? { ...src[i] } : defaultInput(i)
   );

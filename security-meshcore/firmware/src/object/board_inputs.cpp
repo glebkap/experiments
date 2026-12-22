@@ -8,13 +8,14 @@
 
 namespace {
 
-// Все 14 свободных безопасных GPIO Heltec WiFi LoRa 32 V4 (общие для V4.2 и V4.3):
-// 1..4 (АЦП): GPIO 4, 6, 15, 16
-// 5..7 (J2):  GPIO 33, 47, 48
-// 8..13 (J3): GPIO 3, 38, 39, 40, 41, 42
-// 14 (J2):    GPIO 44 (U0RXD; USB работает через встроенный USB-Serial/JTAG на GPIO19/20)
-constexpr uint8_t kPins[sm::INPUT_COUNT] = {4, 6, 15, 16, 33, 47, 48, 3, 38, 39, 40, 41, 42, 44};
-constexpr size_t kAnalog = 4;   // входы 1–4 — АЦП
+// Все 12 свободных безопасных GPIO Heltec WiFi LoRa 32 V4 (общие для V4.2 и V4.3;
+// GPIO15/16 исключены — на Heltec V4.3 к ним подключён кварц XTAL 32,768 кГц):
+// 1..2 (АЦП): GPIO 4, 6
+// 3..5 (J2):  GPIO 33, 47, 48
+// 6..11 (J3): GPIO 3, 38, 39, 40, 41, 42
+// 12 (J2):    GPIO 44 (U0RXD; USB работает через встроенный USB-Serial/JTAG на GPIO19/20)
+constexpr uint8_t kPins[sm::INPUT_COUNT] = {4, 6, 33, 47, 48, 3, 38, 39, 40, 41, 42, 44};
+constexpr size_t kAnalog = 2;   // входы 1–2 — АЦП
 constexpr uint8_t kButton = PIN_USER_BTN;
 
 }  // namespace

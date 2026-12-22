@@ -278,8 +278,14 @@ void test_set_then_get_roundtrip() {
   d = reply(h7, setReq(cfgJson("1234", "", 7), netStr()));
   TEST_ASSERT_TRUE(d["ok"].as<bool>());
   TEST_ASSERT_EQUAL_UINT8(1, h7.cfg.base_id);
-  TEST_ASSERT_TRUE(h7.cfg.in[13].purpose == Purpose::Off);
-  TEST_ASSERT_EQUAL_UINT16(14, h7.cfg.in[13].zone);
+  TEST_ASSERT_TRUE(h7.cfg.in[INPUT_COUNT - 1].purpose == Purpose::Off);
+  TEST_ASSERT_EQUAL_UINT16(INPUT_COUNT, h7.cfg.in[INPUT_COUNT - 1].zone);
+
+  // Обратная совместимость: прежний set с 14 входами (с GPIO15/16 на позициях 2 и 3) мигрирует в 12.
+  StubHandlers h14;
+  d = reply(h14, setReq(cfgJson("1234", "", 14), netStr()));
+  TEST_ASSERT_TRUE(d["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_UINT16(14, h14.cfg.in[INPUT_COUNT - 1].zone);
 }
 
 // Два arm_key в одном разделе: каждый вход сам по себе верен, отказ даёт общая проверка
@@ -337,9 +343,9 @@ void test_set_rejects_bad_fields() {
   assertErr(h, swap("\"debounce_ms\":300", "\"debounce_ms\":-1"), "bad_cfg:inputs");
   assertErr(h, swap("\"restore\":true", "\"restore\":1"), "bad_cfg:inputs");
   assertErr(h, swap("\"purpose\":\"off\"", "\"purpose\":\"smoke\""), "bad_cfg:inputs");
-  assertErr(h, swap(",{\"purpose\":\"off\",\"contact\":\"nc\",\"zone\":14,\"part\":1,"
+  assertErr(h, swap(",{\"purpose\":\"off\",\"contact\":\"nc\",\"zone\":12,\"part\":1,"
                     "\"debounce_ms\":300,\"restore\":true,\"min_s\":30}", ""),
-            "bad_cfg:inputs");   // 13 входов (ни 7, ни 14)
+            "bad_cfg:inputs");   // 11 входов (ни 7, ни 12, ни 14)
   // custom без code
   assertErr(h, setReq(cfgJson("1", "{\"purpose\":\"custom\",\"contact\":\"nc\",\"zone\":5,\"part\":1,"
                                    "\"debounce_ms\":300,\"restore\":true,\"min_s\":30}"), netStr()),

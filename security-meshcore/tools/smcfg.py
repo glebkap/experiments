@@ -32,8 +32,9 @@ BAUD = 115200
 REPLY_TIMEOUT_S = 3.0
 MAX_REQ_BYTES = 3072
 MAX_RX_BUF = 65536
-INPUT_COUNT = 14
+INPUT_COUNT = 12
 LEGACY_INPUT_COUNT = 7
+LEGACY_INPUT_COUNT_V4 = 14
 
 NET_PREFIX = "SMN1-"
 SECRET_PREFIX = "SMS1-"
@@ -214,7 +215,7 @@ def public_key(priv):
 # --- настройки прибора ---
 
 def default_cfg(obj, base_id=1):
-    """cfg по умолчанию (§6 проекта): все 14 свободных входов Heltec V4 выключены."""
+    """cfg по умолчанию (§6 проекта): все 12 свободных входов Heltec V4 выключены."""
     return {
         "object": obj, "base_id": base_id, "test_min": 30, "retries": 4, "batt_mv": 3500, "screen_s": 60,
         "inputs": [{"purpose": "off", "contact": "nc", "zone": i + 1, "part": 1, "debounce_ms": 300,
@@ -384,9 +385,9 @@ def _explain_provision(r):
 
 
 def _apply_arm_key(cfg, n, level):
-    """Вход n (1…14) — ключ взятия/снятия: high — контакт nc, low — no. Текст отказа или None."""
+    """Вход n (1…12) — ключ взятия/снятия: high — контакт nc, low — no. Текст отказа или None."""
     ins = cfg.get("inputs")
-    if not isinstance(ins, list) or len(ins) not in (LEGACY_INPUT_COUNT, INPUT_COUNT) or not all(isinstance(x, dict) for x in ins):
+    if not isinstance(ins, list) or len(ins) not in (LEGACY_INPUT_COUNT, INPUT_COUNT, LEGACY_INPUT_COUNT_V4) or not all(isinstance(x, dict) for x in ins):
         return "cfg: inputs должен быть списком из %d (или %d) объектов" % (INPUT_COUNT, LEGACY_INPUT_COUNT)
     if n > len(ins):
         return "--arm-input: номер входа %d превышает число входов в конфиге (%d)" % (n, len(ins))
@@ -513,7 +514,7 @@ def main(argv=None):
     s.add_argument("--object", type=int, required=True, help="номер объекта 1…9999")
     s.add_argument("--base-id", type=int, default=None, help="ID целевой базовой станции, 0…255 (по умолчанию 1)")
     s.add_argument("--config", help="JSON-файл в форме cfg")
-    s.add_argument("--arm-input", type=int, help="вход-ключ взятия/снятия, 1…14 (только вместе с --arm-level)")
+    s.add_argument("--arm-input", type=int, help="вход-ключ взятия/снятия, 1…12 (только вместе с --arm-level)")
     s.add_argument("--arm-level", choices=["high", "low"],
                    help="high — на охране при разомкнутом контакте (высокий уровень), low — при замкнутом "
                         "на GND; без ключей — как в файле настроек, по умолчанию всегда под охраной")

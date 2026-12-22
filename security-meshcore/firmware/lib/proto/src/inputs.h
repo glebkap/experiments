@@ -22,7 +22,8 @@ struct InputCfg {
 };
 
 constexpr size_t LEGACY_INPUT_COUNT = 7;
-constexpr size_t INPUT_COUNT = 14;
+constexpr size_t LEGACY_INPUT_COUNT_V4 = 14;
+constexpr size_t INPUT_COUNT = 12;
 
 // Состояние шлейфа по напряжению в мВ (пороги — docs/stand.md).
 Loop classify(Contact c, uint16_t mv);
@@ -85,7 +86,7 @@ class Inputs {
   EventSink& sink_;
 };
 
-// EOL/EOL2 только idx 0–3; zone 1–999; part 0–99; debounce 50–5000; min_interval ≤ 3600;
+// EOL/EOL2 только idx 0–1 (GPIO4, GPIO6); zone 1–999; part 0–99; debounce 50–5000; min_interval ≤ 3600;
 // custom_code 100–999 для Custom. Вход Off допустим с любыми полями.
 bool validInputCfg(uint8_t idx, const InputCfg& c);
 

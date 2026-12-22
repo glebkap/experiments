@@ -19,7 +19,7 @@ test("defaultCfg is valid", () => {
   const c = defaultCfg(123);
   assert.equal(c.object, 123);
   assert.equal(c.base_id, 1);
-  assert.equal(c.inputs.length, 14);
+  assert.equal(c.inputs.length, 12);
   assert.deepEqual(validateCfg(c), { ok: true });
   assert.deepEqual(validateCfg({ ...c, base_id: 0 }), { ok: true });
   assert.deepEqual(validateCfg({ ...c, base_id: 255 }), { ok: true });
