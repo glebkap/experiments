@@ -42,18 +42,22 @@ services:
     networks:
       - internal
 
-  # Автообновление IP на DuckDNS каждые 5 минут (одного субдомена meshguard хватает для *.meshguard.duckdns.org)
+  # Автообновление IP на DuckDNS каждые 5 минут (опционально: при пустом DUCKDNS_TOKEN — для статического IP — спит)
   duckdns:
     image: alpine:3.20
     restart: unless-stopped
     environment:
       DUCKDNS_SUBDOMAIN: "${DUCKDNS_SUBDOMAIN:-meshguard}"
-      DUCKDNS_TOKEN: "${DUCKDNS_TOKEN:?Укажите DUCKDNS_TOKEN в deploy/.env}"
+      DUCKDNS_TOKEN: "${DUCKDNS_TOKEN:-}"
     command:
       - /bin/sh
       - -c
       - |
         set -u
+        if [ -z "$${DUCKDNS_TOKEN}" ] || [ "$${DUCKDNS_TOKEN}" = "CHANGE_ME_DUCKDNS_TOKEN" ]; then
+          echo "[duckdns] DUCKDNS_TOKEN not set; static IP mode (updater idle)."
+          exec sleep infinity
+        fi
         while :; do
           RES=$$(wget -qO- "https://www.duckdns.org/update?domains=$${DUCKDNS_SUBDOMAIN}&token=$${DUCKDNS_TOKEN}&ip=" 2>/dev/null || echo "ERR")
           echo "[duckdns] $$(date -u '+%Y-%m-%dT%H:%M:%SZ') update $${DUCKDNS_SUBDOMAIN}.duckdns.org -> $${RES}"

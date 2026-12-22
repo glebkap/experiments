@@ -23,8 +23,12 @@ set +a
 : "${BASE_DOMAIN:?BASE_DOMAIN не задан в .env}"
 : "${OBJECT_DOMAIN:?OBJECT_DOMAIN не задан в .env}"
 : "${ADMIN_DOMAIN:?ADMIN_DOMAIN не задан в .env}"
-: "${LETSENCRYPT_EMAIL:?LETSENCRYPT_EMAIL не задан в .env}"
 CERT_NAME="${CERT_NAME:-$BASE_DOMAIN}"
+
+EMAIL_ARGS=(--register-unsafely-without-email)
+if [[ -n "${LETSENCRYPT_EMAIL:-}" && "${LETSENCRYPT_EMAIL}" != "admin@example.com" ]]; then
+  EMAIL_ARGS=(--email "${LETSENCRYPT_EMAIL}")
+fi
 
 MODE="http"
 if [[ "${1:-}" == "--dns" ]]; then
@@ -37,11 +41,11 @@ echo "  - ${OBJECT_DOMAIN}"
 echo "  - ${ADMIN_DOMAIN}"
 
 if [[ "${MODE}" == "http" ]]; then
-  docker compose up -d backend nginx duckdns
+  docker compose up -d --build backend nginx duckdns
   docker compose run --rm --entrypoint certbot certbot certonly \
     --webroot -w /var/www/certbot \
     --cert-name "${CERT_NAME}" \
-    --email "${LETSENCRYPT_EMAIL}" \
+    "${EMAIL_ARGS[@]}" \
     --agree-tos --no-eff-email --non-interactive \
     -d "${BASE_DOMAIN}" \
     -d "${OBJECT_DOMAIN}" \
@@ -53,7 +57,7 @@ else
     infinityofspace/certbot_dns_duckdns:latest certonly \
     --non-interactive \
     --agree-tos --no-eff-email \
-    --email "${LETSENCRYPT_EMAIL}" \
+    "${EMAIL_ARGS[@]}" \
     --preferred-challenges dns \
     --authenticator dns-duckdns \
     --dns-duckdns-token "${DUCKDNS_TOKEN}" \
