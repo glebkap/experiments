@@ -48,14 +48,35 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
  private:
   bool allowPacketForward(const mesh::Packet* packet) override;
   int calcRxDelay(float score, uint32_t air_time) const override;
+  int getAGCResetInterval() const override;
   int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) override;
   void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel,
                        uint8_t* data, size_t len) override;
+
+  // Запомненный маршрут из последнего принятого пакета (в перевёрнутом виде — для sendDirect).
+  struct RouteCache {
+    bool valid = false;
+    uint8_t path_len = 0;         // кодировка MeshCore: ((hash_size - 1) << 6) | hop_count
+    uint8_t path[MAX_PATH_SIZE];  // развёрнутый обратный путь: от нашего ближайшего соседа к адресату
+  };
+  struct SidRoute {
+    bool used = false;
+    uint32_t sid = 0;
+    uint32_t stamp = 0;
+    RouteCache route{};
+  };
+  static constexpr size_t kSidRouteCap = 16;
+
+  static bool reversePacketPath(const mesh::Packet* pkt, RouteCache* out);
+  void saveSidRoute(uint32_t sid, const RouteCache& r);
+  const RouteCache* findSidRoute(uint32_t sid) const;
+  void dropSidRoute(uint32_t sid);
 
   mesh::GroupChannel ch_;
   TransportKey scope_;
   uint8_t path_hash_size_ = 1;
   int8_t tx_dbm_ = 14;
+  int8_t chip_tx_dbm_ = 2;
   sm::Rng* rng_ = nullptr;
   void (*cb_)(const uint8_t*, size_t, void*) = nullptr;
   void* ctx_ = nullptr;
@@ -64,9 +85,21 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   bool has_rx_ = false;
   uint32_t fast_retry_ms_ = 0;
   uint32_t nosess_seq_ = 0;
+  uint32_t hs2_tx_seq_ = 0;
+  uint32_t ack_tx_seq_ = 0;
   uint32_t ch_rx_count_ = 0;
   int16_t last_noise_dbm_ = 0;
   bool has_noise_ = false;
   bool ready_ = false;
   bool asleep_ = false;
+  // Маршруты:
+  // - rx_reply_route_: обратный путь входящего FLOOD-пакета (внутри onGroupDataRecv),
+  //   используется базой для DIRECT-ответа HS2/ACK и сохраняется в sid_routes_ при HS2/DATA.
+  // - obj_direct_: путь объекта к базе (учится из FLOOD HS2/ACK; сбрасывается после 2 неудач).
+  bool in_rx_reply_ = false;
+  RouteCache rx_reply_route_{};
+  SidRoute sid_routes_[kSidRouteCap]{};
+  uint32_t sid_route_clock_ = 0;
+  RouteCache obj_direct_{};
+  uint8_t obj_direct_fails_ = 0;
 };

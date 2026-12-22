@@ -13,16 +13,60 @@ namespace {
 
 constexpr char kChannelLabel[] = "SM1 channel";
 constexpr size_t kChannelSecret = 16;
-constexpr int8_t kMinTxDbm = -9;
+constexpr int8_t kMinChipTxDbm = -9;
+// На Heltec WiFi LoRa 32 V4 внешний PA (KCT8103L на V4.3 / GC1109 на V4.2) даёт ~12 дБ усиления:
+// по паспорту MeshCore variants/heltec_v4/platformio.ini 10 дБм на SX1262 -> ~22 дБм на антенне,
+// ~16 дБм на SX1262 -> ~28 дБм на антенне (паспортный максимум Heltec V4, без перегрузки PA).
+// В коде сети SMN1 хранится целевая мощность на антенне (дБм); пересчитываем её в мощность SX1262.
+constexpr int8_t kHeltecV4PaGainDb = 12;
+constexpr int8_t kMinTargetTxDbm = -9;
+constexpr int8_t kMaxTargetTxDbm = 28;
 #ifdef MAX_LORA_TX_POWER
-constexpr int8_t kMaxTxDbm = MAX_LORA_TX_POWER;
+constexpr int8_t kMaxChipTxDbm = MAX_LORA_TX_POWER;
 #else
-constexpr int8_t kMaxTxDbm = 22;
+constexpr int8_t kMaxChipTxDbm = 22;
 #endif
+// Периодический сброс AGC SX1262 (как в штатной MeshCore: предотвращает залипание AGC на помехах).
+constexpr int kAgcResetIntervalMs = 60000;
 // Наибольший запрос (DATA 115 Б -> 128 Б AES + 5 Б MeshCore) и ответ (HS2 58 Б -> 64 + 5 Б).
 constexpr int kMaxReqRaw = 136;
 constexpr int kMaxRespRaw = 72;
 constexpr uint32_t kRttMarginMs = 2000;
+// Задержка ответа базы (HS2 / ACK / NOSESS):
+// - Для FLOOD-ответов (включая 0-хоп) и HS2 выдерживаем базовую паузу (kBaseReplyMinDelayMs),
+//   чтобы ретрансляторы успели допередать входящую волну и вернуться на приём.
+constexpr uint32_t kBaseReplyMinDelayMs = 300;
+constexpr uint32_t kHs2JitterMs = 400;
+// После стольки подряд DATA/HS1 без нового входящего маршрута объект возвращается к FLOOD.
+constexpr uint8_t kDirectMaxFails = 2;
+
+int8_t targetToChipTxDbm(int8_t target_dbm, int8_t* effective_target_out) {
+  int8_t eff = target_dbm;
+  if (eff < kMinTargetTxDbm) eff = kMinTargetTxDbm;
+  if (eff > kMaxTargetTxDbm) eff = kMaxTargetTxDbm;
+  int16_t chip = (int16_t)eff - kHeltecV4PaGainDb;
+  if (chip < kMinChipTxDbm) chip = kMinChipTxDbm;
+  if (chip > kMaxChipTxDbm) chip = kMaxChipTxDbm;
+  if (effective_target_out != nullptr) *effective_target_out = eff;
+  return (int8_t)chip;
+}
+
+// Обёртка над radio.setRxBoostedGainMode / DIO2 / 0x8B5 (как в MeshCore SX126xReset.h).
+void reapplySx1262HeltecRxSettings(RADIO_CLASS& r) {
+#ifdef SX126X_DIO2_AS_RF_SWITCH
+  r.setDio2AsRfSwitch(SX126X_DIO2_AS_RF_SWITCH);
+#endif
+#ifdef SX126X_RX_BOOSTED_GAIN
+  r.setRxBoostedGainMode(SX126X_RX_BOOSTED_GAIN != 0);
+#endif
+#ifdef SX126X_REGISTER_PATCH
+  // Патч регистра 0x8B5 для Heltec V4 (см. MeshCore SX126xReset.h) — теряется после sleep().
+  uint8_t r_data = 0;
+  r.readRegister(0x8B5, &r_data, 1);
+  r_data |= 0x01;
+  r.writeRegister(0x8B5, &r_data, 1);
+#endif
+}
 
 // Объекты MeshCore, нужные Mesh. Глобальные, чтобы быть готовыми к вызову конструктора
 // MeshTransport (Dispatcher читает часы уже в конструкторе).
@@ -78,25 +122,92 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   path_hash_size_ = net.path_hash_size;
 
   mesh::Mesh::begin();
-  radio_driver.setParams(net.freq_khz / 1000.0f, net.bw_hz100 / 10.0f, net.sf, net.cr);
-  int8_t tx_dbm = net.tx_dbm;
-  if (tx_dbm < kMinTxDbm) tx_dbm = kMinTxDbm;
-  if (tx_dbm > kMaxTxDbm) tx_dbm = kMaxTxDbm;
-  tx_dbm_ = tx_dbm;
-  radio_driver.setTxPower(tx_dbm);
+  const float freq_mhz = net.freq_khz / 1000.0f;
+  radio_driver.setParams(freq_mhz, net.bw_hz100 / 10.0f, net.sf, net.cr);
+  // Гарантируем image-калибровку под реальную частоту сети (RadioLib пропускает её при |Δf| < 30 МГц)
+  // и повторно применяем Heltec V4 RX-настройки (DIO2 RF switch, boosted gain, патч 0x8B5).
+  radio.calibrateImage(freq_mhz);
+  reapplySx1262HeltecRxSettings(radio);
+  chip_tx_dbm_ = targetToChipTxDbm(net.tx_dbm, &tx_dbm_);
+  radio_driver.setTxPower(chip_tx_dbm_);
   int scope_extra = scope_.isNull() ? 0 : 4;   // transport_codes[2] (4 байта) при ROUTE_TYPE_TRANSPORT_FLOOD
   uint32_t rtt = radio_driver.getEstAirtimeFor(kMaxReqRaw + scope_extra) +
                  radio_driver.getEstAirtimeFor(kMaxRespRaw + scope_extra);
   fast_retry_ms_ = rtt + rtt / 2 + kRttMarginMs;
+  in_rx_reply_ = false;
+  rx_reply_route_.valid = false;
+  memset(sid_routes_, 0, sizeof sid_routes_);
+  sid_route_clock_ = 0;
+  obj_direct_.valid = false;
+  obj_direct_fails_ = 0;
   ready_ = true;
+  return true;
+}
+
+void MeshTransport::saveSidRoute(uint32_t sid, const RouteCache& r) {
+  if (!r.valid) return;
+  size_t slot = kSidRouteCap;
+  for (size_t i = 0; i < kSidRouteCap; i++) {
+    if (sid_routes_[i].used && sid_routes_[i].sid == sid) {
+      slot = i;
+      break;
+    }
+    if (!sid_routes_[i].used) {
+      if (slot == kSidRouteCap) slot = i;
+    } else if (slot == kSidRouteCap ||
+               (sid_routes_[slot].used &&
+                (int32_t)(sid_routes_[i].stamp - sid_routes_[slot].stamp) < 0)) {
+      slot = i;
+    }
+  }
+  sid_routes_[slot].used = true;
+  sid_routes_[slot].sid = sid;
+  sid_routes_[slot].stamp = ++sid_route_clock_;
+  sid_routes_[slot].route = r;
+}
+
+const MeshTransport::RouteCache* MeshTransport::findSidRoute(uint32_t sid) const {
+  for (size_t i = 0; i < kSidRouteCap; i++) {
+    if (sid_routes_[i].used && sid_routes_[i].sid == sid && sid_routes_[i].route.valid) {
+      return &sid_routes_[i].route;
+    }
+  }
+  return nullptr;
+}
+
+void MeshTransport::dropSidRoute(uint32_t sid) {
+  for (size_t i = 0; i < kSidRouteCap; i++) {
+    if (sid_routes_[i].used && sid_routes_[i].sid == sid) {
+      sid_routes_[i].used = false;
+      sid_routes_[i].route.valid = false;
+    }
+  }
+}
+
+bool MeshTransport::reversePacketPath(const mesh::Packet* pkt, RouteCache* out) {
+  if (pkt == nullptr || out == nullptr) return false;
+  out->valid = false;
+  if (!pkt->isRouteFlood()) return false;
+  uint8_t hops = pkt->getPathHashCount();
+  uint8_t hsz = pkt->getPathHashSize();
+  if (hops == 0 || hsz == 0 || hsz > 3) return false;
+  if ((size_t)hops * hsz > MAX_PATH_SIZE) return false;
+  // В FLOOD-пакете path хранится от отправителя к получателю: [H0, H1, ..., H(n-1)].
+  // Для DIRECT-ответа в обратную сторону порядок хопов переворачивается: [H(n-1), ..., H1, H0].
+  for (uint8_t i = 0; i < hops; i++) {
+    memcpy(&out->path[i * hsz], &pkt->path[(hops - 1u - i) * hsz], hsz);
+  }
+  out->path_len = (uint8_t)(((hsz - 1u) << 6) | (hops & 63u));
+  out->valid = true;
   return true;
 }
 
 bool MeshTransport::send(const uint8_t* frame, size_t n) {
   if (!ready_ || frame == nullptr || n == 0 || n > MAX_GROUP_DATA_LENGTH) return false;
   if (asleep_ && !setSleep(false)) return false;
+  const uint8_t ftype = frame[0];
   uint8_t padded[16];
-  if (frame[0] == sm::kNoSess && n == sm::kHdrLen + sm::kNoSessBody) {
+  if (ftype == sm::kNoSess && n == sm::kHdrLen + sm::kNoSessBody) {
     // NOSESS без счётчика: соль в хвосте того же блока AES не меняет длину пакета в эфире
     // и не даёт SimpleMeshTables::wasSeen() отбросить повторный NOSESS на тот же sid.
     static_assert(sm::kHdrLen + sm::kNoSessBody + 4 <= sizeof(padded), "NOSESS + seq помещаются в блок");
@@ -111,17 +222,79 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
   }
   mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_DATA, ch_, frame, n);
   if (pkt == nullptr) return false;
-  // При нескольких базовых в одной сети ответ HS2 отправляем со случайной задержкой 0..400 мс,
-  // чтобы их ответы на широковещательный HS1 не сталкивались одновременно в эфире.
+
+  // Задержка ответа базы (HS2 / ACK / NOSESS):
+  // - При нескольких базовых в сети добавляем случайный разброс 0..400 мс на HS2.
+  // - При ответе на FLOOD-кадр выдерживаем базовую паузу (kBaseReplyMinDelayMs = 300 мс,
+  //   как SERVER_RESPONSE_DELAY в MeshCore), чтобы ближайшие ретрансляторы успели
+  //   передать входящий кадр и снова перейти на приём.
   uint32_t delay_ms = 0;
-  if (frame[0] == sm::kHs2) {
-    uint8_t rnd[2];
-    if (rng_ != nullptr)
-      rng_->fill(rnd, sizeof rnd);
-    else
-      esp_fill_random(rnd, sizeof rnd);
-    delay_ms = (uint32_t)((unsigned)rnd[0] | ((unsigned)rnd[1] << 8)) % 401u;
+  if (ftype == sm::kHs2 || ftype == sm::kAck || ftype == sm::kNoSess) {
+    delay_ms = kBaseReplyMinDelayMs;
+    if (ftype == sm::kHs2) {
+      uint8_t rnd[2];
+      if (rng_ != nullptr)
+        rng_->fill(rnd, sizeof rnd);
+      else
+        esp_fill_random(rnd, sizeof rnd);
+      delay_ms += (uint32_t)((unsigned)rnd[0] | ((unsigned)rnd[1] << 8)) % (kHs2JitterMs + 1u);
+    }
   }
+
+  // 1) База, отвечая на принятый через ретрансляторы кадр:
+  //    - HS2 на FLOOD HS1: при наличии маршрута шлёт DIRECT по обратному пути (приоритет 0,
+  //      без коллизий flood-волны). Если ответ HS2 по DIRECT потерялся — объект повторит HS1,
+  //      поэтому на нечётных повторах пробуем DIRECT, а для надёжности (и для 0-хопа) — FLOOD.
+  //      Проще и надёжнее как в MeshCore: запоминаем маршрут по sid из DATA, а для HS2
+  //      (размер 70 Б) отправляем DIRECT если пришёл с хопами, а на повторный HS1 (в пределах
+  //      одного окна) — или всегда DIRECT? В MeshCore при потере DIRECT-ответа клиент при
+  //      повторе снова шлёт FLOOD. Если ретрансляторы асимметричны (прямой путь A->B есть,
+  //      обратный B->A не бьёт), чистый DIRECT на HS2 будет проигрывать FLOOD!
+  //      Поэтому: на HS2 чередуем DIRECT (1-я попытка) и FLOOD (2-я попытка), чтобы работать
+  //      и в плотной сети без коллизий, и при асимметричном канале!
+  if (in_rx_reply_ && (ftype == sm::kHs2 || ftype == sm::kAck || ftype == sm::kNoSess)) {
+    const RouteCache* direct = nullptr;
+    if (rx_reply_route_.valid) {
+      direct = &rx_reply_route_;
+      if (ftype == sm::kAck && n >= sm::kHdrLen + 4) {
+        saveSidRoute(sm::getU32(frame + sm::kHdrLen), rx_reply_route_);
+      }
+    } else if (ftype == sm::kAck && n >= sm::kHdrLen + 4) {
+      direct = findSidRoute(sm::getU32(frame + sm::kHdrLen));
+    }
+    if (ftype == sm::kNoSess && n >= sm::kHdrLen + 4) {
+      dropSidRoute(sm::getU32(frame + sm::kHdrLen));
+    }
+    bool use_direct = (direct != nullptr && direct->valid);
+    if (use_direct && ftype == sm::kHs2) {
+      hs2_tx_seq_++;
+      if ((hs2_tx_seq_ & 1u) == 0u) use_direct = false;  // чётный HS2 идёт FLOOD (страховка асимметрии)
+    } else if (use_direct && ftype == sm::kAck) {
+      ack_tx_seq_++;
+      if ((ack_tx_seq_ & 1u) == 0u) use_direct = false;  // чётный ACK идёт FLOOD (страховка асимметрии)
+    }
+    if (use_direct) {
+      sendDirect(pkt, direct->path, direct->path_len, delay_ms);
+      return true;
+    }
+  }
+
+  // 2) Объектовый прибор: HS1 всегда идёт FLOOD (поиск маршрута / ретрансляторов / базы);
+  //    DATA пробует выученный DIRECT-маршрут из HS2/ACK, а после kDirectMaxFails попыток
+  //    без ответа сбрасывает маршрут и переключается на FLOOD.
+  if (ftype == sm::kHs1) {
+    obj_direct_.valid = false;
+    obj_direct_fails_ = 0;
+  } else if (ftype == sm::kData && obj_direct_.valid) {
+    if (obj_direct_fails_ < kDirectMaxFails) {
+      obj_direct_fails_++;
+      sendDirect(pkt, obj_direct_.path, obj_direct_.path_len, delay_ms);
+      return true;
+    }
+    obj_direct_.valid = false;
+    obj_direct_fails_ = 0;
+  }
+
   if (scope_.isNull()) {
     sendFlood(pkt, delay_ms, path_hash_size_);
   } else {
@@ -175,12 +348,13 @@ bool MeshTransport::setSleep(bool sleep) {
     asleep_ = true;
     return true;
   }
+  // Пробуждение из warm sleep: восстанавливаем все RX-настройки SX1262 (как в MeshCore SX126xReset.h),
+  // включая DIO2 RF switch, boosted gain и Heltec V4 патч регистра 0x8B5, которые сбрасываются
+  // после radio.sleep(true).
   board.loRaFEMControl.setRxModeEnable();
-  if (radio.standby() != RADIOLIB_ERR_NONE) return false;
+  if (radio.standby(RADIOLIB_SX126X_STANDBY_RC, true) != RADIOLIB_ERR_NONE) return false;
   delay(2);   // стабилизация FEM и TCXO перед переходом в RX/TX
-#ifdef SX126X_RX_BOOSTED_GAIN
-  radio.setRxBoostedGainMode(true);
-#endif
+  reapplySx1262HeltecRxSettings(radio);
   if (radio.startReceive() != RADIOLIB_ERR_NONE) return false;
   asleep_ = false;
   return true;
@@ -202,6 +376,8 @@ bool MeshTransport::allowPacketForward(const mesh::Packet*) { return false; }
 // Оконечный прибор, не ретранслятор: задержка приёма MeshCore (до 6× airtime на слабом SNR) не нужна.
 int MeshTransport::calcRxDelay(float, uint32_t) const { return 0; }
 
+int MeshTransport::getAGCResetInterval() const { return kAgcResetIntervalMs; }
+
 int MeshTransport::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[],
                                         int max_matches) {
   if (max_matches < 1 || hash[0] != ch_.hash[0]) return 0;
@@ -209,7 +385,7 @@ int MeshTransport::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel 
   return 1;
 }
 
-void MeshTransport::onGroupDataRecv(mesh::Packet*, uint8_t type, const mesh::GroupChannel&,
+void MeshTransport::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel&,
                                     uint8_t* data, size_t len) {
   if (type != PAYLOAD_TYPE_GRP_DATA) return;
   rssi_ = (int16_t)radio_driver.getLastRSSI();
@@ -217,7 +393,28 @@ void MeshTransport::onGroupDataRecv(mesh::Packet*, uint8_t type, const mesh::Gro
   snr_db10_ = (int16_t)(snr >= 0.0f ? (snr * 10.0f + 0.5f) : (snr * 10.0f - 0.5f));
   has_rx_ = true;
   ch_rx_count_++;
+  if (len > 0 && (data[0] == sm::kHs2 || data[0] == sm::kAck)) {
+    // Если ответ от базы пришёл через ретрансляторы по FLOOD — запоминаем обратный путь;
+    // если пришёл по DIRECT — текущий маршрут живой, сбрасываем счётчик неудач.
+    if (packet != nullptr && packet->isRouteFlood()) {
+      RouteCache learned{};
+      if (reversePacketPath(packet, &learned)) {
+        obj_direct_ = learned;
+        obj_direct_fails_ = 0;
+      } else {
+        obj_direct_.valid = false;
+        obj_direct_fails_ = 0;
+      }
+    } else {
+      obj_direct_fails_ = 0;
+    }
+  }
+  in_rx_reply_ = true;
+  rx_reply_route_.valid = false;
+  if (packet != nullptr) reversePacketPath(packet, &rx_reply_route_);
   if (cb_ != nullptr) cb_(data, len, ctx_);
+  in_rx_reply_ = false;
+  rx_reply_route_.valid = false;
 }
 
 sm::RadioDiag MeshTransport::diag() const {
