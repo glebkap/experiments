@@ -68,6 +68,7 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   static constexpr size_t kSidRouteCap = 16;
 
   static bool reversePacketPath(const mesh::Packet* pkt, RouteCache* out);
+  static bool extractEmbeddedRoute(const uint8_t* data, size_t len, RouteCache* out);
   void saveSidRoute(uint32_t sid, const RouteCache& r);
   const RouteCache* findSidRoute(uint32_t sid) const;
   void dropSidRoute(uint32_t sid);
@@ -93,11 +94,14 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   bool ready_ = false;
   bool asleep_ = false;
   // Маршруты:
-  // - rx_reply_route_: обратный путь входящего FLOOD-пакета (внутри onGroupDataRecv),
-  //   используется базой для DIRECT-ответа HS2/ACK и сохраняется в sid_routes_ при HS2/DATA.
-  // - obj_direct_: путь объекта к базе (учится из FLOOD HS2/ACK; сбрасывается после 2 неудач).
+  // - rx_reply_route_: обратный путь входящего FLOOD-пакета (база -> объект);
+  // - rx_fwd_route_: прямой путь входящего FLOOD-пакета (объект -> база), встраивается
+  //   в хвост HS2/ACK (по аналогии с createPathReturn в MeshCore), чтобы объект выучил
+  //   DIRECT-маршрут до базы даже когда HS2/ACK пришёл по DIRECT!
+  // - obj_direct_: путь объекта к базе (учится из хвоста или FLOOD HS2/ACK; сбрасывается после 2 неудач).
   bool in_rx_reply_ = false;
   RouteCache rx_reply_route_{};
+  RouteCache rx_fwd_route_{};
   SidRoute sid_routes_[kSidRouteCap]{};
   uint32_t sid_route_clock_ = 0;
   RouteCache obj_direct_{};

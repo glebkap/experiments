@@ -14,11 +14,14 @@ namespace {
 constexpr char kChannelLabel[] = "SM1 channel";
 constexpr size_t kChannelSecret = 16;
 constexpr int8_t kMinChipTxDbm = -9;
-// На Heltec WiFi LoRa 32 V4 внешний PA (KCT8103L на V4.3 / GC1109 на V4.2) даёт ~12 дБ усиления:
-// по паспорту MeshCore variants/heltec_v4/platformio.ini 10 дБм на SX1262 -> ~22 дБм на антенне,
-// ~16 дБм на SX1262 -> ~28 дБм на антенне (паспортный максимум Heltec V4, без перегрузки PA).
+// На Heltec WiFi LoRa 32 V4 внешний PA (KCT8103L на V4.3 / GC1109 на V4.2) имеет нелинейную
+// характеристику (см. MeshCore docs/faq.md §7.7):
+//   - линейная зона (target <= 22 дБм): 10 дБм на SX1262 -> ~22 дБм на антенне (усиление +12 дБ);
+//   - зона компрессии (22 < target <= 28 дБм): 10..22 дБм на SX1262 -> ~22..28 дБм на антенне
+//     (27 дБм -> 20 дБм на SX1262, 28 дБм -> 22 дБм на SX1262 — полный паспортный максимум V4).
 // В коде сети SMN1 хранится целевая мощность на антенне (дБм); пересчитываем её в мощность SX1262.
 constexpr int8_t kHeltecV4PaGainDb = 12;
+constexpr int8_t kHeltecV4LinearMaxDbm = 22;
 constexpr int8_t kMinTargetTxDbm = -9;
 constexpr int8_t kMaxTargetTxDbm = 28;
 #ifdef MAX_LORA_TX_POWER
@@ -26,8 +29,9 @@ constexpr int8_t kMaxChipTxDbm = MAX_LORA_TX_POWER;
 #else
 constexpr int8_t kMaxChipTxDbm = 22;
 #endif
-// Периодический сброс AGC SX1262 (как в штатной MeshCore: предотвращает залипание AGC на помехах).
-constexpr int kAgcResetIntervalMs = 60000;
+// Периодический сброс AGC SX1262 раз в 8 с (MeshCore FAQ §3.7 рекомендует шаг 4..8 с против
+// «глухоты» при сильных помехах рядом с частотой; не прерывает идущий приём пакета).
+constexpr int kAgcResetIntervalMs = 8000;
 // Наибольший запрос (DATA 115 Б -> 128 Б AES + 5 Б MeshCore) и ответ (HS2 58 Б -> 64 + 5 Б).
 constexpr int kMaxReqRaw = 136;
 constexpr int kMaxRespRaw = 72;
@@ -44,12 +48,25 @@ int8_t targetToChipTxDbm(int8_t target_dbm, int8_t* effective_target_out) {
   int8_t eff = target_dbm;
   if (eff < kMinTargetTxDbm) eff = kMinTargetTxDbm;
   if (eff > kMaxTargetTxDbm) eff = kMaxTargetTxDbm;
-  int16_t chip = (int16_t)eff - kHeltecV4PaGainDb;
+  int16_t chip;
+  if (eff <= kHeltecV4LinearMaxDbm) {
+    chip = (int16_t)eff - kHeltecV4PaGainDb;
+  } else {
+    // 22..28 дБм на антенне -> 10..22 дБм на SX1262 (шаг 2 дБ на чипе на 1 дБ на антенне).
+    chip = (int16_t)(kHeltecV4LinearMaxDbm - kHeltecV4PaGainDb) +
+           (int16_t)(eff - kHeltecV4LinearMaxDbm) * 2;
+  }
   if (chip < kMinChipTxDbm) chip = kMinChipTxDbm;
   if (chip > kMaxChipTxDbm) chip = kMaxChipTxDbm;
   if (effective_target_out != nullptr) *effective_target_out = eff;
   return (int8_t)chip;
 }
+
+// Маркер встроенного обратного маршрута в хвосте GRP_DATA после SM-кадра HS2/ACK
+// (обратно совместим: sm::parseFrame() читает только kHdrLen + frame[1] байт и хвост игнорирует).
+// Формат хвоста: [0x50 ('P')][0x52 ('R')][path_len][path[hop_count * hash_size]]
+constexpr uint8_t kRouteTag0 = 0x50;
+constexpr uint8_t kRouteTag1 = 0x52;
 
 // Обёртка над radio.setRxBoostedGainMode / DIO2 / 0x8B5 (как в MeshCore SX126xReset.h).
 void reapplySx1262HeltecRxSettings(RADIO_CLASS& r) {
@@ -136,6 +153,7 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   fast_retry_ms_ = rtt + rtt / 2 + kRttMarginMs;
   in_rx_reply_ = false;
   rx_reply_route_.valid = false;
+  rx_fwd_route_.valid = false;
   memset(sid_routes_, 0, sizeof sid_routes_);
   sid_route_clock_ = 0;
   obj_direct_.valid = false;
@@ -202,23 +220,59 @@ bool MeshTransport::reversePacketPath(const mesh::Packet* pkt, RouteCache* out) 
   return true;
 }
 
+bool MeshTransport::extractEmbeddedRoute(const uint8_t* data, size_t len, RouteCache* out) {
+  if (data == nullptr || out == nullptr || len < sm::kHdrLen) return false;
+  out->valid = false;
+  const uint8_t ftype = data[0];
+  if (ftype != sm::kHs2 && ftype != sm::kAck) return false;
+  size_t flen = sm::kHdrLen + (size_t)data[1];
+  if (flen + 3 > len) return false;
+  if (data[flen] != kRouteTag0 || data[flen + 1] != kRouteTag1) return false;
+  uint8_t plen = data[flen + 2];
+  if (!mesh::Packet::isValidPathLen(plen)) return false;
+  uint8_t hsz = (plen >> 6) + 1u;
+  uint8_t hops = plen & 63u;
+  size_t blen = (size_t)hops * hsz;
+  if (hops == 0 || blen > MAX_PATH_SIZE || flen + 3 + blen > len) return false;
+  out->path_len = plen;
+  memcpy(out->path, data + flen + 3, blen);
+  out->valid = true;
+  return true;
+}
+
 bool MeshTransport::send(const uint8_t* frame, size_t n) {
   if (!ready_ || frame == nullptr || n == 0 || n > MAX_GROUP_DATA_LENGTH) return false;
   if (asleep_ && !setSleep(false)) return false;
   const uint8_t ftype = frame[0];
-  uint8_t padded[16];
+  uint8_t wire[MAX_GROUP_DATA_LENGTH];
   if (ftype == sm::kNoSess && n == sm::kHdrLen + sm::kNoSessBody) {
     // NOSESS без счётчика: соль в хвосте того же блока AES не меняет длину пакета в эфире
     // и не даёт SimpleMeshTables::wasSeen() отбросить повторный NOSESS на тот же sid.
-    static_assert(sm::kHdrLen + sm::kNoSessBody + 4 <= sizeof(padded), "NOSESS + seq помещаются в блок");
-    memcpy(padded, frame, n);
-    sm::putU32(padded + n, ++nosess_seq_);
+    static_assert(sm::kHdrLen + sm::kNoSessBody + 4 <= 16, "NOSESS + seq помещаются в блок");
+    memcpy(wire, frame, n);
+    sm::putU32(wire + n, ++nosess_seq_);
     if (rng_ != nullptr)
-      rng_->fill(padded + n + 4, sizeof(padded) - n - 4);
+      rng_->fill(wire + n + 4, 16 - n - 4);
     else
-      esp_fill_random(padded + n + 4, sizeof(padded) - n - 4);
-    frame = padded;
-    n = sizeof(padded);
+      esp_fill_random(wire + n + 4, 16 - n - 4);
+    frame = wire;
+    n = 16;
+  } else if (in_rx_reply_ && rx_fwd_route_.valid && (ftype == sm::kHs2 || ftype == sm::kAck)) {
+    // По аналогии с MeshCore createPathReturn(): вкладываем прямой путь (объект -> база)
+    // в хвост зашифрованного GRP_DATA после SM-кадра HS2/ACK, чтобы объект выучил
+    // DIRECT-маршрут до базы даже когда сам HS2/ACK пришёл по DIRECT (с path_len == 0).
+    uint8_t hsz = (rx_fwd_route_.path_len >> 6) + 1u;
+    uint8_t hops = rx_fwd_route_.path_len & 63u;
+    size_t blen = (size_t)hops * hsz;
+    if (hops > 0 && n + 3 + blen <= MAX_GROUP_DATA_LENGTH) {
+      memcpy(wire, frame, n);
+      wire[n] = kRouteTag0;
+      wire[n + 1] = kRouteTag1;
+      wire[n + 2] = rx_fwd_route_.path_len;
+      memcpy(wire + n + 3, rx_fwd_route_.path, blen);
+      frame = wire;
+      n = n + 3 + blen;
+    }
   }
   mesh::Packet* pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_DATA, ch_, frame, n);
   if (pkt == nullptr) return false;
@@ -394,10 +448,15 @@ void MeshTransport::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const me
   has_rx_ = true;
   ch_rx_count_++;
   if (len > 0 && (data[0] == sm::kHs2 || data[0] == sm::kAck)) {
-    // Если ответ от базы пришёл через ретрансляторы по FLOOD — запоминаем обратный путь;
-    // если пришёл по DIRECT — текущий маршрут живой, сбрасываем счётчик неудач.
-    if (packet != nullptr && packet->isRouteFlood()) {
-      RouteCache learned{};
+    // Приоритет 1: встроенный путь из хвоста HS2/ACK (точный путь объект -> база, переданный
+    // базой по аналогии с MeshCore createPathReturn — работает даже когда HS2/ACK пришёл по DIRECT).
+    // Приоритет 2: перевёрнутый путь входящего FLOOD HS2/ACK.
+    // Приоритет 3: если пришёл DIRECT без встроенного пути — текущий маршрут подтверждён.
+    RouteCache learned{};
+    if (extractEmbeddedRoute(data, len, &learned)) {
+      obj_direct_ = learned;
+      obj_direct_fails_ = 0;
+    } else if (packet != nullptr && packet->isRouteFlood()) {
       if (reversePacketPath(packet, &learned)) {
         obj_direct_ = learned;
         obj_direct_fails_ = 0;
@@ -411,10 +470,23 @@ void MeshTransport::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const me
   }
   in_rx_reply_ = true;
   rx_reply_route_.valid = false;
-  if (packet != nullptr) reversePacketPath(packet, &rx_reply_route_);
+  rx_fwd_route_.valid = false;
+  if (packet != nullptr && reversePacketPath(packet, &rx_reply_route_)) {
+    // Сохраняем и прямой путь (объект -> база) из входящего FLOOD-пакета, чтобы встроить его
+    // в ответ HS2/ACK.
+    uint8_t hsz = packet->getPathHashSize();
+    uint8_t hops = packet->getPathHashCount();
+    size_t blen = (size_t)hops * hsz;
+    if (hops > 0 && blen <= MAX_PATH_SIZE) {
+      rx_fwd_route_.path_len = (uint8_t)(((hsz - 1u) << 6) | (hops & 63u));
+      memcpy(rx_fwd_route_.path, packet->path, blen);
+      rx_fwd_route_.valid = true;
+    }
+  }
   if (cb_ != nullptr) cb_(data, len, ctx_);
   in_rx_reply_ = false;
   rx_reply_route_.valid = false;
+  rx_fwd_route_.valid = false;
 }
 
 sm::RadioDiag MeshTransport::diag() const {
