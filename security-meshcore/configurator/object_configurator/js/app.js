@@ -1400,7 +1400,7 @@ async function provisionBaseDevice() {
     updateBaseUI("Настроен (режим Sur-Gard)", "badge-ok");
     showBaseOk(
       `Базовый прибор настроен (ID=${baseId}, приёмник RR=${String(rr).padStart(2, "0")}, линия L=${line}, ${summaryNet ? formatNetSummary(summaryNet) : formatTxPowerLabel(txDbm)}) и перезапустился в режим Sur-Gard. ` +
-      `Подключите его по USB к ПК с Центром охраны (источник Sur-Gard, 38400 7E1).`
+      `Подключите его по USB к ПК с Центром охраны (источник Sur-Gard, 115200 8N1).`
     );
   } catch (e) {
     showBaseError(`Ошибка настройки базового: ${e.message || e}`);

@@ -171,8 +171,8 @@ test("base_configurator and object_configurator are independent, have no downloa
   assert.match(baseHtml, /id="base-id"[^>]*value="1"/);
   assert.match(baseHtml, /id="base-tx"/);
   assert.match(baseHtml, /id="nn-tx"/);
-  assert.match(baseHtml, /38400 7E1/);
-  assert.doesNotMatch(baseHtml, /115200 8N1/);
+  assert.match(baseHtml, /115200 8N1/);
+  assert.doesNotMatch(baseHtml, /38400 7E1/);
   assert.match(baseHtml, /id="base-flash-erase"/);
   assert.doesNotMatch(baseHtml, /id="base-flash-erase"[^>]*checked/);
   assert.match(baseHtml, /id="base-manual-addr"[^>]*value="0x0"/);
