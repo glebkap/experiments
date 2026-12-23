@@ -242,6 +242,42 @@ export class DeviceSerial {
     return next;
   }
 
+  async hardReset() {
+    if (!this.isOpen || !this.port) {
+      throw new Error("Порт не открыт");
+    }
+    if (typeof this.port.setSignals !== "function") {
+      throw new Error("Браузер или драйвер порта не поддерживает управление DTR/RTS для аппаратного сброса");
+    }
+    const port = this.port;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const run = async () => {
+      if (!this.isOpen || this.port !== port) {
+        throw new Error("Порт не открыт");
+      }
+      // На встроенном USB-Serial/JTAG ESP32-S3 переход DTR=1,RTS=0 -> DTR=0,RTS=1 включает
+      // DOWNLOAD-режим (IO0=LOW), а Windows usbser.sys меняет DTR и RTS раздельными запросами.
+      // Поэтому строгий порядок без гонок: RTS=0 -> DTR=0 -> 50ms -> RTS=1 (150ms CHIP_RESET) ->
+      // RTS=0 (выход в SPI_FAST_FLASH_BOOT) -> 50ms -> DTR=1 -> RTS=1 (рабочее состояние).
+      await port.setSignals({ requestToSend: false });
+      await sleep(10);
+      await port.setSignals({ dataTerminalReady: false });
+      await sleep(50);
+      await port.setSignals({ requestToSend: true });
+      await sleep(150);
+      await port.setSignals({ requestToSend: false });
+      await sleep(50);
+      await port.setSignals({ dataTerminalReady: true });
+      await sleep(10);
+      await port.setSignals({ requestToSend: true });
+      this._rxBuf = "";
+      this._decoder = new TextDecoder("utf-8", { fatal: false });
+    };
+    const next = this._queue.then(run, run);
+    this._queue = next.catch(() => {});
+    return next;
+  }
+
   async waitForInfo(timeoutMs = 15000, pollIntervalMs = 500) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {

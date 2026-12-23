@@ -284,6 +284,7 @@ function setupObjectTab() {
 
   $("btn-obj-connect").addEventListener("click", () => connectObject(false));
   $("btn-obj-connect-all").addEventListener("click", () => connectObject(true));
+  $("btn-obj-reboot")?.addEventListener("click", rebootObjectDevice);
   $("btn-obj-disconnect").addEventListener("click", disconnectObject);
 
   $("btn-obj-flash").addEventListener("click", () => flashObjectFromBundle());
@@ -323,6 +324,7 @@ function updateObjectConnectionUI(text, badgeClass) {
   badge.className = `badge ${badgeClass}`;
   const connected = appState.objSerial.isOpen;
   $("btn-obj-disconnect").classList.toggle("hidden", !connected);
+  if ($("btn-obj-reboot")) $("btn-obj-reboot").classList.toggle("hidden", !connected && !appState.objPort);
   $("obj-device-status").classList.toggle("hidden", !connected);
   updateObjectButtons();
 }
@@ -334,6 +336,7 @@ function updateObjectButtons() {
   $("btn-obj-connect").disabled = busy;
   $("btn-obj-connect-all").disabled = busy;
   $("btn-obj-disconnect").disabled = busy;
+  if ($("btn-obj-reboot")) $("btn-obj-reboot").disabled = busy || (!appState.objSerial.isOpen && !appState.objPort);
   $("btn-obj-flash").disabled = busy;
   $("btn-obj-flash-manual").disabled = busy;
   if ($("btn-obj-erase-flash")) $("btn-obj-erase-flash").disabled = busy;
@@ -371,6 +374,43 @@ async function disconnectObject() {
   clearLiveCells();
   updateObjectConnectionUI("Не подключено", "badge-muted");
   $("obj-wrong-fw").classList.add("hidden");
+}
+
+async function rebootObjectDevice() {
+  if (appState.objBusy) return;
+  const port = appState.objPort;
+  if (!port) return;
+  clearObjectAlerts();
+  appState.objBusy = true;
+  stopObjectPolling();
+  updateObjectConnectionUI("Перезагрузка…", "badge-warn");
+  try {
+    if (!appState.objSerial.isOpen) {
+      await appState.objSerial.open(port);
+    }
+    await appState.objSerial.hardReset();
+    // Закрываем и заново открываем порт после аппаратного сброса, как при физическом переподключении USB.
+    await appState.objSerial.close();
+    await new Promise((res) => setTimeout(res, 1200));
+    await appState.objSerial.open(port);
+    updateObjectConnectionUI("Подключено", "badge-ok");
+    try {
+      await appState.objSerial.waitForInfo(10000);
+    } catch {
+      // probeObjectDevice покажет статус, если прошивка не ответила
+    }
+    await probeObjectDevice();
+    showObjOk("Устройство аппаратно перезагружено и подключено заново.");
+  } catch (e) {
+    showObjError(`Ошибка перезагрузки: ${e.message || e}`);
+    updateObjectConnectionUI(
+      appState.objSerial.isOpen ? "Подключено" : "Не подключено",
+      appState.objSerial.isOpen ? "badge-ok" : "badge-warn"
+    );
+  } finally {
+    appState.objBusy = false;
+    updateObjectButtons();
+  }
 }
 
 async function probeObjectDevice() {
@@ -1007,6 +1047,7 @@ function setupBaseTab() {
 
   $("btn-base-connect").addEventListener("click", () => connectBase(false));
   $("btn-base-connect-all").addEventListener("click", () => connectBase(true));
+  $("btn-base-reboot")?.addEventListener("click", rebootBaseDevice);
   $("btn-base-disconnect").addEventListener("click", disconnectBase);
 
   $("btn-base-flash").addEventListener("click", flashBaseFromBundle);
@@ -1050,10 +1091,13 @@ function updateBaseUI(text, badgeClass) {
   badge.className = `badge ${badgeClass}`;
   appState.baseBadgeClass = badgeClass;
   const busy = appState.baseBusy;
+  const hasPort = appState.baseSerial.isOpen || Boolean(appState.basePort);
   $("btn-base-disconnect").classList.toggle("hidden", !appState.baseSerial.isOpen);
+  if ($("btn-base-reboot")) $("btn-base-reboot").classList.toggle("hidden", !hasPort);
   $("btn-base-connect").disabled = busy;
   $("btn-base-connect-all").disabled = busy;
   $("btn-base-disconnect").disabled = busy;
+  if ($("btn-base-reboot")) $("btn-base-reboot").disabled = busy || !hasPort;
   $("btn-base-flash").disabled = busy;
   $("btn-base-flash-manual").disabled = busy;
   const canProvision =
@@ -1089,6 +1133,49 @@ async function disconnectBase() {
   appState.basePort = null;
   appState.baseInfo = null;
   updateBaseUI("Не подключено", "badge-muted");
+}
+
+async function rebootBaseDevice() {
+  if (appState.baseBusy) return;
+  const port = appState.basePort;
+  if (!port) return;
+  clearBaseAlerts();
+  appState.baseBusy = true;
+  updateBaseUI("Перезагрузка…", "badge-warn");
+  try {
+    if (!appState.baseSerial.isOpen) {
+      await appState.baseSerial.open(port);
+    }
+    await appState.baseSerial.hardReset();
+    await appState.baseSerial.close();
+    await new Promise((res) => setTimeout(res, 1200));
+    await appState.baseSerial.open(port);
+    let gotInfo = false;
+    try {
+      await appState.baseSerial.waitForInfo(5000);
+      gotInfo = true;
+    } catch {
+      // Настроенная база после аппаратного сброса стартует сразу в режиме Sur-Gard (JSON нет).
+    }
+    if (gotInfo) {
+      await probeBaseDevice();
+      showBaseOk("Устройство аппаратно перезагружено и подключено заново.");
+    } else {
+      await appState.baseSerial.close();
+      appState.baseInfo = null;
+      updateBaseUI("Перезагружен (режим Sur-Gard)", "badge-ok");
+      showBaseOk("Базовый прибор аппаратно перезагружен (работает в режиме Sur-Gard).");
+    }
+  } catch (e) {
+    showBaseError(`Ошибка перезагрузки: ${e.message || e}`);
+    updateBaseUI(
+      appState.baseSerial.isOpen ? "Подключено" : "Не подключено",
+      appState.baseSerial.isOpen ? "badge-ok" : "badge-warn"
+    );
+  } finally {
+    appState.baseBusy = false;
+    updateBaseUI($("base-conn-badge").textContent, appState.baseBadgeClass);
+  }
 }
 
 async function probeBaseDevice() {

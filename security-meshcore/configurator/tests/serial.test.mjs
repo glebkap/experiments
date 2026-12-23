@@ -139,3 +139,27 @@ test("DeviceSerial handles clean stream EOF as disconnect and rejects stale repl
   assert.equal(disconnected, true);
   assert.equal(dev.isOpen, false);
 });
+
+test("DeviceSerial.hardReset pulses RTS cleanly with DTR low and restores DTR/RTS high", async () => {
+  const port = makeFakePort(() => {});
+  const dev = new DeviceSerial();
+  await dev.open(port);
+  port.signals.length = 0;
+
+  await dev.hardReset();
+
+  assert.deepEqual(port.signals, [
+    { requestToSend: false },
+    { dataTerminalReady: false },
+    { requestToSend: true },
+    { requestToSend: false },
+    { dataTerminalReady: true },
+    { requestToSend: true },
+  ]);
+  await dev.close();
+});
+
+test("DeviceSerial.hardReset rejects when port is closed", async () => {
+  const dev = new DeviceSerial();
+  await assert.rejects(() => dev.hardReset(), /Порт не открыт/);
+});
