@@ -2,12 +2,28 @@
 
 #include <esp_system.h>
 #include <frames.h>
+#include <helpers/AdvertDataHelpers.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StaticPoolPacketManager.h>
 #include <monocypher.h>
 #include <string.h>
 #include <target.h>
+
+// На Heltec V4 (HeltecV4Board.cpp) onBeforeTransmit() жёстко включает белый светодиод
+// P_LORA_TX_LED (GPIO35) на всю длительность передачи. Переопределяем слабый Arduino
+// digitalWrite() на уровне линковки (esp32-hal-gpio.c: __attribute__((weak, alias("__digitalWrite")))),
+// чтобы подавить яркую вспышку светодиода TX без правки внешней библиотеки MeshCore.
+#ifdef P_LORA_TX_LED
+extern "C" void __digitalWrite(uint8_t pin, uint8_t val);
+extern "C" void ARDUINO_ISR_ATTR digitalWrite(uint8_t pin, uint8_t val) {
+  if (pin == P_LORA_TX_LED) {
+    __digitalWrite(pin, LOW);
+    return;
+  }
+  __digitalWrite(pin, val);
+}
+#endif
 
 namespace {
 
@@ -171,8 +187,21 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   memset(last_rx_path_, 0, sizeof last_rx_path_);
   last_rx_frame_type_ = 0;
   last_rx_len_ = 0;
+  repeaters_.clear();
+  last_rx_recovery_ms_ = 0;
+  err_flags_set_ms_ = 0;
   ready_ = true;
   return true;
+}
+
+void MeshTransport::setTxPowerDbm(int8_t target_dbm) {
+  int8_t eff = tx_dbm_;
+  int8_t chip = targetToChipTxDbm(target_dbm, &eff);
+  tx_dbm_ = eff;
+  chip_tx_dbm_ = chip;
+  if (ready_ && !asleep_) {
+    radio_driver.setTxPower(chip_tx_dbm_);
+  }
 }
 
 void MeshTransport::saveSidRoute(uint32_t sid, const RouteCache& r) {
@@ -376,6 +405,32 @@ bool MeshTransport::send(const uint8_t* frame, size_t n) {
 void MeshTransport::loop() {
   if (!ready_ || asleep_) return;
   mesh::Mesh::loop();
+  uint32_t now = millis();
+  // Автовосстановление при E04 (ERR_EVENT_STARTRX_TIMEOUT): если Dispatcher зафиксировал,
+  // что радио не в RX > 8 с, принудительно переводим SX1262 + FEM в приём и сбрасываем
+  // зависший флаг после подтверждённого возврата в RX (чтобы E04 не висел вечно).
+  if ((_err_flags & ERR_EVENT_STARTRX_TIMEOUT) != 0) {
+    if (err_flags_set_ms_ == 0) err_flags_set_ms_ = now;
+    if (!radio_driver.isInRecvMode() && (uint32_t)(now - last_rx_recovery_ms_) >= 5000u) {
+      last_rx_recovery_ms_ = now;
+      board.loRaFEMControl.setRxModeEnable();
+      radio_driver.resetAGC();
+      reapplySx1262HeltecRxSettings(radio);
+      radio_driver.setTxPower(chip_tx_dbm_);
+      mesh::Mesh::loop();
+    } else if (radio_driver.isInRecvMode() && (uint32_t)(now - err_flags_set_ms_) >= 5000u) {
+      _err_flags &= (uint16_t)~ERR_EVENT_STARTRX_TIMEOUT;
+      err_flags_set_ms_ = 0;
+    }
+  } else if (_err_flags != 0) {
+    if (err_flags_set_ms_ == 0) err_flags_set_ms_ = now;
+    else if ((uint32_t)(now - err_flags_set_ms_) >= 30000u) {
+      _err_flags = 0;
+      err_flags_set_ms_ = 0;
+    }
+  } else {
+    err_flags_set_ms_ = 0;
+  }
   int nf = radio_driver.getNoiseFloor();
   if (nf < 0) {
     last_noise_dbm_ = (int16_t)nf;
@@ -422,8 +477,14 @@ bool MeshTransport::setSleep(bool sleep) {
   if (radio.standby(RADIOLIB_SX126X_STANDBY_RC, true) != RADIOLIB_ERR_NONE) return false;
   delay(2);   // стабилизация FEM и TCXO перед переходом в RX/TX
   reapplySx1262HeltecRxSettings(radio);
+  radio_driver.setTxPower(chip_tx_dbm_);
+  // После пробуждения синхронизируем состояние RadioLibWrapper, чтобы Dispatcher::loop()
+  // не счёл время сна за простой вне RX (ложный ERR_EVENT_STARTRX_TIMEOUT / E04).
+  radio_driver.resetAGC();
   if (radio.startReceive() != RADIOLIB_ERR_NONE) return false;
   asleep_ = false;
+  mesh::Mesh::loop();
+  _err_flags &= (uint16_t)~ERR_EVENT_STARTRX_TIMEOUT;
   return true;
 }
 
@@ -451,6 +512,42 @@ int MeshTransport::searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel 
   channels[0] = ch_;
   return 1;
 }
+
+void MeshTransport::logRx(mesh::Packet* packet, int, float) {
+  if (packet == nullptr) return;
+  if (!packet->isRouteFlood()) return;
+  uint8_t hops = packet->getPathHashCount();
+  uint8_t hsz = packet->getPathHashSize();
+  if (hops == 0 || hsz == 0 || hsz > 3) return;
+  size_t off = (size_t)(hops - 1u) * hsz;
+  if (off + hsz > MAX_PATH_SIZE) return;
+  // Последний хоп в path — ближайший ретранслятор, от которого мы напрямую приняли пакет.
+  int16_t rssi = (int16_t)radio_driver.getLastRSSI();
+  float snr = radio_driver.getLastSNR();
+  int16_t snr10 = (int16_t)(snr >= 0.0f ? (snr * 10.0f + 0.5f) : (snr * 10.0f - 0.5f));
+  repeaters_.note(packet->path + off, hsz, rssi, snr10, millis(), nullptr);
+}
+
+void MeshTransport::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t,
+                                 const uint8_t* app_data, size_t app_data_len) {
+  if (packet == nullptr) return;
+  AdvertDataParser parser(app_data, (uint8_t)(app_data_len > 255 ? 255 : app_data_len));
+  if (!parser.isValid() || parser.getType() != ADV_TYPE_REPEATER) return;
+  // Прямой 0-хоповый ADVERT ретранслятора даёт его имя и реальный RSSI/SNR до него.
+  if (packet->getPathHashCount() != 0) return;
+  int16_t rssi = (int16_t)radio_driver.getLastRSSI();
+  float snr = radio_driver.getLastSNR();
+  int16_t snr10 = (int16_t)(snr >= 0.0f ? (snr * 10.0f + 0.5f) : (snr * 10.0f - 0.5f));
+  uint8_t hsz = path_hash_size_ >= 1 && path_hash_size_ <= 3 ? path_hash_size_ : 2;
+  repeaters_.note(id.pub_key, hsz, rssi, snr10, millis(),
+                  parser.hasName() ? parser.getName() : nullptr);
+}
+
+size_t MeshTransport::repeatersSnapshot(sm::RepeaterEntry* out, size_t max) const {
+  return repeaters_.snapshot(out, max);
+}
+
+size_t MeshTransport::repeatersCount() const { return repeaters_.count(); }
 
 void MeshTransport::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel&,
                                     uint8_t* data, size_t len) {

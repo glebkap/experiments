@@ -205,6 +205,154 @@ void formatObjectHealth(const ObjectDiag& od, const RadioDiag& rd, char* buf, si
   snprintf(buf, cap, "OK: Ready");
 }
 
+// --- RepeaterTable & AutoTxPower ---
+
+void RepeaterTable::clear() {
+  for (size_t i = 0; i < kMaxRepeaters; i++) entries_[i] = RepeaterEntry{};
+}
+
+void RepeaterTable::note(const uint8_t* hash, uint8_t hash_len, int16_t rssi, int16_t snr_db10,
+                         uint32_t now_ms, const char* name) {
+  if (hash == nullptr || hash_len == 0 || hash_len > 3) return;
+  size_t slot = kMaxRepeaters;
+  // Сначала ищем совпадение по префиксу (длинный хэш из ADVERT обновляет короткий 1..2B из path и наоборот).
+  for (size_t i = 0; i < kMaxRepeaters; i++) {
+    if (!entries_[i].used) continue;
+    uint8_t cmp_len = entries_[i].hash_len < hash_len ? entries_[i].hash_len : hash_len;
+    if (cmp_len > 0 && memcmp(entries_[i].hash, hash, cmp_len) == 0) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot == kMaxRepeaters) {
+    // Свободный слот или самый старый (LRU).
+    for (size_t i = 0; i < kMaxRepeaters; i++) {
+      if (!entries_[i].used) {
+        slot = i;
+        break;
+      }
+      if (slot == kMaxRepeaters ||
+          (int32_t)(entries_[i].last_seen_ms - entries_[slot].last_seen_ms) < 0) {
+        slot = i;
+      }
+    }
+    entries_[slot] = RepeaterEntry{};
+    entries_[slot].used = true;
+  }
+  RepeaterEntry& e = entries_[slot];
+  if (hash_len >= e.hash_len) {
+    memcpy(e.hash, hash, hash_len);
+    e.hash_len = hash_len;
+  }
+  if (name != nullptr && name[0] != '\0') {
+    size_t k = 0;
+    while (k + 1 < sizeof(e.name) && name[k] != '\0') {
+      char c = name[k];
+      e.name[k] = (c >= 0x20 && c < 0x7F) ? c : '?';
+      k++;
+    }
+    e.name[k] = '\0';
+  }
+  e.rssi = rssi;
+  e.snr_db10 = snr_db10;
+  e.last_seen_ms = now_ms;
+  e.packets++;
+}
+
+size_t RepeaterTable::snapshot(RepeaterEntry* out, size_t max) const {
+  if (out == nullptr || max == 0) return 0;
+  RepeaterEntry tmp[kMaxRepeaters];
+  size_t n = 0;
+  for (size_t i = 0; i < kMaxRepeaters; i++) {
+    if (entries_[i].used) tmp[n++] = entries_[i];
+  }
+  // Сортировка вставками: сначала по убыванию RSSI, при равенстве — более свежие первыми.
+  for (size_t i = 1; i < n; i++) {
+    RepeaterEntry key = tmp[i];
+    size_t j = i;
+    while (j > 0) {
+      bool better = (key.rssi > tmp[j - 1].rssi) ||
+                    (key.rssi == tmp[j - 1].rssi &&
+                     (int32_t)(key.last_seen_ms - tmp[j - 1].last_seen_ms) > 0);
+      if (!better) break;
+      tmp[j] = tmp[j - 1];
+      j--;
+    }
+    tmp[j] = key;
+  }
+  if (n > max) n = max;
+  for (size_t i = 0; i < n; i++) out[i] = tmp[i];
+  return n;
+}
+
+size_t RepeaterTable::count() const {
+  size_t n = 0;
+  for (size_t i = 0; i < kMaxRepeaters; i++) {
+    if (entries_[i].used) n++;
+  }
+  return n;
+}
+
+int8_t AutoTxPower::clamp(int8_t v) const {
+  if (v < kMinDbm) return kMinDbm;
+  if (v > max_dbm_) return max_dbm_;
+  return v;
+}
+
+void AutoTxPower::begin(int8_t max_dbm) {
+  if (max_dbm < kMinDbm) max_dbm = kMinDbm;
+  if (max_dbm > kMaxDbm) max_dbm = kMaxDbm;
+  max_dbm_ = max_dbm;
+  cur_dbm_ = max_dbm_ < kStartDbm ? max_dbm_ : kStartDbm;
+  good_streak_ = 0;
+}
+
+bool AutoTxPower::onRetry(uint8_t unanswered) {
+  if (unanswered == 0) return false;
+  good_streak_ = 0;
+  int8_t next = clamp((int8_t)(cur_dbm_ + kStepUpDb));
+  if (next == cur_dbm_) return false;
+  cur_dbm_ = next;
+  return true;
+}
+
+bool AutoTxPower::onSuccess(int16_t rssi, int16_t snr_db10, uint8_t last_retries) {
+  if (last_retries > 0) {
+    good_streak_ = 0;
+    return false;
+  }
+  // При слабом сигнале — поднимаем (сразу реагируем на ухудшение трассы).
+  if (rssi < -105 || snr_db10 < -20) {
+    good_streak_ = 0;
+    int8_t next = clamp((int8_t)(cur_dbm_ + kStepDownDb));
+    if (next == cur_dbm_) return false;
+    cur_dbm_ = next;
+    return true;
+  }
+  // При уверенном запасе (RSSI >= -85 дБм и SNR >= +5.0 дБ) — после серии чистых ACK
+  // аккуратно снижаем мощность шагами по 2 дБ.
+  if (rssi >= -85 && snr_db10 >= 50) {
+    if (good_streak_ < 255) good_streak_++;
+    if (good_streak_ >= kGoodAcksToLower) {
+      good_streak_ = 0;
+      int8_t next = clamp((int8_t)(cur_dbm_ - kStepDownDb));
+      if (next == cur_dbm_) return false;
+      cur_dbm_ = next;
+      return true;
+    }
+    return false;
+  }
+  good_streak_ = 0;
+  return false;
+}
+
+int8_t nextManualTxDbm(int8_t cur_dbm) {
+  for (size_t i = 0; i < kTxPowerPresetCount; i++) {
+    if (kTxPowerPresets[i] > cur_dbm) return kTxPowerPresets[i];
+  }
+  return kTxPowerPresets[0];
+}
+
 // --- ObjectUiController ---
 
 void ObjectUiController::begin(uint16_t screen_s, uint32_t now_ms) {
@@ -228,31 +376,32 @@ void ObjectUiController::onHoldProgress(bool holding, uint32_t now_ms) {
   wake_ms_ = now_ms;
 }
 
-bool ObjectUiController::onButton(ButtonEvent ev, bool configured, uint32_t now_ms) {
-  if (ev == ButtonEvent::None) return false;
+ObjectUiAction ObjectUiController::handleButton(ButtonEvent ev, bool configured, uint32_t now_ms) {
+  if (ev == ButtonEvent::None) return ObjectUiAction::None;
   if (screen_s_ == kAlwaysOff) {
-    return ev == ButtonEvent::LongHold && configured;
+    return (ev == ButtonEvent::LongHold && configured) ? ObjectUiAction::StartLinkTest
+                                                       : ObjectUiAction::None;
   }
   if (!on_) {
     on_ = true;
     wake_ms_ = now_ms;
     if (ev == ButtonEvent::Short) {
       page_ = ObjectPage::Status;
-      return false;
+      return ObjectUiAction::None;
     }
     if (ev == ButtonEvent::Double) {
       page_ = ObjectPage::Diag1;
-      return false;
+      return ObjectUiAction::None;
     }
     if (ev == ButtonEvent::LongHold) {
       if (configured) {
         page_ = ObjectPage::LinkTest;
-        return true;
+        return ObjectUiAction::StartLinkTest;
       }
       page_ = ObjectPage::Status;
-      return false;
+      return ObjectUiAction::None;
     }
-    return false;
+    return ObjectUiAction::None;
   }
 
   wake_ms_ = now_ms;
@@ -266,6 +415,12 @@ bool ObjectUiController::onButton(ButtonEvent ev, bool configured, uint32_t now_
           page_ = ObjectPage::RfDiag;
           break;
         case ObjectPage::RfDiag:
+          page_ = ObjectPage::Repeaters;
+          break;
+        case ObjectPage::Repeaters:
+          page_ = ObjectPage::TxPower;
+          break;
+        case ObjectPage::TxPower:
           page_ = ObjectPage::NetInfo;
           break;
         case ObjectPage::NetInfo:
@@ -281,21 +436,31 @@ bool ObjectUiController::onButton(ButtonEvent ev, bool configured, uint32_t now_
           page_ = ObjectPage::Status;
           break;
       }
-      return false;
+      return ObjectUiAction::None;
     case ButtonEvent::Double:
+      if (page_ == ObjectPage::TxPower && configured) {
+        return ObjectUiAction::ToggleTxPowerMode;
+      }
       if (page_ == ObjectPage::Diag1 || page_ == ObjectPage::Diag2)
         page_ = ObjectPage::Status;
       else
         page_ = ObjectPage::Diag1;
-      return false;
+      return ObjectUiAction::None;
     case ButtonEvent::LongHold:
-      if (!configured) return false;
+      if (!configured) return ObjectUiAction::None;
+      if (page_ == ObjectPage::TxPower) {
+        return ObjectUiAction::StepTxPowerDbm;
+      }
       page_ = ObjectPage::LinkTest;
-      return true;
+      return ObjectUiAction::StartLinkTest;
     case ButtonEvent::None:
-      return false;
+      return ObjectUiAction::None;
   }
-  return false;
+  return ObjectUiAction::None;
+}
+
+bool ObjectUiController::onButton(ButtonEvent ev, bool configured, uint32_t now_ms) {
+  return handleButton(ev, configured, now_ms) == ObjectUiAction::StartLinkTest;
 }
 
 void ObjectUiController::startLinkTest(uint32_t target_evno, uint32_t epoch, uint32_t start_attempts,

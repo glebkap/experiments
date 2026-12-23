@@ -48,12 +48,87 @@ void formatRegionShort(const char* region, char* buf, size_t cap);
 enum class ObjectPage : uint8_t {
   Status = 0,
   Radio,
-  RfDiag,    // диагностика эфира и протокола (шум, CRC, RX/TX, диагноз почему нет связи)
-  NetInfo,   // параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID)
-  Diag1,     // входы 1..4 (аналоговые/цифровые)
-  Diag2,     // входы 5..7 (цифровые)
-  LinkTest,  // ручной тест связи E601
+  RfDiag,     // диагностика эфира и протокола (шум, CRC, RX/TX, диагноз почему нет связи)
+  Repeaters,  // доступные ретрансляторы (последние слышимые хопы / advert с RSSI/SNR)
+  TxPower,    // выходная мощность TX: режим MANUAL / AUTO и выбор мощности кнопкой PRG
+  NetInfo,    // параметры трансивера и сети (частота, BW, SF/CR, путь, TX, регион, NetID)
+  Diag1,      // входы 1..4 (аналоговые/цифровые)
+  Diag2,      // входы 5..7 (цифровые)
+  LinkTest,   // ручной тест связи E601
 };
+
+// Режим управления выходной мощностью TX на объектовом приборе (по умолчанию Manual).
+enum class TxPowerMode : uint8_t {
+  Manual = 0,
+  Auto = 1,
+};
+
+// Шаги ручной настройки мощности TX (дБм на антенне, в пределах 0..28 дБм).
+constexpr int8_t kTxPowerPresets[] = {2, 6, 10, 14, 18, 22, 24, 26, 28};
+constexpr size_t kTxPowerPresetCount = sizeof(kTxPowerPresets) / sizeof(kTxPowerPresets[0]);
+
+// Запись об услышанном ретрансляторе (из ADVERT или последнего хопа принятого FLOOD-пакета).
+struct RepeaterEntry {
+  bool used = false;
+  uint8_t hash_len = 0;        // 1..3 байта
+  uint8_t hash[3] = {};        // префикс публичного ключа ретранслятора
+  char name[13] = {};          // имя из ADVERT (если приходил), иначе пусто
+  int16_t rssi = 0;            // дБм последнего принятого пакета
+  int16_t snr_db10 = 0;        // SNR * 10
+  uint32_t last_seen_ms = 0;   // millis() последнего приёма
+  uint32_t packets = 0;        // сколько пакетов услышано через этот узел
+};
+
+constexpr size_t kMaxRepeaters = 8;
+
+// Компактная таблица слышимых ретрансляторов (LRU, сортировка по свежести/RSSI).
+class RepeaterTable {
+ public:
+  void clear();
+  // Обновляет или добавляет запись по префиксу ключа (hash[0..hash_len)).
+  // name — опционально (nullptr или "" сохраняет прежнее имя, если оно уже известно).
+  void note(const uint8_t* hash, uint8_t hash_len, int16_t rssi, int16_t snr_db10,
+            uint32_t now_ms, const char* name = nullptr);
+  // Копирует до max записей, отсортированных по RSSI (сильнейшие первыми; при равенстве — свежие).
+  size_t snapshot(RepeaterEntry* out, size_t max) const;
+  size_t count() const;
+
+ private:
+  RepeaterEntry entries_[kMaxRepeaters]{};
+};
+
+// Адаптивное управление мощностью TX (режим AUTO):
+// начинает с комфортной базовой мощности (min(max_dbm, 14 дБм)), при потере пакетов
+// (росте unanswered) ступенчато поднимает до max_dbm, а при стабильных ACK с хорошим
+// запасом RSSI/SNR (без повторов) плавно снижает мощность, экономя батарею и эфир.
+class AutoTxPower {
+ public:
+  static constexpr int8_t kMinDbm = 2;
+  static constexpr int8_t kMaxDbm = 28;
+  static constexpr int8_t kStartDbm = 14;
+  static constexpr int8_t kStepUpDb = 4;
+  static constexpr int8_t kStepDownDb = 2;
+  static constexpr uint8_t kGoodAcksToLower = 3;
+
+  void begin(int8_t max_dbm);
+  int8_t currentDbm() const { return cur_dbm_; }
+  int8_t maxDbm() const { return max_dbm_; }
+  // Вызывать при очередной неотвеченной попытке (attempts выросло, ответа нет).
+  // Возвращает true, если мощность изменилась.
+  bool onRetry(uint8_t unanswered);
+  // Вызывать при получении валидного HS2 или ACK (last_retries == 0, если с первой попытки).
+  // Возвращает true, если мощность изменилась.
+  bool onSuccess(int16_t rssi, int16_t snr_db10, uint8_t last_retries);
+
+ private:
+  int8_t clamp(int8_t v) const;
+  int8_t max_dbm_ = kMaxDbm;
+  int8_t cur_dbm_ = kStartDbm;
+  uint8_t good_streak_ = 0;
+};
+
+// Следующий шаг ручной мощности TX по кругу (из kTxPowerPresets).
+int8_t nextManualTxDbm(int8_t cur_dbm);
 
 // Снимок состояния радиослоя (LoRa/MeshCore) для экрана диагностики эфира.
 struct RadioDiag {
@@ -89,6 +164,13 @@ struct LinkTestView {
   uint8_t attempt = 0;
 };
 
+enum class ObjectUiAction : uint8_t {
+  None = 0,
+  StartLinkTest,
+  ToggleTxPowerMode,  // 2x PRG на странице TxPower: переключить Manual <-> Auto
+  StepTxPowerDbm,     // удержание PRG на странице TxPower: шаг ручной мощности (и вход в Manual)
+};
+
 class ObjectUiController {
  public:
   static constexpr uint16_t kAlwaysOff = 0xFFFF;
@@ -101,7 +183,10 @@ class ObjectUiController {
   // чтобы пользователь видел полоску прогресса удержания.
   void onHoldProgress(bool holding, uint32_t now_ms);
 
-  // Обработка жеста PRG. Возвращает true, если нужно запустить ручной тест связи E601.
+  // Обработка жеста PRG с возвратом конкретного действия (тест связи / настройка TX power).
+  ObjectUiAction handleButton(ButtonEvent ev, bool configured, uint32_t now_ms);
+
+  // Обработка жеста PRG (обёртка для совместимости). true — запустить ручной тест связи E601.
   bool onButton(ButtonEvent ev, bool configured, uint32_t now_ms);
 
   // Регистрация запущенного ручного теста связи (start_attempts — status().attempts ДО triggerManualTest).

@@ -36,6 +36,8 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   bool hasRx() const { return has_rx_; }
   int8_t txDbm() const { return tx_dbm_; }
   int8_t chipTxDbm() const { return chip_tx_dbm_; }
+  // Динамическое изменение выходной мощности TX (дБм на антенне, [-9..28]).
+  void setTxPowerDbm(int8_t target_dbm);
   uint8_t channelHash() const { return ch_.hash[0]; }
   uint32_t fastRetryMs() const;   // минимальный интервал повтора с учётом времени в эфире
   // true, если есть передаваемый/ожидающий пакет или идёт приём кадра.
@@ -49,6 +51,9 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   void confirmObjDirectRoute();
   // Снимок состояния радиослоя (уровень шума, счётчики пакетов, ошибки CRC/Dispatcher).
   sm::RadioDiag diag() const;
+  // Снимок таблицы услышанных ретрансляторов (по RSSI, сильнейшие первыми).
+  size_t repeatersSnapshot(sm::RepeaterEntry* out, size_t max) const;
+  size_t repeatersCount() const;
 
   // Снимок маршрутизации и последнего принятого кадра нашего канала (для USB-отладки).
   struct RouteDiag {
@@ -76,6 +81,9 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   int searchChannelsByHash(const uint8_t* hash, mesh::GroupChannel channels[], int max_matches) override;
   void onGroupDataRecv(mesh::Packet* packet, uint8_t type, const mesh::GroupChannel& channel,
                        uint8_t* data, size_t len) override;
+  void onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp,
+                    const uint8_t* app_data, size_t app_data_len) override;
+  void logRx(mesh::Packet* packet, int len, float score) override;
 
   // Запомненный маршрут из последнего принятого пакета (в перевёрнутом виде — для sendDirect).
   struct RouteCache {
@@ -139,4 +147,7 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   enum class RxLearnMode : uint8_t { None, Set, Clear, Confirm };
   RxLearnMode rx_learn_mode_ = RxLearnMode::None;
   RouteCache rx_learn_route_{};
+  sm::RepeaterTable repeaters_{};
+  uint32_t last_rx_recovery_ms_ = 0;
+  uint32_t err_flags_set_ms_ = 0;
 };

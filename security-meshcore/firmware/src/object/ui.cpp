@@ -28,11 +28,11 @@ void Ui::onHoldProgress(bool holding, uint32_t now_ms) {
   if (!was_on && ctrl_.isOn()) drawn_ = false;
 }
 
-bool Ui::onButton(sm::ButtonEvent ev, bool configured, uint32_t now_ms) {
-  bool launch_test = ctrl_.onButton(ev, configured, now_ms);
+sm::ObjectUiAction Ui::handleButton(sm::ButtonEvent ev, bool configured, uint32_t now_ms) {
+  sm::ObjectUiAction act = ctrl_.handleButton(ev, configured, now_ms);
   syncPower();
   if (ev != sm::ButtonEvent::None) drawn_ = false;
-  return launch_test;
+  return act;
 }
 
 void Ui::startLinkTest(uint32_t target_evno, uint32_t epoch, uint32_t start_attempts, bool radio_ok,
@@ -83,6 +83,12 @@ void Ui::compose(const UiView& v) {
       case sm::ObjectPage::RfDiag:
         drawRfDiag(v);
         break;
+      case sm::ObjectPage::Repeaters:
+        drawRepeaters(v);
+        break;
+      case sm::ObjectPage::TxPower:
+        drawTxPower(v);
+        break;
       case sm::ObjectPage::NetInfo:
         drawNetInfo(v);
         break;
@@ -98,7 +104,11 @@ void Ui::compose(const UiView& v) {
     }
   }
   if (v.hold_active) {
-    disp_.drawHoldOverlay(v.configured ? "Hold: Link test" : "Not configured", v.hold_pct);
+    const char* hold_label = "Not configured";
+    if (v.configured) {
+      hold_label = (p == sm::ObjectPage::TxPower) ? "Hold: Step TX dBm" : "Hold: Link test";
+    }
+    disp_.drawHoldOverlay(hold_label, v.hold_pct);
   }
 }
 
@@ -290,6 +300,66 @@ void Ui::drawRfDiag(const UiView& v) {
              (unsigned)v.odiag.queued, v.odiag.sess_ready ? "OK" : "--");
   }
   disp_.text(0, 53, s);
+}
+
+void Ui::drawRepeaters(const UiView& v) {
+  char s[32];
+  disp_.text(0, 0, "REPEATERS");
+  snprintf(s, sizeof s, "%u", (unsigned)v.repeater_count);
+  disp_.textRight(0, s);
+  disp_.hline(9);
+
+  if (v.repeater_count == 0) {
+    disp_.textCenter(24, "Listening...");
+    disp_.textCenter(38, "No repeaters yet");
+    return;
+  }
+
+  size_t shown = v.repeater_count > 4 ? 4 : v.repeater_count;
+  for (size_t i = 0; i < shown; i++) {
+    const sm::RepeaterEntry& r = v.repeaters[i];
+    int y = 13 + (int)i * 12;
+    char id_str[14];
+    if (r.name[0] != '\0') {
+      snprintf(id_str, sizeof id_str, "%.7s", r.name);
+    } else {
+      static constexpr char kHex[] = "0123456789ABCDEF";
+      size_t k = 0;
+      for (uint8_t b = 0; b < r.hash_len && b < 3; b++) {
+        id_str[k++] = kHex[r.hash[b] >> 4];
+        id_str[k++] = kHex[r.hash[b] & 0x0Fu];
+      }
+      id_str[k] = '\0';
+    }
+    disp_.text(0, y, id_str);
+
+    char snr[10];
+    sm::formatSnr(r.snr_db10, snr, sizeof snr);
+    snprintf(s, sizeof s, "%ddBm %s", (int)r.rssi, snr);
+    disp_.textRight(y, s);
+  }
+}
+
+void Ui::drawTxPower(const UiView& v) {
+  char s[32];
+  char pbuf[20];
+  disp_.text(0, 0, "TX POWER");
+  disp_.textRight(0, v.tx_mode == sm::TxPowerMode::Auto ? "AUTO" : "MANUAL");
+  disp_.hline(9);
+
+  sm::formatTxPower(v.actual_tx_dbm, pbuf, sizeof pbuf);
+  snprintf(s, sizeof s, "Now: %s", pbuf);
+  disp_.text(0, 14, s);
+
+  if (v.tx_mode == sm::TxPowerMode::Auto) {
+    snprintf(s, sizeof s, "Cap: %d dBm (auto)", (int)v.max_tx_dbm);
+  } else {
+    snprintf(s, sizeof s, "Set: %d dBm (manual)", (int)v.manual_tx_dbm);
+  }
+  disp_.text(0, 26, s);
+
+  disp_.text(0, 42, "2x PRG: Manual/Auto");
+  disp_.text(0, 53, "Hold 3s: Step dBm");
 }
 
 void Ui::drawNetInfo(const UiView& v) {

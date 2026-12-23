@@ -39,6 +39,7 @@ constexpr uint16_t kDefaultScreenS = 60;
 // Ключи хранилища (evq — у EventQueue).
 constexpr char kKeyDev[] = "devkey";   // 32 байта закрытого ключа прибора
 constexpr char kKeySet[] = "objset";   // настройки: сеть и ObjectCfg одной записью (v2 или v3)
+constexpr char kKeyTxPwr[] = "txpwr";  // 3 байта: ver(1) | mode(0=manual,1=auto) | manual_dbm (int8)
 
 constexpr uint8_t kSetVersionV2 = 2;   // 1(ver) + 43(net без региона) + 93(cfg 7 входов) = 137 Б
 constexpr uint8_t kSetVersionV3 = 3;   // 1(ver) + 1(net_len) + net(43..74) + 93(cfg 7 входов)
@@ -99,9 +100,13 @@ bool has_valid_rx = false;
 int16_t last_valid_rssi = 0;
 int16_t last_valid_snr_db10 = 0;
 esp_reset_reason_t boot_reset_reason = ESP_RST_UNKNOWN;
+sm::TxPowerMode tx_mode = sm::TxPowerMode::Manual;
+int8_t manual_tx_dbm = 14;
+sm::AutoTxPower auto_tx;
+uint32_t last_tracked_attempts = 0;
 
 char line[sm::kCfgMaxLine + 16];
-char out[3072];
+char out[3584];
 
 }  // namespace
 
@@ -266,6 +271,30 @@ bool loadDeviceKey(sm::KeyPair* kp) {
   return ok;
 }
 
+void loadTxPowerPref(int8_t net_tx_dbm) {
+  tx_mode = sm::TxPowerMode::Manual;
+  manual_tx_dbm = net_tx_dbm;
+  uint8_t b[3];
+  size_t len = 0;
+  if (kv_store->get(kKeyTxPwr, b, sizeof b, &len) && len == sizeof b && b[0] == 1 && b[1] <= 1) {
+    tx_mode = b[1] == 1 ? sm::TxPowerMode::Auto : sm::TxPowerMode::Manual;
+    int8_t saved = (int8_t)b[2];
+    if (saved >= -9 && saved <= 28) manual_tx_dbm = saved;
+  }
+  auto_tx.begin(net_tx_dbm);
+}
+
+void saveTxPowerPref() {
+  uint8_t b[3] = {1, (uint8_t)(tx_mode == sm::TxPowerMode::Auto ? 1 : 0), (uint8_t)manual_tx_dbm};
+  kv_store->put(kKeyTxPwr, b, sizeof b);
+}
+
+void applyTxPower() {
+  if (radio == nullptr) return;
+  int8_t target = (tx_mode == sm::TxPowerMode::Auto) ? auto_tx.currentDbm() : manual_tx_dbm;
+  radio->setTxPowerDbm(target);
+}
+
 // Активен ли USB-хост: используем встроенный 1-мс монитор SOF в HWCDC (не сбрасывая int_clr!)
 // и счётчик кадров SOF. На батарее или сетевом БП без USB-хоста оба стоят.
 bool usbActive(uint32_t now) {
@@ -387,7 +416,11 @@ class Handlers final : public sm::CfgHandlers {
   bool saveObject(const sm::ObjectCfg& c, const sm::NetCode& n) override {
     uint8_t b[kSetMaxLen];
     size_t len = encodeSettings(c, n, b);
-    return len > 0 && kv_store->put(kKeySet, b, len);
+    if (len == 0 || !kv_store->put(kKeySet, b, len)) return false;
+    // При явной смене настроек по USB сбрасываем ручной/авто оверрайд мощности,
+    // чтобы подхватилась мощность из кода сети SMN1 (режим Manual по умолчанию).
+    kv_store->del(kKeyTxPwr);
+    return true;
   }
 
   // Настройки, от имени которых ядро ставит события в очередь (загружены при запуске).
@@ -522,11 +555,28 @@ class Handlers final : public sm::CfgHandlers {
     if (radio != nullptr) {
       rf["tx_dbm"] = radio->txDbm();
       rf["chip_tx_dbm"] = radio->chipTxDbm();
+      rf["tx_mode"] = tx_mode == sm::TxPowerMode::Auto ? "auto" : "manual";
+      rf["manual_tx_dbm"] = manual_tx_dbm;
       rf["fast_retry_ms"] = radio->fastRetryMs();
       uint8_t ch = radio->channelHash();
       char ch_hex[3];
       formatHexBytes(&ch, 1, ch_hex, sizeof ch_hex);
       rf["ch_hash"] = ch_hex;
+
+      sm::RepeaterEntry reps[sm::kMaxRepeaters];
+      size_t rcnt = radio->repeatersSnapshot(reps, sm::kMaxRepeaters);
+      JsonArray rarr = rf["repeaters"].to<JsonArray>();
+      for (size_t i = 0; i < rcnt; i++) {
+        JsonObject ro = rarr.add<JsonObject>();
+        char id_hex[7];
+        formatHexBytes(reps[i].hash, reps[i].hash_len, id_hex, sizeof id_hex);
+        ro["id"] = id_hex;
+        if (reps[i].name[0] != '\0') ro["name"] = reps[i].name;
+        ro["rssi"] = reps[i].rssi;
+        ro["snr_db10"] = reps[i].snr_db10;
+        ro["age_s"] = (uint32_t)(now - reps[i].last_seen_ms) / 1000u;
+        ro["pkts"] = reps[i].packets;
+      }
 
       MeshTransport::RouteDiag rtd = radio->routeDiag();
       JsonObject dir = rf["direct"].to<JsonObject>();
@@ -621,6 +671,11 @@ void onRadioFrame(const uint8_t* f, size_t n, void*) {
       has_valid_rx = true;
       last_valid_rssi = radio->lastRssi();
       last_valid_snr_db10 = radio->lastSnrDb10();
+      if (tx_mode == sm::TxPowerMode::Auto && kind == sm::ObjectCore::RxKind::Ack) {
+        if (auto_tx.onSuccess(last_valid_rssi, last_valid_snr_db10, core->status().last_retries)) {
+          applyTxPower();
+        }
+      }
     }
   }
 }
@@ -629,10 +684,29 @@ void handleButton(uint32_t now) {
   sm::ButtonEvent ev = io.pollButton(now);
   ui.onHoldProgress(io.buttonHolding(now), now);
   bool configured = core != nullptr;
-  if (ui.onButton(ev, configured, now) && configured) {
-    uint32_t start_att = core->status().attempts;
-    uint32_t evno = (radio != nullptr) ? core->triggerManualTest(now) : 0;
-    ui.startLinkTest(evno, core->status().epoch, start_att, radio != nullptr, now);
+  sm::ObjectUiAction act = ui.handleButton(ev, configured, now);
+  if (!configured) return;
+  switch (act) {
+    case sm::ObjectUiAction::StartLinkTest: {
+      uint32_t start_att = core->status().attempts;
+      uint32_t evno = (radio != nullptr) ? core->triggerManualTest(now) : 0;
+      ui.startLinkTest(evno, core->status().epoch, start_att, radio != nullptr, now);
+      break;
+    }
+    case sm::ObjectUiAction::ToggleTxPowerMode:
+      tx_mode = (tx_mode == sm::TxPowerMode::Auto) ? sm::TxPowerMode::Manual : sm::TxPowerMode::Auto;
+      if (tx_mode == sm::TxPowerMode::Auto) auto_tx.begin(net.tx_dbm);
+      applyTxPower();
+      saveTxPowerPref();
+      break;
+    case sm::ObjectUiAction::StepTxPowerDbm:
+      tx_mode = sm::TxPowerMode::Manual;
+      manual_tx_dbm = sm::nextManualTxDbm(manual_tx_dbm);
+      applyTxPower();
+      saveTxPowerPref();
+      break;
+    case sm::ObjectUiAction::None:
+      break;
   }
 }
 
@@ -687,8 +761,15 @@ UiView view(uint32_t now) {
   v.last_snr_db10 = last_valid_snr_db10;
   v.net = net;
   v.actual_tx_dbm = radio != nullptr ? radio->txDbm() : net.tx_dbm;
+  v.tx_mode = tx_mode;
+  v.manual_tx_dbm = manual_tx_dbm;
+  v.max_tx_dbm = auto_tx.maxDbm();
   v.odiag = core->diag(now);
-  if (radio != nullptr) v.rdiag = radio->diag();
+  v.now_ms = now;
+  if (radio != nullptr) {
+    v.rdiag = radio->diag();
+    v.repeater_count = radio->repeatersSnapshot(v.repeaters, 4);
+  }
   return v;
 }
 
@@ -730,6 +811,8 @@ void setup() {
   if (configured && transport.begin(net, &rng)) {
     radio = &transport;
     r = &transport;
+    loadTxPowerPref(net.tx_dbm);
+    applyTxPower();
   }
   usb.begin();
   last_sof_idx = USB_SERIAL_JTAG.fram_num.sof_frame_index;
@@ -744,6 +827,7 @@ void setup() {
   now = millis();
   core->onBattery(io.battMv(), now);
   core->begin(now, !radio_retry);   // самоперезапуск ради радио — не новое событие E305
+  last_tracked_attempts = core->status().attempts;
   started_ms = millis();
 }
 
@@ -757,7 +841,15 @@ void loop() {
   if (radio != nullptr) radio->loop();
   if (core != nullptr) {
     core->tick(millis());
-    ui.updateLinkTest(core->status(), has_valid_rx, last_valid_rssi, cfg.fast_retries, millis());
+    sm::ObjectStatus st = core->status();
+    if (st.attempts != last_tracked_attempts) {
+      last_tracked_attempts = st.attempts;
+      if (tx_mode == sm::TxPowerMode::Auto && st.unanswered >= 2 &&
+          auto_tx.onRetry(st.unanswered)) {
+        applyTxPower();
+      }
+    }
+    ui.updateLinkTest(st, has_valid_rx, last_valid_rssi, cfg.fast_retries, millis());
   }
   now = millis();
   ui.loop(now, view(now));
@@ -768,12 +860,13 @@ void loop() {
   }
   if (core == nullptr) return;
 
-  // Когда открыт экран RF DIAG — держим радио в приёме, чтобы в реальном времени видеть шум,
-  // LoRa-пакеты и ошибки CRC. На остальных экранах усыпляем радио (SX1262 + FEM), когда ядро
-  // не ждёт ответа из эфира хотя бы kMinLightSleepMs.
-  bool live_rf_diag = ui.isOn() && ui.page() == sm::ObjectPage::RfDiag;
+  // Когда открыт экран RF DIAG или REPEATERS — держим радио в приёме, чтобы в реальном времени
+  // видеть шум, ретрансляторы, LoRa-пакеты и ошибки CRC. На остальных экранах усыпляем радио
+  // (SX1262 + FEM), когда ядро не ждёт ответа из эфира хотя бы kMinLightSleepMs.
+  bool live_rf_view = ui.isOn() &&
+                      (ui.page() == sm::ObjectPage::RfDiag || ui.page() == sm::ObjectPage::Repeaters);
   if (radio != nullptr) {
-    if (live_rf_diag) {
+    if (live_rf_view) {
       if (radio->isAsleep()) radio->setSleep(false);
     } else if (!radio->isAsleep() && core->nextWakeMs(now) >= kMinLightSleepMs) {
       radio->setSleep(true);

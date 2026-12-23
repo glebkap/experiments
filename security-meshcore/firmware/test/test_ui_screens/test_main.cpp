@@ -103,12 +103,23 @@ void test_object_ui_navigation_and_timeout() {
   TEST_ASSERT_TRUE(ui.isOn());
   TEST_ASSERT_EQUAL(ObjectPage::Status, ui.page());
 
-  // Short переключает Status -> Radio -> RfDiag -> NetInfo -> Status
+  // Short переключает Status -> Radio -> RfDiag -> Repeaters -> TxPower -> NetInfo -> Status
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2000));
   TEST_ASSERT_EQUAL(ObjectPage::Radio, ui.page());
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2250));
   TEST_ASSERT_EQUAL(ObjectPage::RfDiag, ui.page());
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2500));
+  TEST_ASSERT_EQUAL(ObjectPage::Repeaters, ui.page());
+  TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2600));
+  TEST_ASSERT_EQUAL(ObjectPage::TxPower, ui.page());
+  // На странице TxPower: Double переключает Manual/Auto, LongHold шагает dBm (не уходя со страницы)
+  TEST_ASSERT_EQUAL(ObjectUiAction::ToggleTxPowerMode,
+                    ui.handleButton(ButtonEvent::Double, true, 2650));
+  TEST_ASSERT_EQUAL(ObjectPage::TxPower, ui.page());
+  TEST_ASSERT_EQUAL(ObjectUiAction::StepTxPowerDbm,
+                    ui.handleButton(ButtonEvent::LongHold, true, 2700));
+  TEST_ASSERT_EQUAL(ObjectPage::TxPower, ui.page());
+  TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 2800));
   TEST_ASSERT_EQUAL(ObjectPage::NetInfo, ui.page());
   TEST_ASSERT_FALSE(ui.onButton(ButtonEvent::Short, true, 3000));
   TEST_ASSERT_EQUAL(ObjectPage::Status, ui.page());
@@ -431,6 +442,58 @@ void test_object_health_diagnostics() {
   TEST_ASSERT_EQUAL_UINT8(1, d.last_wrong_base_id);
 }
 
+void test_repeater_table_and_auto_tx_power() {
+  RepeaterTable rt;
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)rt.count());
+
+  const uint8_t h1[2] = {0x2B, 0xB3};
+  const uint8_t h2[2] = {0x2D, 0x28};
+  const uint8_t h3[2] = {0x9A, 0x97};
+  rt.note(h2, 2, -87, 13, 1000, nullptr);
+  rt.note(h1, 2, -60, 120, 2000, nullptr);
+  rt.note(h3, 2, -75, 50, 3000, "SPB-North");
+  // Обновление существующего ретранслятора именем из ADVERT не создаёт дубликат
+  rt.note(h1, 2, -58, 125, 4000, "SPB-West");
+  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)rt.count());
+
+  RepeaterEntry snap[4];
+  size_t n = rt.snapshot(snap, 4);
+  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n);
+  // Отсортировано по RSSI: -58, -75, -87
+  TEST_ASSERT_EQUAL_INT16(-58, snap[0].rssi);
+  TEST_ASSERT_EQUAL_STRING("SPB-West", snap[0].name);
+  TEST_ASSERT_EQUAL_UINT32(2, snap[0].packets);
+  TEST_ASSERT_EQUAL_INT16(-75, snap[1].rssi);
+  TEST_ASSERT_EQUAL_INT16(-87, snap[2].rssi);
+
+  // AutoTxPower: старт на min(max, 14), рост при повторах до cap, снижение при серии чистых ACK
+  AutoTxPower ap;
+  ap.begin(26);
+  TEST_ASSERT_EQUAL_INT8(14, ap.currentDbm());
+  TEST_ASSERT_TRUE(ap.onRetry(2));
+  TEST_ASSERT_EQUAL_INT8(18, ap.currentDbm());
+  TEST_ASSERT_TRUE(ap.onRetry(3));
+  TEST_ASSERT_EQUAL_INT8(22, ap.currentDbm());
+  TEST_ASSERT_TRUE(ap.onRetry(4));
+  TEST_ASSERT_EQUAL_INT8(26, ap.currentDbm());
+  TEST_ASSERT_FALSE(ap.onRetry(5));  // упёрлись в cap=26
+
+  // 3 чистых ACK с хорошим запасом -> снижение на 2 дБ
+  TEST_ASSERT_FALSE(ap.onSuccess(-65, 100, 0));
+  TEST_ASSERT_FALSE(ap.onSuccess(-65, 100, 0));
+  TEST_ASSERT_TRUE(ap.onSuccess(-65, 100, 0));
+  TEST_ASSERT_EQUAL_INT8(24, ap.currentDbm());
+
+  // Слабый сигнал -> шаг вверх
+  TEST_ASSERT_TRUE(ap.onSuccess(-110, -40, 0));
+  TEST_ASSERT_EQUAL_INT8(26, ap.currentDbm());
+
+  // Ручные шаги по кругу
+  TEST_ASSERT_EQUAL_INT8(18, nextManualTxDbm(14));
+  TEST_ASSERT_EQUAL_INT8(28, nextManualTxDbm(26));
+  TEST_ASSERT_EQUAL_INT8(2, nextManualTxDbm(28));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_battery_percent_curve);
@@ -439,6 +502,7 @@ int main() {
   RUN_TEST(test_object_link_test_flow_with_real_cores);
   RUN_TEST(test_object_link_test_timeout_and_late_ack);
   RUN_TEST(test_object_health_diagnostics);
+  RUN_TEST(test_repeater_table_and_auto_tx_power);
   RUN_TEST(test_base_ui_navigation_and_timeouts);
   RUN_TEST(test_base_stats_24h_event_log_and_rf_monitor);
   return UNITY_END();
