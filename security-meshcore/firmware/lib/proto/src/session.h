@@ -10,9 +10,12 @@
 
 namespace sm {
 
-// Сторона объектового прибора: одно знакомство «в полёте» и один рабочий сеанс.
+// Сторона объектового прибора: до kPendingHs знакомств «в полёте» (для многохоповых сетей,
+// где HS2 может прийти после повторного HS1) и один рабочий сеанс.
 class ObjectSession {
  public:
+  static constexpr size_t kPendingHs = 8;
+
   // target_base_id: 0..255 — принимать HS2 только от базовой с этим base_id (sid[0]);
   // < 0 (-1) — принимать от любой базовой сети (режим автовыбора / тестов).
   ObjectSession(const KeyPair& dev, const uint8_t base_pub[32], Rng& rng,
@@ -22,7 +25,7 @@ class ObjectSession {
   ObjectSession& operator=(const ObjectSession&) = delete;
   int16_t targetBaseId() const { return target_base_id_; }
 
-  // Кадр HS1; прежний сеанс сохраняется до HS2. Заменяет незавершённое знакомство.
+  // Кадр HS1; прежний сеанс сохраняется до HS2. Хранит последние kPendingHs знакомств.
   // 0, если base_pub — точка малого порядка.
   size_t startHandshake(uint8_t* out);
 
@@ -34,6 +37,9 @@ class ObjectSession {
   bool ready() const { return ready_; }
   bool handshaking() const { return hs_active_; }
   uint32_t hs2OkCount() const { return hs2_ok_count_; }
+  uint32_t hs2RxCount() const { return hs2_rx_count_; }
+  uint32_t hs2IdMissCount() const { return hs2_id_miss_count_; }
+  uint32_t hs2CryptFailCount() const { return hs2_crypt_fail_count_; }
   uint32_t ackOkCount() const { return ack_ok_count_; }
   uint32_t nosessCount() const { return nosess_count_; }
   uint32_t wrongBaseCount() const { return wrong_base_count_; }
@@ -46,22 +52,31 @@ class ObjectSession {
 #endif
 
  private:
+  struct PendingHs {
+    NoiseIK hs;
+    bool active = false;
+    uint8_t id[4] = {};
+  };
+
   KeyPair dev_;
   uint8_t base_pub_[32];
   Rng& rng_;
   int16_t target_base_id_;
-  // Знакомство в полёте.
-  NoiseIK hs_;
+  // Знакомства в полёте (кольцевой буфер: все очищаются при завершении любого одного).
+  PendingHs hs_[kPendingHs];
+  size_t hs_next_ = 0;
   bool hs_active_;
-  uint8_t hs_id_[4];
   // Рабочий сеанс.
   bool ready_;
   uint8_t sid_[4];
   Ciphers keys_;
   uint32_t ctr_;        // следующий ctr для DATA
   uint32_t last_actr_;  // последний принятый actr
-  // Диагностические счётчики (для экрана RF / DIAG).
+  // Диагностические счётчики (для экрана RF / DIAG и USB state).
   uint32_t hs2_ok_count_ = 0;
+  uint32_t hs2_rx_count_ = 0;
+  uint32_t hs2_id_miss_count_ = 0;
+  uint32_t hs2_crypt_fail_count_ = 0;
   uint32_t ack_ok_count_ = 0;
   uint32_t nosess_count_ = 0;
   uint32_t wrong_base_count_ = 0;

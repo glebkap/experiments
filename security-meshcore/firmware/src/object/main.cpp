@@ -9,6 +9,7 @@
 #include <esp_log.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#include <frames.h>
 #include <monocypher.h>
 #include <netcode.h>
 #include <noise_ik.h>
@@ -97,9 +98,10 @@ bool restart_pending = false;
 bool has_valid_rx = false;
 int16_t last_valid_rssi = 0;
 int16_t last_valid_snr_db10 = 0;
+esp_reset_reason_t boot_reset_reason = ESP_RST_UNKNOWN;
 
 char line[sm::kCfgMaxLine + 16];
-char out[2560];
+char out[3072];
 
 }  // namespace
 
@@ -321,6 +323,61 @@ const char* loopName(sm::Loop l) {
   return "normal";
 }
 
+const char* resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_EXT: return "ext";
+    case ESP_RST_SW: return "sw";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT: return "wdt";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_SDIO: return "sdio";
+#ifdef ESP_RST_USB
+    case ESP_RST_USB: return "usb";
+#endif
+#ifdef ESP_RST_JTAG
+    case ESP_RST_JTAG: return "jtag";
+#endif
+    default: return "other";
+  }
+}
+
+const char* routeTypeName(uint8_t rt) {
+  switch (rt) {
+    case ROUTE_TYPE_TRANSPORT_FLOOD: return "TFLOOD";
+    case ROUTE_TYPE_FLOOD: return "FLOOD";
+    case ROUTE_TYPE_DIRECT: return "DIRECT";
+    case ROUTE_TYPE_TRANSPORT_DIRECT: return "TDIRECT";
+    default: return "?";
+  }
+}
+
+const char* frameTypeName(uint8_t ft) {
+  switch (ft) {
+    case sm::kHs1: return "HS1";
+    case sm::kHs2: return "HS2";
+    case sm::kData: return "DATA";
+    case sm::kAck: return "ACK";
+    case sm::kNoSess: return "NOSESS";
+    default: return "UNK";
+  }
+}
+
+void formatHexBytes(const uint8_t* src, size_t n, char* dst, size_t cap) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  if (cap == 0) return;
+  size_t max_bytes = (cap - 1) / 2;
+  if (n > max_bytes) n = max_bytes;
+  for (size_t i = 0; i < n; i++) {
+    dst[i * 2] = kHex[src[i] >> 4];
+    dst[i * 2 + 1] = kHex[src[i] & 0x0Fu];
+  }
+  dst[n * 2] = '\0';
+}
+
 // --- USB-протокол ---
 
 class Handlers final : public sm::CfgHandlers {
@@ -385,6 +442,9 @@ class Handlers final : public sm::CfgHandlers {
     }
     JsonObject link = o["link"].to<JsonObject>();
     uint32_t now = millis();
+    o["uptime_s"] = now / 1000u;
+    o["reset_reason"] = resetReasonName(boot_reset_reason);
+    sm::RadioDiag rd = radio != nullptr ? radio->diag() : sm::RadioDiag{};
     if (core == nullptr) {
       link["ready"] = false;
       link["last_ack_s"] = nullptr;
@@ -392,12 +452,124 @@ class Handlers final : public sm::CfgHandlers {
       link["radio"] = radio != nullptr;
     } else {
       sm::ObjectStatus st = core->status();
+      sm::ObjectDiag od = core->diag(now);
       link["ready"] = st.link_ready;
       if (st.ever_acked) link["last_ack_s"] = (uint32_t)(now - st.last_ack_ms) / 1000;
       else link["last_ack_s"] = nullptr;
       link["queued"] = st.queued;
       link["radio"] = radio != nullptr;
+      link["object"] = cfg.object;
+      link["base_id"] = cfg.base_id;
+      link["sess_ready"] = od.sess_ready;
+      link["handshaking"] = od.handshaking;
+      link["unanswered"] = od.unanswered;
+      link["fast_retries"] = od.fast_retries;
+      link["last_retries"] = st.last_retries;
+      link["last_ack_evno"] = st.last_ack_evno;
+      link["epoch"] = st.epoch;
+      link["attempts"] = st.attempts;
+      if (od.pending) link["next_try_s"] = od.next_try_s;
+      else link["next_try_s"] = nullptr;
+      if (has_valid_rx) {
+        link["rssi"] = last_valid_rssi;
+        link["snr_db10"] = last_valid_snr_db10;
+      } else {
+        link["rssi"] = nullptr;
+        link["snr_db10"] = nullptr;
+      }
+      char health[32];
+      sm::formatObjectHealth(od, rd, health, sizeof health);
+      link["health"] = health;
+
+      JsonObject proto = o["proto"].to<JsonObject>();
+      proto["tx_ok"] = od.tx_ok;
+      proto["tx_fail"] = od.tx_fail;
+      proto["hs1"] = od.hs1_sent;
+      proto["hs2"] = od.hs2_ok;
+      proto["hs2_rx"] = od.hs2_rx;
+      proto["hs2_id_miss"] = od.hs2_id_miss;
+      proto["hs2_crypt_fail"] = od.hs2_crypt_fail;
+      proto["data"] = od.data_sent;
+      proto["ack"] = od.ack_ok;
+      proto["nosess"] = od.nosess_rx;
+      proto["wrong_base"] = od.wrong_base_rx;
+      if (od.wrong_base_rx > 0) proto["last_wrong_base_id"] = od.last_wrong_base_id;
+      else proto["last_wrong_base_id"] = nullptr;
     }
+
+    JsonObject rf = o["rf"].to<JsonObject>();
+    rf["ok"] = rd.radio_ok;
+    rf["asleep"] = rd.radio_asleep;
+    rf["lna"] = rd.lna_on;
+    if (rd.has_noise) rf["noise_dbm"] = rd.noise_dbm;
+    else rf["noise_dbm"] = nullptr;
+    rf["rx_ok"] = rd.lora_rx_ok;
+    rf["crc_err"] = rd.lora_crc_err;
+    rf["tx"] = rd.lora_tx;
+    rf["ch_rx"] = rd.ch_rx;
+    rf["err_flags"] = rd.err_flags;
+    if (core != nullptr) {
+      rf["freq_khz"] = net.freq_khz;
+      rf["bw_hz100"] = net.bw_hz100;
+      rf["sf"] = net.sf;
+      rf["cr"] = net.cr;
+      rf["path_hash_size"] = net.path_hash_size;
+      rf["region"] = net.region;
+      char net_id[9];
+      formatHexBytes(net.base_pub, 4, net_id, sizeof net_id);
+      rf["net_id"] = net_id;
+    }
+    if (radio != nullptr) {
+      rf["tx_dbm"] = radio->txDbm();
+      rf["chip_tx_dbm"] = radio->chipTxDbm();
+      rf["fast_retry_ms"] = radio->fastRetryMs();
+      uint8_t ch = radio->channelHash();
+      char ch_hex[3];
+      formatHexBytes(&ch, 1, ch_hex, sizeof ch_hex);
+      rf["ch_hash"] = ch_hex;
+
+      MeshTransport::RouteDiag rtd = radio->routeDiag();
+      JsonObject dir = rf["direct"].to<JsonObject>();
+      dir["valid"] = rtd.direct_valid;
+      dir["fails"] = rtd.direct_fails;
+      if (rtd.direct_valid) {
+        uint8_t hsz = (uint8_t)((rtd.direct_path_len >> 6) + 1u);
+        uint8_t hops = (uint8_t)(rtd.direct_path_len & 63u);
+        size_t blen = (size_t)hops * hsz;
+        if (blen > MAX_PATH_SIZE) blen = MAX_PATH_SIZE;
+        char path_hex[MAX_PATH_SIZE * 2 + 1];
+        formatHexBytes(rtd.direct_path, blen, path_hex, sizeof path_hex);
+        dir["hops"] = hops;
+        dir["hsz"] = hsz;
+        dir["path"] = path_hex;
+      } else {
+        dir["hops"] = 0;
+        dir["hsz"] = 0;
+        dir["path"] = "";
+      }
+
+      if (rtd.last_rx_valid) {
+        JsonObject lrx = rf["last_rx"].to<JsonObject>();
+        uint8_t hsz = (uint8_t)((rtd.last_rx_path_len >> 6) + 1u);
+        uint8_t hops = (uint8_t)(rtd.last_rx_path_len & 63u);
+        size_t blen = (size_t)hops * hsz;
+        if (blen > MAX_PATH_SIZE) blen = MAX_PATH_SIZE;
+        char path_hex[MAX_PATH_SIZE * 2 + 1];
+        formatHexBytes(rtd.last_rx_path, blen, path_hex, sizeof path_hex);
+        lrx["age_s"] = (uint32_t)(now - rtd.last_rx_ms) / 1000u;
+        lrx["route"] = routeTypeName(rtd.last_rx_route_type);
+        lrx["hops"] = hops;
+        lrx["hsz"] = hsz;
+        lrx["path"] = path_hex;
+        lrx["frame"] = frameTypeName(rtd.last_rx_frame_type);
+        lrx["len"] = rtd.last_rx_len;
+        lrx["rssi"] = rtd.last_rx_rssi;
+        lrx["snr_db10"] = rtd.last_rx_snr_db10;
+      } else {
+        rf["last_rx"] = nullptr;
+      }
+    }
+
     JsonObject pwr = o["power"].to<JsonObject>();
     pwr["usb"] = usbActive(now);
     pwr["radio_asleep"] = radio != nullptr && radio->isAsleep();
@@ -443,10 +615,13 @@ void onRadioFrame(const uint8_t* f, size_t n, void*) {
   if (core == nullptr) return;
   sm::ObjectCore::RxKind kind = core->onFrameResult(f, n, millis());
   if ((kind == sm::ObjectCore::RxKind::HandshakeDone || kind == sm::ObjectCore::RxKind::Ack) &&
-      radio != nullptr && radio->hasRx()) {
-    has_valid_rx = true;
-    last_valid_rssi = radio->lastRssi();
-    last_valid_snr_db10 = radio->lastSnrDb10();
+      radio != nullptr) {
+    radio->confirmObjDirectRoute();
+    if (radio->hasRx()) {
+      has_valid_rx = true;
+      last_valid_rssi = radio->lastRssi();
+      last_valid_snr_db10 = radio->lastSnrDb10();
+    }
   }
 }
 
@@ -521,7 +696,8 @@ UiView view(uint32_t now) {
 
 void setup() {
   esp_log_level_set("*", ESP_LOG_NONE);   // порт несёт только протокол с первого байта
-  const bool radio_retry = esp_reset_reason() == ESP_RST_SW && radio_retry_mark == kRadioRetryMark;
+  boot_reset_reason = esp_reset_reason();
+  const bool radio_retry = boot_reset_reason == ESP_RST_SW && radio_retry_mark == kRadioRetryMark;
   radio_retry_mark = 0;
   rng.begin();   // до первого использования АЦП (board.begin() подключает вывод батареи)
   board.begin();

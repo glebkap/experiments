@@ -24,17 +24,22 @@ ObjectSession::ObjectSession(const KeyPair& dev, const uint8_t base_pub[32], Rng
     : dev_(dev),
       rng_(rng),
       target_base_id_(target_base_id),
+      hs_next_(0),
       hs_active_(false),
       ready_(false),
       ctr_(1),
       last_actr_(0) {
   memcpy(base_pub_, base_pub, 32);
-  memset(hs_id_, 0, sizeof(hs_id_));
+  for (size_t i = 0; i < kPendingHs; i++) {
+    hs_[i].active = false;
+    memset(hs_[i].id, 0, sizeof(hs_[i].id));
+  }
   memset(sid_, 0, sizeof(sid_));
   memset(&keys_, 0, sizeof(keys_));
 }
 
 ObjectSession::~ObjectSession() {
+  for (size_t i = 0; i < kPendingHs; i++) hs_[i].hs.wipe();
   crypto_wipe(&dev_, sizeof(dev_));
   crypto_wipe(&keys_, sizeof(keys_));
 }
@@ -43,16 +48,27 @@ size_t ObjectSession::startHandshake(uint8_t* out) {
   uint8_t e_priv[32];
   uint8_t empty = 0;
   uint8_t prologue[kPrologueLen + 4];
+  PendingHs& slot = hs_[hs_next_];
+  slot.active = false;
+  slot.hs.wipe();
   rng_.fill(e_priv, 32);
-  rng_.fill(hs_id_, 4);
-  buildHsPrologue(hs_id_, prologue);
-  hs_.initInitiator(dev_, base_pub_, e_priv, prologue, sizeof(prologue));
+  rng_.fill(slot.id, 4);
+  buildHsPrologue(slot.id, prologue);
+  slot.hs.initInitiator(dev_, base_pub_, e_priv, prologue, sizeof(prologue));
   crypto_wipe(e_priv, sizeof(e_priv));
-  hs_active_ = false;
-  if (hs_.writeMsg1(&empty, 0, out + kHdrLen + 4) != kMsg1Len) return 0;   // объект стёрт
+  if (slot.hs.writeMsg1(&empty, 0, out + kHdrLen + 4) != kMsg1Len) {
+    // base_pub — точка малого порядка; проверяем, остались ли живые слоты.
+    hs_active_ = false;
+    for (size_t i = 0; i < kPendingHs; i++) {
+      if (hs_[i].active) { hs_active_ = true; break; }
+    }
+    return 0;
+  }
   out[0] = kHs1;
   out[1] = (uint8_t)kHs1Body;
-  memcpy(out + kHdrLen, hs_id_, 4);
+  memcpy(out + kHdrLen, slot.id, 4);
+  slot.active = true;
+  hs_next_ = (hs_next_ + 1u) % kPendingHs;
   hs_active_ = true;
   return kHdrLen + kHs1Body;
 }
@@ -62,21 +78,42 @@ ObjectSession::Rx ObjectSession::onFrame(const uint8_t* f, size_t n, uint32_t* a
   if (!parseFrame(f, n, &fr)) return Rx::Ignored;
 
   if (fr.type == kHs2) {
-    if (!hs_active_ || memcmp(fr.body, hs_id_, 4) != 0) return Rx::Ignored;
-    // Копируем состояние рукопожатия: если HS2 от чужой базовой (sid[0] != target_base_id_),
-    // исходное hs_ остаётся нетронутым и дождётся HS2 от целевой базовой станции.
+    hs2_rx_count_++;
+    if (!hs_active_) {
+      hs2_id_miss_count_++;
+      return Rx::Ignored;
+    }
+    int match = -1;
+    for (size_t i = 0; i < kPendingHs; i++) {
+      if (hs_[i].active && memcmp(fr.body, hs_[i].id, 4) == 0) {
+        match = (int)i;
+        break;
+      }
+    }
+    if (match < 0) {
+      hs2_id_miss_count_++;
+      return Rx::Ignored;
+    }
+    // Копируем состояние рукопожатия: если HS2 от чужой базовой (sid[0] != target_base_id_)
+    // или поддельный, исходный слот остаётся нетронутым и дождётся настоящего HS2.
     NoiseIK trial;
-    trial.copyFrom(hs_);
+    trial.copyFrom(hs_[match].hs);
     uint8_t new_sid[4];
     size_t plen = 0;
-    if (!trial.readMsg2(fr.body + 4, kMsg2Len, new_sid, &plen) || plen != 4) return Rx::Ignored;
+    if (!trial.readMsg2(fr.body + 4, kMsg2Len, new_sid, &plen) || plen != 4) {
+      hs2_crypt_fail_count_++;
+      return Rx::Ignored;
+    }
     if (target_base_id_ >= 0 && new_sid[0] != (uint8_t)target_base_id_) {
       wrong_base_count_++;
       last_wrong_base_id_ = new_sid[0];
       return Rx::Ignored;
     }
     hs_active_ = false;
-    hs_.wipe();
+    for (size_t i = 0; i < kPendingHs; i++) {
+      hs_[i].active = false;
+      hs_[i].hs.wipe();
+    }
     crypto_wipe(&keys_, sizeof(keys_));
     trial.split(&keys_);
     memcpy(sid_, new_sid, 4);

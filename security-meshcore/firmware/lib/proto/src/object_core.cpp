@@ -127,6 +127,9 @@ ObjectCore::RxKind ObjectCore::onFrameResult(const uint8_t* f, size_t n, uint32_
   switch (sess_.onFrame(f, n, &evno)) {
     case ObjectSession::Rx::HandshakeDone:
       kind = RxKind::HandshakeDone;
+      // Свежий сеанс открыт: сбрасываем unanswered_, чтобы DATA получил полный цикл быстрых
+      // повторов (а не сорвался сразу в HS1 и редкий 60-с интервал после первого потерянного ACK).
+      unanswered_ = 0;
       dropBadHead();
       if (q_.size() > 0) {
         sendData(now_ms);   // ответная передача, не попытка
@@ -221,6 +224,9 @@ ObjectDiag ObjectCore::diag(uint32_t now_ms) const {
   d.hs1_sent = hs1_sent_;
   d.data_sent = data_sent_;
   d.hs2_ok = sess_.hs2OkCount();
+  d.hs2_rx = sess_.hs2RxCount();
+  d.hs2_id_miss = sess_.hs2IdMissCount();
+  d.hs2_crypt_fail = sess_.hs2CryptFailCount();
   d.ack_ok = sess_.ackOkCount();
   d.nosess_rx = sess_.nosessCount();
   d.wrong_base_rx = sess_.wrongBaseCount();

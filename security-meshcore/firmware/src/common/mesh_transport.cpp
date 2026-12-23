@@ -36,6 +36,9 @@ constexpr int kAgcResetIntervalMs = 8000;
 constexpr int kMaxReqRaw = 136;
 constexpr int kMaxRespRaw = 72;
 constexpr uint32_t kRttMarginMs = 2000;
+// Нижняя граница быстрого интервала повторов (и окна приёма RX до сна в редком режиме)
+// для многохоповой сети MeshCore (6..16 хопов туда-обратно с задержками ретрансляторов).
+constexpr uint32_t kMinMeshFastRetryMs = 15000;
 // Задержка ответа базы (HS2 / ACK / NOSESS):
 // - Для FLOOD-ответов (включая 0-хоп) и HS2 выдерживаем базовую паузу (kBaseReplyMinDelayMs),
 //   чтобы ретрансляторы успели допередать входящую волну и вернуться на приём.
@@ -150,7 +153,8 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   int scope_extra = scope_.isNull() ? 0 : 4;   // transport_codes[2] (4 байта) при ROUTE_TYPE_TRANSPORT_FLOOD
   uint32_t rtt = radio_driver.getEstAirtimeFor(kMaxReqRaw + scope_extra) +
                  radio_driver.getEstAirtimeFor(kMaxRespRaw + scope_extra);
-  fast_retry_ms_ = rtt + rtt / 2 + kRttMarginMs;
+  uint32_t mesh_rtt = rtt * 10u + kRttMarginMs;
+  fast_retry_ms_ = mesh_rtt > kMinMeshFastRetryMs ? mesh_rtt : kMinMeshFastRetryMs;
   in_rx_reply_ = false;
   rx_reply_route_.valid = false;
   rx_fwd_route_.valid = false;
@@ -158,6 +162,15 @@ bool MeshTransport::begin(const sm::NetCode& net, sm::Rng* rng) {
   sid_route_clock_ = 0;
   obj_direct_.valid = false;
   obj_direct_fails_ = 0;
+  rx_learn_mode_ = RxLearnMode::None;
+  rx_learn_route_.valid = false;
+  has_rx_ = false;
+  last_rx_ms_ = 0;
+  last_rx_route_type_ = 0;
+  last_rx_path_len_ = 0;
+  memset(last_rx_path_, 0, sizeof last_rx_path_);
+  last_rx_frame_type_ = 0;
+  last_rx_len_ = 0;
   ready_ = true;
   return true;
 }
@@ -446,26 +459,41 @@ void MeshTransport::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const me
   float snr = radio_driver.getLastSNR();
   snr_db10_ = (int16_t)(snr >= 0.0f ? (snr * 10.0f + 0.5f) : (snr * 10.0f - 0.5f));
   has_rx_ = true;
+  last_rx_ms_ = millis();
+  last_rx_frame_type_ = len > 0 ? data[0] : 0;
+  last_rx_len_ = (uint16_t)(len > 0xFFFFu ? 0xFFFFu : len);
+  if (packet != nullptr) {
+    last_rx_route_type_ = packet->getRouteType();
+    last_rx_path_len_ = packet->path_len;
+    size_t blen = (size_t)packet->getPathHashCount() * packet->getPathHashSize();
+    if (blen > MAX_PATH_SIZE) blen = MAX_PATH_SIZE;
+    if (blen > 0) memcpy(last_rx_path_, packet->path, blen);
+  } else {
+    last_rx_route_type_ = 0;
+    last_rx_path_len_ = 0;
+  }
   ch_rx_count_++;
+  rx_learn_mode_ = RxLearnMode::None;
+  rx_learn_route_.valid = false;
   if (len > 0 && (data[0] == sm::kHs2 || data[0] == sm::kAck)) {
-    // Приоритет 1: встроенный путь из хвоста HS2/ACK (точный путь объект -> база, переданный
-    // базой по аналогии с MeshCore createPathReturn — работает даже когда HS2/ACK пришёл по DIRECT).
+    // Готовим кандидат DIRECT-маршрута, но применяем его только после подтверждения в
+    // confirmObjDirectRoute() (когда ObjectSession принял именно наш HS2/ACK).
+    // Приоритет 1: встроенный путь из хвоста HS2/ACK (точный путь объект -> база).
     // Приоритет 2: перевёрнутый путь входящего FLOOD HS2/ACK.
-    // Приоритет 3: если пришёл DIRECT без встроенного пути — текущий маршрут подтверждён.
+    // Приоритет 3: DIRECT без встроенного пути подтверждает текущий маршрут.
     RouteCache learned{};
     if (extractEmbeddedRoute(data, len, &learned)) {
-      obj_direct_ = learned;
-      obj_direct_fails_ = 0;
+      rx_learn_route_ = learned;
+      rx_learn_mode_ = RxLearnMode::Set;
     } else if (packet != nullptr && packet->isRouteFlood()) {
       if (reversePacketPath(packet, &learned)) {
-        obj_direct_ = learned;
-        obj_direct_fails_ = 0;
+        rx_learn_route_ = learned;
+        rx_learn_mode_ = RxLearnMode::Set;
       } else {
-        obj_direct_.valid = false;
-        obj_direct_fails_ = 0;
+        rx_learn_mode_ = RxLearnMode::Clear;
       }
     } else {
-      obj_direct_fails_ = 0;
+      rx_learn_mode_ = RxLearnMode::Confirm;
     }
   }
   in_rx_reply_ = true;
@@ -487,6 +515,26 @@ void MeshTransport::onGroupDataRecv(mesh::Packet* packet, uint8_t type, const me
   in_rx_reply_ = false;
   rx_reply_route_.valid = false;
   rx_fwd_route_.valid = false;
+  rx_learn_mode_ = RxLearnMode::None;
+  rx_learn_route_.valid = false;
+}
+
+void MeshTransport::confirmObjDirectRoute() {
+  switch (rx_learn_mode_) {
+    case RxLearnMode::Set:
+      obj_direct_ = rx_learn_route_;
+      obj_direct_fails_ = 0;
+      break;
+    case RxLearnMode::Clear:
+      obj_direct_.valid = false;
+      obj_direct_fails_ = 0;
+      break;
+    case RxLearnMode::Confirm:
+      obj_direct_fails_ = 0;
+      break;
+    case RxLearnMode::None:
+      break;
+  }
 }
 
 sm::RadioDiag MeshTransport::diag() const {
@@ -511,4 +559,30 @@ sm::RadioDiag MeshTransport::diag() const {
     d.err_flags = _err_flags;
   }
   return d;
+}
+
+MeshTransport::RouteDiag MeshTransport::routeDiag() const {
+  RouteDiag r;
+  r.direct_valid = obj_direct_.valid;
+  r.direct_path_len = obj_direct_.path_len;
+  if (obj_direct_.valid) {
+    size_t blen = (size_t)(obj_direct_.path_len & 63u) * ((obj_direct_.path_len >> 6) + 1u);
+    if (blen > MAX_PATH_SIZE) blen = MAX_PATH_SIZE;
+    if (blen > 0) memcpy(r.direct_path, obj_direct_.path, blen);
+  }
+  r.direct_fails = obj_direct_fails_;
+  r.last_rx_valid = has_rx_;
+  r.last_rx_ms = last_rx_ms_;
+  r.last_rx_route_type = last_rx_route_type_;
+  r.last_rx_path_len = last_rx_path_len_;
+  if (has_rx_) {
+    size_t blen = (size_t)(last_rx_path_len_ & 63u) * ((last_rx_path_len_ >> 6) + 1u);
+    if (blen > MAX_PATH_SIZE) blen = MAX_PATH_SIZE;
+    if (blen > 0) memcpy(r.last_rx_path, last_rx_path_, blen);
+  }
+  r.last_rx_frame_type = last_rx_frame_type_;
+  r.last_rx_len = last_rx_len_;
+  r.last_rx_rssi = rssi_;
+  r.last_rx_snr_db10 = snr_db10_;
+  return r;
 }

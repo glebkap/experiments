@@ -919,6 +919,42 @@ void test_next_wake_ms_sleep_windows() {
   TEST_ASSERT_TRUE(w > 40000 && w <= 63000);
 }
 
+// После долгого поиска базы (unanswered > fast_retries) приход HS2 сбрасывает unanswered:
+// DATA получает полный цикл быстрых повторов вместо немедленного отката на HS1 и 60-с интервал.
+void test_handshake_after_outage_resets_unanswered_for_data_retries() {
+  Rig r(defaultCfg(), 1000);
+  r.answers = false;
+  r.begin();
+  // Доводим до редкого режима (6 неотвеченных HS1 -> unanswered == 6 > fast_retries=4).
+  r.run(120000);
+  TEST_ASSERT_TRUE(r.core.status().unanswered > 4);
+
+  // Отвечаем HS2 на последний HS1, но ACK на последующий DATA теряем.
+  const auto& last_hs1 = r.radio.sent.back();
+  TEST_ASSERT_EQUAL_HEX8(kHs1, last_hs1[0]);
+  uint8_t hs2[kMaxFrame], pt[kMaxPlain];
+  size_t hs2_len = 0;
+  RxData rd{};
+  TEST_ASSERT_EQUAL(BaseSessions::Rx::Reply,
+                    r.base.onFrame(last_hs1.data(), last_hs1.size(), hs2, &hs2_len, pt, &rd));
+  size_t before = r.radio.sent.size();
+  r.core.onFrame(hs2, hs2_len, r.now);
+  TEST_ASSERT_EQUAL(0, r.core.status().unanswered);
+  TEST_ASSERT_EQUAL(before + 1, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kData, r.radio.sent.back()[0]);
+
+  // Следующие 4 попытки (каждые 8..10 с) должны быть DATA, а не HS1 и не 60-с пауза!
+  r.run(11000);
+  TEST_ASSERT_EQUAL(before + 2, r.radio.sent.size());
+  TEST_ASSERT_EQUAL_HEX8(kData, r.radio.sent.back()[0]);
+  r.run(32000);
+  size_t data_count = 0;
+  for (size_t i = before; i < r.radio.sent.size(); i++) {
+    if (r.radio.sent[i][0] == kData) data_count++;
+  }
+  TEST_ASSERT_TRUE(data_count >= 4);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_restart_event_delivered_after_handshake);
@@ -946,5 +982,6 @@ int main(int, char**) {
   RUN_TEST(test_arm_state_after_restart_not_duplicated_while_undelivered);
   RUN_TEST(test_custom_fast_ms_slow_profile);
   RUN_TEST(test_next_wake_ms_sleep_windows);
+  RUN_TEST(test_handshake_after_outage_resets_unanswered_for_data_retries);
   return UNITY_END();
 }

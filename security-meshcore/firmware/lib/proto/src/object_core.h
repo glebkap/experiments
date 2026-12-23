@@ -69,6 +69,9 @@ struct ObjectDiag {
   uint32_t hs1_sent = 0;
   uint32_t data_sent = 0;
   uint32_t hs2_ok = 0;
+  uint32_t hs2_rx = 0;
+  uint32_t hs2_id_miss = 0;
+  uint32_t hs2_crypt_fail = 0;
   uint32_t ack_ok = 0;
   uint32_t nosess_rx = 0;
   uint32_t wrong_base_rx = 0;     // валидных HS2 от чужого base_id

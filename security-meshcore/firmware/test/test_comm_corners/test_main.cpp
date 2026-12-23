@@ -237,33 +237,47 @@ static void test_hs2_tampered_sid_recovers_via_nosess() {
   TEST_ASSERT_EQUAL(1, lineZone(evs[1]));
 }
 
-// 3. Запоздавший HS2 от прежнего HS1 (после повторного startHandshake с новым hs_id) игнорируется,
-//    не сбрасывая текущее знакомство, и HS2 для второго HS1 успешно завершает сеанс.
+// 3. Многохоповые знакомства в полёте (kPendingHs):
+//    - HS2 от HS1, вытесненного более чем kPendingHs новыми HS1, игнорируется и не срывает
+//      текущее знакомство;
+//    - запоздавший HS2 в пределах окна kPendingHs успешно завершает сеанс и стирает все
+//      остальные ожидающие слоты (повторный HS2 для другого слота игнорируется).
 static void test_stale_hs2_for_superseded_hs1_ignored() {
   FakeRng r1(11), r2(12);
   KeyPair base_kp = makeKeys(r1), dev_kp = makeKeys(r2);
   BaseSessions base(base_kp, r1);
   ObjectSession dev(dev_kp, base_kp.pub, r2);
 
-  uint8_t hs1_old[kMaxFrame], hs1_new[kMaxFrame];
-  size_t n_old = dev.startHandshake(hs1_old);
-  BaseOut hs2_old = feedBase(base, hs1_old, n_old);
-  TEST_ASSERT_TRUE(hs2_old.rx == BaseSessions::Rx::Reply);
+  uint8_t hs1_evicted[kMaxFrame];
+  size_t n_ev = dev.startHandshake(hs1_evicted);
+  BaseOut hs2_evicted = feedBase(base, hs1_evicted, n_ev);
+  TEST_ASSERT_TRUE(hs2_evicted.rx == BaseSessions::Rx::Reply);
 
-  size_t n_new = dev.startHandshake(hs1_new);
-  BaseOut hs2_new = feedBase(base, hs1_new, n_new);
-  TEST_ASSERT_TRUE(hs2_new.rx == BaseSessions::Rx::Reply);
+  // Ещё kPendingHs рукопожатий вытесняют hs1_evicted, но оставляют все новые в окне.
+  BaseOut hs2_window[ObjectSession::kPendingHs];
+  for (size_t i = 0; i < ObjectSession::kPendingHs; i++) {
+    uint8_t hs1[kMaxFrame];
+    size_t n = dev.startHandshake(hs1);
+    hs2_window[i] = feedBase(base, hs1, n);
+    TEST_ASSERT_TRUE(hs2_window[i].rx == BaseSessions::Rx::Reply);
+  }
 
   uint32_t ev = 0;
-  // Запоздавший HS2_old игнорируется; handshaking() остаётся true!
-  TEST_ASSERT_TRUE(dev.onFrame(hs2_old.out, hs2_old.out_len, &ev) == ObjectSession::Rx::Ignored);
+  // Вытесненный HS2 игнорируется; handshaking() остаётся true!
+  TEST_ASSERT_TRUE(dev.onFrame(hs2_evicted.out, hs2_evicted.out_len, &ev) == ObjectSession::Rx::Ignored);
   TEST_ASSERT_TRUE(dev.handshaking());
   TEST_ASSERT_FALSE(dev.ready());
+  TEST_ASSERT_EQUAL_UINT32(1, dev.hs2IdMissCount());
 
-  // Настоящий HS2_new принимается.
-  TEST_ASSERT_TRUE(dev.onFrame(hs2_new.out, hs2_new.out_len, &ev) == ObjectSession::Rx::HandshakeDone);
+  // Запоздавший HS2 для самого старого из оставшихся в окне (слот 0) принимается!
+  TEST_ASSERT_TRUE(dev.onFrame(hs2_window[0].out, hs2_window[0].out_len, &ev) == ObjectSession::Rx::HandshakeDone);
   TEST_ASSERT_TRUE(dev.ready());
   TEST_ASSERT_FALSE(dev.handshaking());
+
+  // После завершения знакомства все остальные слоты стёрты — их HS2 игнорируются.
+  TEST_ASSERT_TRUE(dev.onFrame(hs2_window[ObjectSession::kPendingHs - 1].out,
+                               hs2_window[ObjectSession::kPendingHs - 1].out_len, &ev) ==
+                   ObjectSession::Rx::Ignored);
 }
 
 // 4. Во время перезнакомства (HS1 отправлен, HS2 ещё не пришёл) ACK прежнего сеанса принимается;

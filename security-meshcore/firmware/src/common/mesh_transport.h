@@ -35,6 +35,8 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   int16_t lastSnrDb10() const;    // SNR * 10 (десятые дБ) последнего принятого кадра
   bool hasRx() const { return has_rx_; }
   int8_t txDbm() const { return tx_dbm_; }
+  int8_t chipTxDbm() const { return chip_tx_dbm_; }
+  uint8_t channelHash() const { return ch_.hash[0]; }
   uint32_t fastRetryMs() const;   // минимальный интервал повтора с учётом времени в эфире
   // true, если есть передаваемый/ожидающий пакет или идёт приём кадра.
   bool isBusy() const;
@@ -42,8 +44,30 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   // Усыпляет/будит SX1262 (warm sleep с сохранением настроек) и внешний усилитель (FEM).
   // При send() радио просыпается само. sleep=true возвращает false, если радио занято.
   bool setSleep(bool sleep);
+  // Вызывать из onFrame-колбэка объекта при принятии нашего HS2/ACK: применяет выученный
+  // маршрут этого пакета к obj_direct_ (чужие HS2/ACK в сети маршрут не затирают).
+  void confirmObjDirectRoute();
   // Снимок состояния радиослоя (уровень шума, счётчики пакетов, ошибки CRC/Dispatcher).
   sm::RadioDiag diag() const;
+
+  // Снимок маршрутизации и последнего принятого кадра нашего канала (для USB-отладки).
+  struct RouteDiag {
+    bool direct_valid = false;
+    uint8_t direct_path_len = 0;
+    uint8_t direct_path[MAX_PATH_SIZE] = {};
+    uint8_t direct_fails = 0;
+
+    bool last_rx_valid = false;
+    uint32_t last_rx_ms = 0;
+    uint8_t last_rx_route_type = 0;
+    uint8_t last_rx_path_len = 0;
+    uint8_t last_rx_path[MAX_PATH_SIZE] = {};
+    uint8_t last_rx_frame_type = 0;
+    uint16_t last_rx_len = 0;
+    int16_t last_rx_rssi = 0;
+    int16_t last_rx_snr_db10 = 0;
+  };
+  RouteDiag routeDiag() const;
 
  private:
   bool allowPacketForward(const mesh::Packet* packet) override;
@@ -84,6 +108,12 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   int16_t rssi_ = 0;
   int16_t snr_db10_ = 0;
   bool has_rx_ = false;
+  uint32_t last_rx_ms_ = 0;
+  uint8_t last_rx_route_type_ = 0;
+  uint8_t last_rx_path_len_ = 0;
+  uint8_t last_rx_path_[MAX_PATH_SIZE] = {};
+  uint8_t last_rx_frame_type_ = 0;
+  uint16_t last_rx_len_ = 0;
   uint32_t fast_retry_ms_ = 0;
   uint32_t nosess_seq_ = 0;
   uint32_t hs2_tx_seq_ = 0;
@@ -106,4 +136,7 @@ class MeshTransport : public sm::Radio, private mesh::Mesh {
   uint32_t sid_route_clock_ = 0;
   RouteCache obj_direct_{};
   uint8_t obj_direct_fails_ = 0;
+  enum class RxLearnMode : uint8_t { None, Set, Clear, Confirm };
+  RxLearnMode rx_learn_mode_ = RxLearnMode::None;
+  RouteCache rx_learn_route_{};
 };
